@@ -11,13 +11,12 @@ use std::time::{Duration, Instant};
 use iced::event;
 use iced::keyboard::{self, key::Named, Key, Modifiers};
 use iced::mouse;
-use iced::widget::{
-    column, container, mouse_area, row, scrollable, stack, text, text_input, Space,
-};
+use iced::widget::{column, container, mouse_area, row, scrollable, stack, text_input, Space};
 use iced::{window, Alignment, Background, Element, Length, Size, Subscription, Task, Theme};
 
 use crate::audio::AudioEngine;
 use crate::i18n::{resolve_language, texts, Texts};
+use crate::services::default_apps::{self, DefaultAppStatus};
 use crate::services::file_ops::{self, RenameError};
 use crate::services::scanner;
 use crate::state::{PlayerState, SideContent};
@@ -28,11 +27,13 @@ use crate::ui::views::player_controls;
 use crate::ui::views::playlist_sidebar::{
     self, create_playlist_input_id, rename_playlist_input_id,
 };
+use crate::ui::views::settings_view::{self, eq_preset_input_id, SettingsTab};
 use crate::ui::views::song_list::{
     self, menu_create_playlist_input_id, rename_track_input_id, song_list_scroll_id, ROW_HEIGHT,
 };
 use crate::ui::views::title_bar::{self, search_input_id, search_target_widths};
 use crate::ui::widgets::sidebar_handle;
+use crate::utils::equalizer::{is_preset_name_taken, MAX_CUSTOM_PRESETS};
 use crate::utils::lyrics::{find_active_line_index, lyric_base_name, parse_lrc, to_lrc_path};
 use crate::utils::playlist::{is_playlist_name_taken, normalize_playlist_name};
 use crate::win;
@@ -286,6 +287,8 @@ pub enum Message {
     GlobalMouseReleased,
     /// 窗口失焦（取消拖拽、收起浮条）
     WindowUnfocused,
+    /// 窗口重新获焦（停留在默认程序分组时自动刷新 5 种格式状态）
+    WindowFocused,
     /// 行操作：添加到下一曲（延迟覆盖 + 300ms 动效）
     SongPlayNext(String),
     /// 行操作：切换收藏
@@ -344,6 +347,74 @@ pub enum Message {
     LyricsSeekTo(f64),
     /// 歌词面板：鼠标滚轮滚动
     LyricsWheelScrolled(f32),
+    /// 设置页：切换分组
+    SettingsSelectTab(SettingsTab),
+    /// 设置页：返回主界面
+    SettingsBack,
+    /// 设置页：切换深浅主题
+    SettingsSetTheme(&'static str),
+    /// 设置页：设置主题色
+    SettingsSetAccent(String),
+    /// 设置页：打开 Win32 原生取色器
+    SettingsPickCustomAccent,
+    /// 设置页：取色器返回结果
+    SettingsCustomAccentPicked(Option<String>),
+    /// 设置页：切换关闭行为
+    SettingsSetCloseToTray(bool),
+    /// 设置页：开关桌面歌词
+    SettingsToggleDesktopLyrics,
+    /// 设置页：桌面歌词字号拖动预览
+    SettingsDesktopLyricsFontChanged(u32),
+    /// 设置页：桌面歌词字号松手持久化
+    SettingsDesktopLyricsFontReleased,
+    /// 设置页：点击设为默认播放器（先弹确认框）
+    SettingsRequestSetDefault,
+    /// 设置页：确认框返回后执行跳转
+    SettingsDefaultConfirmDone(bool),
+    /// 设置页：手动刷新默认应用关联状态
+    SettingsRefreshDefaultApps,
+    /// 设置页：添加音乐文件夹
+    SettingsAddMusicFolder,
+    /// 设置页：文件夹多选返回并开始扫描
+    SettingsMusicFoldersPicked(Vec<String>),
+    /// 设置页：扫描曲库完成
+    SettingsMusicScanFinished(crate::models::ScanResult),
+    /// 设置页：移除音乐监控文件夹
+    SettingsRemoveMusicFolder(String),
+    /// 设置页：重新扫描音乐文件夹
+    SettingsRescanMusic,
+    /// 设置页：添加歌词文件夹
+    SettingsAddLyricFolder,
+    /// 设置页：歌词文件夹多选返回
+    SettingsLyricFoldersPicked(Vec<String>),
+    /// 设置页：移除歌词文件夹
+    SettingsRemoveLyricFolder(String),
+    /// 设置页：重新扫描歌词文件夹
+    SettingsRescanLyrics,
+    /// 设置页：清空列表（首次点击变为 ?，3 秒内二次点击真正清空）
+    SettingsClearListClick,
+    /// 设置页：切换 EQ 旁通开关（绑定 !eq.enabled）
+    SettingsToggleEqBypass,
+    /// 设置页：应用内置/自定义 EQ 预设
+    SettingsApplyEqPreset(String),
+    /// 设置页：删除自定义 EQ 预设
+    SettingsDeleteEqPreset(String),
+    /// 设置页：开始保存当前 EQ 为预设
+    SettingsStartSaveEqPreset,
+    /// 设置页：保存预设输入变更
+    SettingsEqPresetInput(String),
+    /// 设置页：确认保存预设
+    SettingsEqPresetConfirm,
+    /// 设置页：取消保存预设
+    SettingsEqPresetCancel,
+    /// 设置页：调节 EQ 某段推子（实时更新 EqShared，松手写盘）
+    SettingsEqBandChanged(usize, f64, bool),
+    /// 设置页：重置 EQ 为平坦
+    SettingsEqResetFlat,
+    /// 设置页：切换语言
+    SettingsSetLanguage(&'static str),
+    /// 设置页：内容滚动（唤醒自动隐藏滚动条）
+    SettingsScrolled,
     /// 全局键盘按键事件
     KeyPressed(Key, Modifiers),
     /// 动画帧心跳（仅在播放中或面板/搜索框动画期运行）
@@ -368,7 +439,16 @@ pub struct App {
     pub close_btn_hovered: bool,
     pub last_titlebar_press: Option<Instant>,
     pub show_settings: bool,
-    pub settings_tab: &'static str,
+    pub settings_tab: SettingsTab,
+    pub default_apps_status: Vec<DefaultAppStatus>,
+    pub scanning_library: bool,
+    pub clear_confirm_until: Option<Instant>,
+    pub eq_focused_band: Option<usize>,
+    pub eq_dragging_band: Option<usize>,
+    pub eq_saving_preset: bool,
+    pub eq_preset_name: String,
+    pub eq_preset_error: Option<&'static str>,
+    pub settings_last_scroll: Option<Instant>,
     pub search_expanded: bool,
     pub search_focused: bool,
     pub hovered_panel: Option<PanelKind>,
@@ -461,7 +541,16 @@ impl App {
             close_btn_hovered: false,
             last_titlebar_press: None,
             show_settings: false,
-            settings_tab: "general",
+            settings_tab: SettingsTab::General,
+            default_apps_status: default_apps::get_default_app_status(),
+            scanning_library: false,
+            clear_confirm_until: None,
+            eq_focused_band: None,
+            eq_dragging_band: None,
+            eq_saving_preset: false,
+            eq_preset_name: String::new(),
+            eq_preset_error: None,
+            settings_last_scroll: None,
             search_expanded: false,
             search_focused: false,
             hovered_panel: None,
@@ -656,6 +745,7 @@ impl App {
             || self.creating_playlist
             || self.renaming_track_id.is_some()
             || self.menu_creating
+            || self.eq_saving_preset
     }
 
     fn needs_animation_tick(&self) -> bool {
@@ -789,6 +879,9 @@ impl App {
             }
             Message::ToggleSettings => {
                 self.show_settings = !self.show_settings;
+                if self.show_settings {
+                    self.settings_tab = SettingsTab::General;
+                }
                 Task::none()
             }
             Message::FocusSearch => {
@@ -1115,6 +1208,12 @@ impl App {
                 self.clear_compact_float();
                 Task::none()
             }
+            Message::WindowFocused => {
+                if self.show_settings && self.settings_tab == SettingsTab::DefaultApps {
+                    self.default_apps_status = default_apps::get_default_app_status();
+                }
+                Task::none()
+            }
             Message::SongPlayNext(track_id) => {
                 self.state.play_next_track(&track_id);
                 self.next_confirm_anim = Some((track_id, Instant::now()));
@@ -1311,7 +1410,7 @@ impl App {
                 Task::none()
             }
             Message::OpenLibrarySettings => {
-                self.settings_tab = "library";
+                self.settings_tab = SettingsTab::Library;
                 self.show_settings = true;
                 Task::none()
             }
@@ -1396,6 +1495,352 @@ impl App {
                 self.lyric_manual_scroll_until = Some(Instant::now() + Duration::from_secs(3));
                 Task::none()
             }
+            Message::SettingsSelectTab(tab) => {
+                self.settings_tab = tab;
+                if tab == SettingsTab::DefaultApps {
+                    self.default_apps_status = default_apps::get_default_app_status();
+                }
+                Task::none()
+            }
+            Message::SettingsBack => {
+                self.show_settings = false;
+                self.eq_saving_preset = false;
+                self.eq_preset_error = None;
+                Task::none()
+            }
+            Message::SettingsSetTheme(mode) => {
+                self.state.theme = mode.to_string();
+                self.refresh_visuals();
+                let _ = storage::save_state(&self.state.to_persisted());
+                Task::none()
+            }
+            Message::SettingsSetAccent(hex) => {
+                self.state.accent_color = crate::utils::accent::normalize_accent(&hex);
+                self.refresh_visuals();
+                let _ = storage::save_state(&self.state.to_persisted());
+                Task::none()
+            }
+            Message::SettingsPickCustomAccent => {
+                let init_hex = if self.state.accent_color == "default" {
+                    "#8b5cf6".to_string()
+                } else {
+                    self.state.accent_color.clone()
+                };
+                let hwnd = self.main_hwnd;
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || win::pick_color_dialog(&init_hex, hwnd))
+                            .await
+                            .ok()
+                            .flatten()
+                    },
+                    Message::SettingsCustomAccentPicked,
+                )
+            }
+            Message::SettingsCustomAccentPicked(picked) => {
+                if let Some(hex) = picked {
+                    self.state.accent_color = crate::utils::accent::normalize_accent(&hex);
+                    self.refresh_visuals();
+                    let _ = storage::save_state(&self.state.to_persisted());
+                }
+                Task::none()
+            }
+            Message::SettingsSetCloseToTray(val) => {
+                self.state.close_behavior = if val {
+                    "tray".to_string()
+                } else {
+                    "exit".to_string()
+                };
+                let _ = storage::save_state(&self.state.to_persisted());
+                Task::none()
+            }
+            Message::SettingsToggleDesktopLyrics => {
+                self.state.desktop_lyrics_enabled = !self.state.desktop_lyrics_enabled;
+                let _ = storage::save_state(&self.state.to_persisted());
+                Task::none()
+            }
+            Message::SettingsDesktopLyricsFontChanged(sz) => {
+                self.state.desktop_lyrics_font_size =
+                    crate::utils::marquee::normalize_desktop_lyrics_font_size(sz);
+                Task::none()
+            }
+            Message::SettingsDesktopLyricsFontReleased => {
+                let _ = storage::save_state(&self.state.to_persisted());
+                Task::none()
+            }
+            Message::SettingsRequestSetDefault => {
+                let title = self.texts.set_as_default.to_string();
+                let desc = self.texts.default_apps_note.to_string();
+                let ok_lbl = self.texts.confirm.to_string();
+                let cancel_lbl = self.texts.cancel.to_string();
+                Task::perform(
+                    async move {
+                        let res = rfd::AsyncMessageDialog::new()
+                            .set_title(&title)
+                            .set_description(&desc)
+                            .set_buttons(rfd::MessageButtons::OkCancelCustom(ok_lbl, cancel_lbl))
+                            .show()
+                            .await;
+                        matches!(res, rfd::MessageDialogResult::Custom(ref s) if !s.is_empty())
+                            || matches!(res, rfd::MessageDialogResult::Ok)
+                    },
+                    Message::SettingsDefaultConfirmDone,
+                )
+            }
+            Message::SettingsDefaultConfirmDone(confirmed) => {
+                if confirmed && default_apps::open_default_apps_settings().is_err() {
+                    let title = self.texts.default_apps.to_string();
+                    let desc = self.texts.default_apps_open_failed.to_string();
+                    return Task::perform(
+                        async move {
+                            let _ = rfd::AsyncMessageDialog::new()
+                                .set_title(&title)
+                                .set_description(&desc)
+                                .set_level(rfd::MessageLevel::Error)
+                                .show()
+                                .await;
+                        },
+                        |_| Message::Noop,
+                    );
+                }
+                Task::none()
+            }
+            Message::SettingsRefreshDefaultApps => {
+                self.default_apps_status = default_apps::get_default_app_status();
+                Task::none()
+            }
+            Message::SettingsAddMusicFolder => {
+                if self.scanning_library {
+                    return Task::none();
+                }
+                Task::perform(
+                    async move {
+                        rfd::AsyncFileDialog::new()
+                            .pick_folders()
+                            .await
+                            .map(|handles| {
+                                handles
+                                    .into_iter()
+                                    .map(|h| h.path().to_string_lossy().to_string())
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    },
+                    Message::SettingsMusicFoldersPicked,
+                )
+            }
+            Message::SettingsMusicFoldersPicked(folders) => {
+                if folders.is_empty() {
+                    return Task::none();
+                }
+                for f in folders {
+                    if !self
+                        .state
+                        .watched_folders
+                        .iter()
+                        .any(|w| w.eq_ignore_ascii_case(&f))
+                    {
+                        self.state.watched_folders.push(f);
+                    }
+                }
+                let _ = storage::save_state(&self.state.to_persisted());
+                self.start_library_rescan()
+            }
+            Message::SettingsRescanMusic => {
+                if self.scanning_library {
+                    return Task::none();
+                }
+                self.start_library_rescan()
+            }
+            Message::SettingsMusicScanFinished(scan_res) => {
+                self.scanning_library = false;
+                let newly_added = self.state.merge_imported_tracks(&[], scan_res.tracks);
+                let paths: Vec<String> = self.state.tracks.iter().map(|t| t.path.clone()).collect();
+                let exists = scanner::check_paths_exist(&paths);
+                let (_, fallback) = self.state.apply_missing_files_mask(&exists, true);
+                if let Some(next_idx) = fallback {
+                    self.play_track_at(next_idx, false, true);
+                }
+                let _ = storage::save_state(&self.state.to_persisted());
+
+                let title = self.texts.library.to_string();
+                let msg = if newly_added > 0 {
+                    self.texts.import_success(newly_added)
+                } else {
+                    self.texts.no_new_songs.to_string()
+                };
+                Task::perform(
+                    async move {
+                        let _ = rfd::AsyncMessageDialog::new()
+                            .set_title(&title)
+                            .set_description(&msg)
+                            .show()
+                            .await;
+                    },
+                    |_| Message::Noop,
+                )
+            }
+            Message::SettingsRemoveMusicFolder(folder) => {
+                self.state
+                    .watched_folders
+                    .retain(|f| !f.eq_ignore_ascii_case(&folder));
+                let _ = storage::save_state(&self.state.to_persisted());
+                Task::none()
+            }
+            Message::SettingsAddLyricFolder => Task::perform(
+                async move {
+                    rfd::AsyncFileDialog::new()
+                        .pick_folders()
+                        .await
+                        .map(|handles| {
+                            handles
+                                .into_iter()
+                                .map(|h| h.path().to_string_lossy().to_string())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                },
+                Message::SettingsLyricFoldersPicked,
+            ),
+            Message::SettingsLyricFoldersPicked(folders) => {
+                for f in folders {
+                    if !self
+                        .state
+                        .lyric_folders
+                        .iter()
+                        .any(|w| w.eq_ignore_ascii_case(&f))
+                    {
+                        self.state.lyric_folders.push(f);
+                    }
+                }
+                let _ = storage::save_state(&self.state.to_persisted());
+                if let Some(p) = self.state.current_track().map(|t| t.path.clone()) {
+                    self.load_lyrics_for_path(&p);
+                }
+                Task::none()
+            }
+            Message::SettingsRemoveLyricFolder(folder) => {
+                self.state
+                    .lyric_folders
+                    .retain(|f| !f.eq_ignore_ascii_case(&folder));
+                let _ = storage::save_state(&self.state.to_persisted());
+                Task::none()
+            }
+            Message::SettingsRescanLyrics => {
+                if let Some(p) = self.state.current_track().map(|t| t.path.clone()) {
+                    self.load_lyrics_for_path(&p);
+                }
+                Task::none()
+            }
+            Message::SettingsClearListClick => {
+                let now = Instant::now();
+                if self
+                    .clear_confirm_until
+                    .map(|deadline| now < deadline)
+                    .unwrap_or(false)
+                {
+                    self.clear_confirm_until = None;
+                    self.audio.stop();
+                    self.state.clear_tracks();
+                    let _ = storage::save_state(&self.state.to_persisted());
+                } else {
+                    self.clear_confirm_until = Some(now + Duration::from_secs(3));
+                }
+                Task::none()
+            }
+            Message::SettingsToggleEqBypass => {
+                self.state.eq.enabled = !self.state.eq.enabled;
+                self.audio
+                    .update_eq(self.state.eq.enabled, &self.state.eq.gains);
+                let _ = storage::save_state(&self.state.to_persisted());
+                Task::none()
+            }
+            Message::SettingsApplyEqPreset(id) => {
+                if self.state.apply_eq_preset(&id) {
+                    self.audio
+                        .update_eq(self.state.eq.enabled, &self.state.eq.gains);
+                    let _ = storage::save_state(&self.state.to_persisted());
+                }
+                Task::none()
+            }
+            Message::SettingsDeleteEqPreset(id) => {
+                self.state.delete_eq_preset(&id);
+                let _ = storage::save_state(&self.state.to_persisted());
+                Task::none()
+            }
+            Message::SettingsStartSaveEqPreset => {
+                if self.state.eq.custom_presets.len() >= MAX_CUSTOM_PRESETS {
+                    self.eq_preset_error = Some(self.texts.eq_preset_limit);
+                    return Task::none();
+                }
+                self.eq_saving_preset = true;
+                self.eq_preset_name.clear();
+                self.eq_preset_error = None;
+                text_input::focus(eq_preset_input_id())
+            }
+            Message::SettingsEqPresetInput(val) => {
+                self.eq_preset_name = val.chars().take(24).collect();
+                self.eq_preset_error = None;
+                Task::none()
+            }
+            Message::SettingsEqPresetConfirm => {
+                let trimmed = self.eq_preset_name.trim().to_string();
+                if trimmed.is_empty() {
+                    self.eq_saving_preset = false;
+                    self.eq_preset_name.clear();
+                    self.eq_preset_error = None;
+                    return Task::none();
+                }
+                if self.state.eq.custom_presets.len() >= MAX_CUSTOM_PRESETS {
+                    self.eq_preset_error = Some(self.texts.eq_preset_limit);
+                    return Task::none();
+                }
+                if is_preset_name_taken(&trimmed, &self.state.eq.custom_presets) {
+                    self.eq_preset_error = Some(self.texts.eq_preset_exists);
+                    return Task::none();
+                }
+                if self.state.save_eq_preset(&trimmed) {
+                    self.eq_saving_preset = false;
+                    self.eq_preset_name.clear();
+                    self.eq_preset_error = None;
+                    let _ = storage::save_state(&self.state.to_persisted());
+                }
+                Task::none()
+            }
+            Message::SettingsEqPresetCancel => {
+                self.eq_saving_preset = false;
+                self.eq_preset_name.clear();
+                self.eq_preset_error = None;
+                Task::none()
+            }
+            Message::SettingsEqBandChanged(band, gain, dragging) => {
+                self.eq_focused_band = Some(band);
+                self.eq_dragging_band = if dragging { Some(band) } else { None };
+                self.state.set_eq_band(band, gain);
+                self.audio
+                    .update_eq(self.state.eq.enabled, &self.state.eq.gains);
+                if !dragging {
+                    let _ = storage::save_state(&self.state.to_persisted());
+                }
+                Task::none()
+            }
+            Message::SettingsEqResetFlat => {
+                self.state.reset_eq();
+                self.audio
+                    .update_eq(self.state.eq.enabled, &self.state.eq.gains);
+                let _ = storage::save_state(&self.state.to_persisted());
+                Task::none()
+            }
+            Message::SettingsSetLanguage(lang) => {
+                self.state.language = lang.to_string();
+                self.refresh_visuals();
+                let _ = storage::save_state(&self.state.to_persisted());
+                Task::none()
+            }
+            Message::SettingsScrolled => {
+                self.settings_last_scroll = Some(Instant::now());
+                Task::none()
+            }
             Message::KeyPressed(key, modifiers) => {
                 // 屏蔽系统上下文菜单键与 Shift+F10
                 if key == Key::Named(Named::ContextMenu)
@@ -1418,7 +1863,9 @@ impl App {
                     return Task::none();
                 }
                 if key == Key::Named(Named::Escape) {
-                    if self.renaming_track_id.is_some() {
+                    if self.eq_saving_preset {
+                        return self.update(Message::SettingsEqPresetCancel);
+                    } else if self.renaming_track_id.is_some() {
                         return self.update(Message::SongRenameCancel);
                     } else if self.playlist_menu.is_some() {
                         return self.update(Message::ClosePlaylistMenu);
@@ -1436,6 +1883,26 @@ impl App {
                         }
                     }
                     return Task::none();
+                }
+                // 设置页音效分组：已聚焦 EQ 推子时支持键盘上下微调 ±0.5dB 与 Home/End 极值
+                if self.show_settings
+                    && self.settings_tab == SettingsTab::Sound
+                    && self.state.eq.enabled
+                    && !self.eq_saving_preset
+                {
+                    if let Some(band) = self.eq_focused_band {
+                        let cur = self.state.eq.gains.get(band).copied().unwrap_or(0.0);
+                        let next = match key {
+                            Key::Named(Named::ArrowUp) => Some((cur + 0.5).min(12.0)),
+                            Key::Named(Named::ArrowDown) => Some((cur - 0.5).max(-12.0)),
+                            Key::Named(Named::Home) => Some(-12.0),
+                            Key::Named(Named::End) => Some(12.0),
+                            _ => None,
+                        };
+                        if let Some(g) = next {
+                            return self.update(Message::SettingsEqBandChanged(band, g, false));
+                        }
+                    }
                 }
                 // 以下全局快捷键仅在无文本输入框聚焦且非设置页时触发
                 if !self.has_active_text_input() && !self.show_settings {
@@ -1556,6 +2023,12 @@ impl App {
                 if let Some(ref undo) = self.state.deleted_playlist_undo {
                     if now >= undo.expires_at {
                         self.state.deleted_playlist_undo = None;
+                    }
+                }
+                // 3 秒「清空列表」二次确认自动超时恢复
+                if let Some(deadline) = self.clear_confirm_until {
+                    if now >= deadline {
+                        self.clear_confirm_until = None;
                     }
                 }
                 Task::none()
@@ -2030,23 +2503,83 @@ impl App {
             .into()
     }
 
-    /// 设置页占位（Step 10 替换为完整 5 分组设置中心）
+    /// 五分组设置中心视图
     fn view_settings_placeholder(&self) -> Element<'_, Message> {
-        let p = self.palette;
-        let t = self.texts;
-        container(
-            column![
-                text(t.settings).size(18).color(p.text_primary),
-                text("Esc / Ctrl+,").size(12).color(p.text_tertiary),
-            ]
-            .spacing(8)
-            .align_x(Alignment::Center),
+        let scroll_vis = self
+            .settings_last_scroll
+            .map(|ts| ts.elapsed() < Duration::from_millis(2000))
+            .unwrap_or(false);
+        let clear_armed = self
+            .clear_confirm_until
+            .map(|deadline| Instant::now() < deadline)
+            .unwrap_or(false);
+
+        settings_view::view(
+            settings_view::SettingsViewProps {
+                palette: self.palette,
+                texts: self.texts,
+                active_tab: self.settings_tab,
+                theme: &self.state.theme,
+                accent_color: &self.state.accent_color,
+                close_to_tray: self.state.close_behavior != "exit",
+                desktop_lyrics_enabled: self.state.desktop_lyrics_enabled,
+                desktop_lyrics_font_size: self.state.desktop_lyrics_font_size,
+                default_apps: &self.default_apps_status,
+                watched_folders: &self.state.watched_folders,
+                lyric_folders: &self.state.lyric_folders,
+                total_tracks: self.state.tracks.len(),
+                scanning: self.scanning_library,
+                clear_confirm_armed: clear_armed,
+                eq: &self.state.eq,
+                eq_focused_band: self.eq_focused_band,
+                eq_dragging_band: self.eq_dragging_band,
+                eq_saving_preset: self.eq_saving_preset,
+                eq_preset_name: &self.eq_preset_name,
+                eq_preset_error: self.eq_preset_error,
+                language: &self.state.language,
+                scrollbar_visible: scroll_vis,
+            },
+            settings_view::SettingsViewCallbacks {
+                on_back: Message::SettingsBack,
+                on_select_tab: Message::SettingsSelectTab,
+                on_set_theme: Message::SettingsSetTheme,
+                on_set_accent: Message::SettingsSetAccent,
+                on_pick_custom_accent: Message::SettingsPickCustomAccent,
+                on_set_close_to_tray: Message::SettingsSetCloseToTray,
+                on_toggle_desktop_lyrics: Message::SettingsToggleDesktopLyrics,
+                on_desktop_lyrics_font_change: Message::SettingsDesktopLyricsFontChanged,
+                on_desktop_lyrics_font_release: Message::SettingsDesktopLyricsFontReleased,
+                on_set_as_default: Message::SettingsRequestSetDefault,
+                on_refresh_default_apps: Message::SettingsRefreshDefaultApps,
+                on_add_music_folder: Message::SettingsAddMusicFolder,
+                on_remove_music_folder: Message::SettingsRemoveMusicFolder,
+                on_rescan_music: Message::SettingsRescanMusic,
+                on_add_lyric_folder: Message::SettingsAddLyricFolder,
+                on_remove_lyric_folder: Message::SettingsRemoveLyricFolder,
+                on_rescan_lyrics: Message::SettingsRescanLyrics,
+                on_clear_list_click: Message::SettingsClearListClick,
+                on_toggle_eq_bypass: Message::SettingsToggleEqBypass,
+                on_apply_eq_preset: Message::SettingsApplyEqPreset,
+                on_delete_eq_preset: Message::SettingsDeleteEqPreset,
+                on_start_save_eq_preset: Message::SettingsStartSaveEqPreset,
+                on_eq_preset_input: Message::SettingsEqPresetInput,
+                on_eq_preset_confirm: Message::SettingsEqPresetConfirm,
+                on_eq_preset_cancel: Message::SettingsEqPresetCancel,
+                on_eq_band_change: Message::SettingsEqBandChanged,
+                on_eq_reset_flat: Message::SettingsEqResetFlat,
+                on_set_language: Message::SettingsSetLanguage,
+                on_scroll: Message::SettingsScrolled,
+            },
         )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center)
-        .into()
+    }
+
+    fn start_library_rescan(&mut self) -> Task<Message> {
+        self.scanning_library = true;
+        let folders = self.state.watched_folders.clone();
+        Task::perform(
+            async move { scanner::scan_folders_async(folders).await },
+            Message::SettingsMusicScanFinished,
+        )
     }
 
     /// 无边框窗口四周 8 方向 5px 透明缩放热区
@@ -2140,6 +2673,7 @@ impl App {
                     Some(Message::GlobalMouseReleased)
                 }
                 iced::Event::Window(window::Event::Unfocused) => Some(Message::WindowUnfocused),
+                iced::Event::Window(window::Event::Focused) => Some(Message::WindowFocused),
                 _ => None,
             }),
             iced::time::every(Duration::from_secs(2)).map(Message::SystemPollTick),

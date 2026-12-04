@@ -3,5 +3,6 @@
 pub mod lyrics_panel;
 pub mod player_controls;
 pub mod playlist_sidebar;
+pub mod settings_view;
 pub mod song_list;
 pub mod title_bar;

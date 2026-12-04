@@ -1,0 +1,1462 @@
+//! 五分组设置中心（常规、默认程序、音乐库、音效 10 段均衡器、语言）
+
+use iced::event;
+use iced::mouse;
+use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke, Text as CanvasText};
+use iced::widget::{
+    button, column, container, row, scrollable, slider, text, text_input, tooltip, Space,
+};
+use iced::{
+    Alignment, Background, Border, Color, Element, Font, Length, Padding, Point, Rectangle,
+    Renderer, Shadow, Size, Theme,
+};
+
+use crate::i18n::Texts;
+use crate::models::EqSettings;
+use crate::services::default_apps::DefaultAppStatus;
+use crate::ui::icons::{icon_svg, IconKind};
+use crate::ui::theme::{
+    auto_hide_scrollable_style, hex_to_color, tooltip_container_style, with_alpha, UiPalette,
+};
+use crate::ui::widgets::inline_confirm;
+use crate::utils::accent::ACCENT_PRESETS;
+use crate::utils::equalizer::{
+    gain_to_percent, percent_to_gain, BAND_FREQUENCIES, BUILTIN_PRESETS, MAX_CUSTOM_PRESETS,
+};
+
+fn format_band_label(freq: u32) -> String {
+    if freq >= 1000 {
+        format!("{}k", freq / 1000)
+    } else {
+        freq.to_string()
+    }
+}
+
+fn format_gain(gain: f64) -> String {
+    if gain > 0.05 {
+        format!("+{gain:.1}")
+    } else if gain < -0.05 {
+        format!("{gain:.1}")
+    } else {
+        "0.0".to_string()
+    }
+}
+
+/// 设置页五个分组
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    General,
+    DefaultApps,
+    Library,
+    Sound,
+    Language,
+}
+
+pub fn eq_preset_input_id() -> text_input::Id {
+    text_input::Id::new("settings-eq-preset-input")
+}
+
+/// 设置页视图参数
+pub struct SettingsViewProps<'a> {
+    pub palette: UiPalette,
+    pub texts: &'a Texts,
+    pub active_tab: SettingsTab,
+    pub theme: &'a str,
+    pub accent_color: &'a str,
+    pub close_to_tray: bool,
+    pub desktop_lyrics_enabled: bool,
+    pub desktop_lyrics_font_size: u32,
+    pub default_apps: &'a [DefaultAppStatus],
+    pub watched_folders: &'a [String],
+    pub lyric_folders: &'a [String],
+    pub total_tracks: usize,
+    pub scanning: bool,
+    pub clear_confirm_armed: bool,
+    pub eq: &'a EqSettings,
+    pub eq_focused_band: Option<usize>,
+    pub eq_dragging_band: Option<usize>,
+    pub eq_saving_preset: bool,
+    pub eq_preset_name: &'a str,
+    pub eq_preset_error: Option<&'a str>,
+    pub language: &'a str,
+    pub scrollbar_visible: bool,
+}
+
+/// 设置页消息回调
+pub struct SettingsViewCallbacks<M> {
+    pub on_back: M,
+    pub on_select_tab: fn(SettingsTab) -> M,
+    pub on_set_theme: fn(&'static str) -> M,
+    pub on_set_accent: fn(String) -> M,
+    pub on_pick_custom_accent: M,
+    pub on_set_close_to_tray: fn(bool) -> M,
+    pub on_toggle_desktop_lyrics: M,
+    pub on_desktop_lyrics_font_change: fn(u32) -> M,
+    pub on_desktop_lyrics_font_release: M,
+    pub on_set_as_default: M,
+    pub on_refresh_default_apps: M,
+    pub on_add_music_folder: M,
+    pub on_remove_music_folder: fn(String) -> M,
+    pub on_rescan_music: M,
+    pub on_add_lyric_folder: M,
+    pub on_remove_lyric_folder: fn(String) -> M,
+    pub on_rescan_lyrics: M,
+    pub on_clear_list_click: M,
+    pub on_toggle_eq_bypass: M,
+    pub on_apply_eq_preset: fn(String) -> M,
+    pub on_delete_eq_preset: fn(String) -> M,
+    pub on_start_save_eq_preset: M,
+    pub on_eq_preset_input: fn(String) -> M,
+    pub on_eq_preset_confirm: M,
+    pub on_eq_preset_cancel: M,
+    pub on_eq_band_change: fn(usize, f64, bool) -> M,
+    pub on_eq_reset_flat: M,
+    pub on_set_language: fn(&'static str) -> M,
+    pub on_scroll: M,
+}
+
+/// 26×26 锥形彩虹自定义取色圆环 Canvas
+struct RainbowRingCanvas {
+    inner_bg: Color,
+    is_custom_active: bool,
+    accent: Color,
+}
+
+impl<M> canvas::Program<M> for RainbowRingCanvas {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let cx = bounds.width * 0.5;
+        let cy = bounds.height * 0.5;
+        let r_outer = 12.0_f32;
+        let segs = 24usize;
+        for i in 0..segs {
+            let a0 = (i as f32 / segs as f32) * std::f32::consts::TAU;
+            let a1 = ((i + 1) as f32 / segs as f32) * std::f32::consts::TAU;
+            let hue = (i as f32 / segs as f32) * 360.0;
+            let col = hue_to_color(hue);
+            let wedge = Path::new(|b| {
+                b.move_to(Point::new(cx, cy));
+                b.line_to(Point::new(cx + r_outer * a0.cos(), cy + r_outer * a0.sin()));
+                b.line_to(Point::new(cx + r_outer * a1.cos(), cy + r_outer * a1.sin()));
+                b.close();
+            });
+            frame.fill(&wedge, col);
+        }
+        let inner = Path::circle(Point::new(cx, cy), 8.0);
+        frame.fill(
+            &inner,
+            if self.is_custom_active {
+                self.accent
+            } else {
+                self.inner_bg
+            },
+        );
+        vec![frame.into_geometry()]
+    }
+}
+
+fn hue_to_color(h: f32) -> Color {
+    let c = 0.85_f32;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = 0.12_f32;
+    let (r, g, b) = if h < 60.0 {
+        (c, x, 0.0)
+    } else if h < 120.0 {
+        (x, c, 0.0)
+    } else if h < 180.0 {
+        (0.0, c, x)
+    } else if h < 240.0 {
+        (0.0, x, c)
+    } else if h < 300.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    Color::from_rgb(r + m, g + m, b + m)
+}
+
+/// 10 段竖向均衡器推子 Canvas（每列 6×112 轨道、50% 中心基准线、上下延伸填充柱、16×8→19×10 拇指）
+struct EqFadersCanvas<M> {
+    palette: UiPalette,
+    enabled: bool,
+    gains: [f64; 10],
+    focused_band: Option<usize>,
+    dragging_band: Option<usize>,
+    on_band_change: fn(usize, f64, bool) -> M,
+}
+
+#[derive(Default)]
+struct EqFadersState {
+    hovered_band: Option<usize>,
+}
+
+impl<M: Clone> canvas::Program<M> for EqFadersCanvas<M> {
+    type State = EqFadersState;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: canvas::Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> (event::Status, Option<M>) {
+        if !self.enabled {
+            state.hovered_band = None;
+            return (event::Status::Ignored, None);
+        }
+
+        let col_w = (bounds.width / 10.0).max(1.0);
+        let track_top = 24.0_f32;
+        let track_h = 112.0_f32;
+
+        let band_from_x =
+            |x: f32| -> usize { (((x - bounds.x) / col_w).floor() as isize).clamp(0, 9) as usize };
+        let gain_from_y = |y: f32| -> f64 {
+            let rel_y = (y - bounds.y - track_top).clamp(0.0, track_h);
+            let pct = 1.0 - (rel_y / track_h); // 顶部 1.0 (+12dB)，底部 0.0 (-12dB)
+            let raw = percent_to_gain(pct as f64);
+            (raw * 2.0).round() / 2.0 // 0.5 dB 步进对齐
+        };
+
+        match event {
+            canvas::Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                state.hovered_band = if bounds.contains(position) {
+                    Some(band_from_x(position.x))
+                } else {
+                    None
+                };
+                if let Some(band) = self.dragging_band {
+                    let g = gain_from_y(position.y);
+                    return (
+                        event::Status::Captured,
+                        Some((self.on_band_change)(band, g, true)),
+                    );
+                }
+            }
+            canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if let Some(pos) = cursor.position() {
+                    if bounds.contains(pos) {
+                        let band = band_from_x(pos.x);
+                        let g = gain_from_y(pos.y);
+                        return (
+                            event::Status::Captured,
+                            Some((self.on_band_change)(band, g, true)),
+                        );
+                    }
+                }
+            }
+            canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                if let Some(band) = self.dragging_band {
+                    let g = cursor
+                        .position()
+                        .map(|p| gain_from_y(p.y))
+                        .unwrap_or(self.gains[band]);
+                    return (
+                        event::Status::Captured,
+                        Some((self.on_band_change)(band, g, false)),
+                    );
+                }
+            }
+            _ => {}
+        }
+        (event::Status::Ignored, None)
+    }
+
+    fn mouse_interaction(
+        &self,
+        state: &Self::State,
+        _bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        if self.enabled && (state.hovered_band.is_some() || self.dragging_band.is_some()) {
+            mouse::Interaction::Pointer
+        } else {
+            mouse::Interaction::default()
+        }
+    }
+
+    fn draw(
+        &self,
+        state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let p = self.palette;
+        let alpha = if self.enabled { 1.0 } else { 0.45 };
+        let col_w = bounds.width / 10.0;
+        let track_w = 6.0_f32;
+        let track_top = 24.0_f32;
+        let track_h = 112.0_f32;
+        let mid_y = track_top + track_h * 0.5;
+
+        for (i, &freq) in BAND_FREQUENCIES.iter().enumerate() {
+            let cx = col_w * (i as f32 + 0.5);
+            let gain = self.gains[i];
+            let pct = gain_to_percent(gain); // 0.0 (-12) .. 1.0 (+12)
+            let thumb_y = track_top + (1.0 - pct) * track_h;
+            let active = self.enabled
+                && (state.hovered_band == Some(i)
+                    || self.dragging_band == Some(i)
+                    || self.focused_band == Some(i));
+
+            // 顶部实时分贝文本
+            frame.fill_text(CanvasText {
+                content: format_gain(gain),
+                position: Point::new(cx, 10.0),
+                color: with_alpha(if active { p.accent } else { p.text_secondary }, alpha),
+                size: 10.0.into(),
+                font: Font::with_name("Segoe UI"),
+                horizontal_alignment: iced::alignment::Horizontal::Center,
+                vertical_alignment: iced::alignment::Vertical::Center,
+                ..Default::default()
+            });
+
+            // 6×112 竖向底轨
+            let rail = Path::rounded_rectangle(
+                Point::new(cx - track_w * 0.5, track_top),
+                Size::new(track_w, track_h),
+                3.0.into(),
+            );
+            frame.fill(&rail, with_alpha(p.track_bg, alpha));
+
+            // 50% 中心基准横线
+            let center_line = Path::line(Point::new(cx - 8.0, mid_y), Point::new(cx + 8.0, mid_y));
+            frame.stroke(
+                &center_line,
+                Stroke::default()
+                    .with_color(with_alpha(p.border_strong, alpha))
+                    .with_width(1.0),
+            );
+
+            // 从 50% 中心向上/向下延伸的 accent 填充柱
+            let fill_top = thumb_y.min(mid_y);
+            let fill_h = (thumb_y - mid_y).abs();
+            if fill_h > 0.5 {
+                let bar = Path::rounded_rectangle(
+                    Point::new(cx - track_w * 0.5, fill_top),
+                    Size::new(track_w, fill_h),
+                    3.0.into(),
+                );
+                frame.fill(&bar, with_alpha(p.accent, alpha));
+            }
+
+            // 拇指横块（常态 16×8，悬停/拖动 19×10）
+            let (tw, th) = if active {
+                (19.0_f32, 10.0_f32)
+            } else {
+                (16.0_f32, 8.0_f32)
+            };
+            let thumb = Path::rounded_rectangle(
+                Point::new(cx - tw * 0.5, thumb_y - th * 0.5),
+                Size::new(tw, th),
+                3.0.into(),
+            );
+            frame.fill(&thumb, with_alpha(p.accent, alpha));
+
+            // 底部频点标签
+            frame.fill_text(CanvasText {
+                content: format_band_label(freq),
+                position: Point::new(cx, track_top + track_h + 16.0),
+                color: with_alpha(p.text_tertiary, alpha),
+                size: 10.0.into(),
+                font: Font::with_name("Segoe UI"),
+                horizontal_alignment: iced::alignment::Horizontal::Center,
+                vertical_alignment: iced::alignment::Vertical::Center,
+                ..Default::default()
+            });
+        }
+
+        vec![frame.into_geometry()]
+    }
+}
+
+/// 渲染设置页主视图
+pub fn view<'a, M: Clone + 'a>(
+    props: SettingsViewProps<'a>,
+    cb: SettingsViewCallbacks<M>,
+) -> Element<'a, M> {
+    let p = props.palette;
+    let t = props.texts;
+
+    // 顶部 44px 返回栏
+    let back_btn = button(
+        container(icon_svg(IconKind::BackArrow, 16.0, p.text_secondary))
+            .width(28.0)
+            .height(28.0)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+    )
+    .padding(0)
+    .style(move |_theme: &Theme, status: button::Status| {
+        let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: if h {
+                Some(Background::Color(p.hover))
+            } else {
+                None
+            },
+            text_color: if h { p.text_primary } else { p.text_secondary },
+            border: Border {
+                radius: 6.0.into(),
+                ..Default::default()
+            },
+            shadow: Shadow::default(),
+        }
+    })
+    .on_press(cb.on_back.clone());
+
+    let header = column![
+        container(
+            row![
+                back_btn,
+                text(t.settings_title)
+                    .size(13)
+                    .font(Font {
+                        weight: iced::font::Weight::Semibold,
+                        ..Font::with_name("Microsoft YaHei")
+                    })
+                    .color(p.text_primary),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .height(43.0)
+        .padding([0, 14])
+        .align_y(Alignment::Center),
+        container(Space::with_height(1.0))
+            .width(Length::Fill)
+            .height(1.0)
+            .style(move |_theme: &Theme| container::Style {
+                background: Some(Background::Color(p.border)),
+                ..Default::default()
+            }),
+    ];
+
+    // 左侧 130px 导航栏
+    let nav_items = [
+        (SettingsTab::General, t.general),
+        (SettingsTab::DefaultApps, t.default_apps),
+        (SettingsTab::Library, t.library),
+        (SettingsTab::Sound, t.sound),
+        (SettingsTab::Language, t.language),
+    ];
+    let mut nav_col = column![].spacing(2).width(Length::Fill);
+    for (tab, label) in nav_items {
+        let active = props.active_tab == tab;
+        let btn =
+            button(
+                text(label)
+                    .size(12)
+                    .color(if active { p.accent } else { p.text_secondary }),
+            )
+            .width(Length::Fill)
+            .height(32.0)
+            .padding([0, 12])
+            .style(move |_theme: &Theme, status: button::Status| {
+                let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: if active {
+                        Some(Background::Color(p.accent_soft))
+                    } else if h {
+                        Some(Background::Color(p.hover))
+                    } else {
+                        None
+                    },
+                    text_color: if active { p.accent } else { p.text_secondary },
+                    border: Border {
+                        radius: 6.0.into(),
+                        ..Default::default()
+                    },
+                    shadow: Shadow::default(),
+                }
+            })
+            .on_press((cb.on_select_tab)(tab));
+        nav_col = nav_col.push(btn);
+    }
+
+    let left_nav = container(nav_col)
+        .width(130.0)
+        .height(Length::Fill)
+        .padding(10)
+        .style(move |_theme: &Theme| container::Style {
+            background: Some(Background::Color(p.bg_secondary)),
+            ..Default::default()
+        });
+
+    let nav_divider = container(Space::with_width(1.0))
+        .width(1.0)
+        .height(Length::Fill)
+        .style(move |_theme: &Theme| container::Style {
+            background: Some(Background::Color(p.border)),
+            ..Default::default()
+        });
+
+    // 右侧内容区
+    let tab_content: Element<'a, M> = match props.active_tab {
+        SettingsTab::General => view_general(&props, &cb),
+        SettingsTab::DefaultApps => view_default_apps(&props, &cb),
+        SettingsTab::Library => view_library(&props, &cb),
+        SettingsTab::Sound => view_sound(&props, &cb),
+        SettingsTab::Language => view_language(&props, &cb),
+    };
+
+    let on_scroll_msg = cb.on_scroll;
+    let right_scroll = scrollable(container(tab_content).width(Length::Fill).padding([20, 24]))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .on_scroll(move |_| on_scroll_msg.clone())
+        .direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new().width(8).scroller_width(8),
+        ))
+        .style(auto_hide_scrollable_style(p, props.scrollbar_visible));
+
+    let body = row![left_nav, nav_divider, right_scroll]
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+    column![header, body]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
+fn view_general<'a, M: Clone + 'a>(
+    props: &SettingsViewProps<'a>,
+    cb: &SettingsViewCallbacks<M>,
+) -> Element<'a, M> {
+    let p = props.palette;
+    let t = props.texts;
+
+    // 1. 应用信息卡片
+    let about_card = container(
+        column![
+            row![
+                text("FlashMusic")
+                    .size(14)
+                    .font(Font {
+                        weight: iced::font::Weight::Semibold,
+                        ..Font::with_name("Microsoft YaHei")
+                    })
+                    .color(p.text_primary),
+                text("v0.1.0").size(11).color(p.text_tertiary),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            text(t.about_desc).size(12).color(p.text_secondary),
+        ]
+        .spacing(4),
+    )
+    .width(Length::Fill)
+    .max_width(480.0)
+    .padding([12, 14])
+    .style(move |_theme: &Theme| container::Style {
+        background: Some(Background::Color(p.bg_secondary)),
+        border: Border {
+            color: p.border,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..Default::default()
+    });
+
+    // 2. 主题三选一
+    let theme_cards = column![
+        radio_card(
+            p,
+            t.follow_system,
+            props.theme == "system",
+            (cb.on_set_theme)("system")
+        ),
+        radio_card(p, t.dark, props.theme == "dark", (cb.on_set_theme)("dark")),
+        radio_card(
+            p,
+            t.light,
+            props.theme == "light",
+            (cb.on_set_theme)("light")
+        ),
+    ]
+    .spacing(6)
+    .max_width(260.0);
+
+    // 3. 主题色（6 枚预设圆点 + 彩虹自定义圆环 + 恢复默认）
+    let mut color_row = row![].spacing(10).align_y(Alignment::Center);
+    let preset_names = [
+        t.accent_violet,
+        t.accent_blue,
+        t.accent_cyan,
+        t.accent_green,
+        t.accent_amber,
+        t.accent_rose,
+    ];
+    let mut is_preset_match = false;
+    for (idx, (_, hex)) in ACCENT_PRESETS.iter().enumerate() {
+        let selected = props.accent_color.eq_ignore_ascii_case(hex)
+            || (idx == 0 && props.accent_color == "default");
+        if selected {
+            is_preset_match = true;
+        }
+        let dot_color = hex_to_color(hex);
+        let dot_inner: Element<'a, M> = if selected {
+            icon_svg(IconKind::Check, 14.0, Color::WHITE).into()
+        } else {
+            Space::with_width(0.0).into()
+        };
+        let dot_btn = button(
+            container(dot_inner)
+                .width(26.0)
+                .height(26.0)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .padding(0)
+        .style(
+            move |_theme: &Theme, _status: button::Status| button::Style {
+                background: Some(Background::Color(dot_color)),
+                text_color: Color::WHITE,
+                border: Border {
+                    color: if selected {
+                        p.text_primary
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                    width: if selected { 2.0 } else { 0.0 },
+                    radius: 13.0.into(),
+                },
+                shadow: Shadow::default(),
+            },
+        )
+        .on_press((cb.on_set_accent)((*hex).to_string()));
+
+        color_row = color_row.push(
+            tooltip(
+                dot_btn,
+                container(text(preset_names[idx]).size(11)).padding([3, 6]),
+                tooltip::Position::Top,
+            )
+            .style(tooltip_container_style(p)),
+        );
+    }
+
+    let is_custom = !is_preset_match && props.accent_color != "default";
+    let custom_ring = tooltip(
+        button(
+            Canvas::new(RainbowRingCanvas {
+                inner_bg: p.bg_secondary,
+                is_custom_active: is_custom,
+                accent: p.accent,
+            })
+            .width(26.0)
+            .height(26.0),
+        )
+        .padding(0)
+        .style(|_theme: &Theme, _status: button::Status| button::Style {
+            background: None,
+            ..Default::default()
+        })
+        .on_press(cb.on_pick_custom_accent.clone()),
+        container(text(t.custom_color).size(11)).padding([3, 6]),
+        tooltip::Position::Top,
+    )
+    .style(tooltip_container_style(p));
+    color_row = color_row.push(custom_ring);
+
+    let reset_btn = button(text(t.reset_color).size(11).color(p.text_secondary))
+        .padding([4, 8])
+        .style(move |_theme: &Theme, status: button::Status| {
+            let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: if h {
+                    Some(Background::Color(p.hover))
+                } else {
+                    None
+                },
+                text_color: if h { p.accent } else { p.text_secondary },
+                border: Border {
+                    radius: 5.0.into(),
+                    ..Default::default()
+                },
+                shadow: Shadow::default(),
+            }
+        })
+        .on_press((cb.on_set_accent)("default".to_string()));
+    color_row = color_row.push(reset_btn);
+
+    // 4. 关闭窗口行为（最小化到托盘在前，直接退出在后）
+    let close_cards = column![
+        radio_card(
+            p,
+            t.close_tray,
+            props.close_to_tray,
+            (cb.on_set_close_to_tray)(true),
+        ),
+        radio_card(
+            p,
+            t.close_exit,
+            !props.close_to_tray,
+            (cb.on_set_close_to_tray)(false),
+        ),
+    ]
+    .spacing(6)
+    .max_width(260.0);
+
+    // 5. 桌面歌词开关与字号滑杆
+    let dl_switch_row = container(
+        row![
+            text(t.desktop_lyrics)
+                .size(12)
+                .color(p.text_primary)
+                .width(Length::Fill),
+            capsule_switch(
+                p,
+                props.desktop_lyrics_enabled,
+                cb.on_toggle_desktop_lyrics.clone(),
+            ),
+        ]
+        .align_y(Alignment::Center),
+    )
+    .max_width(320.0)
+    .padding([10, 12])
+    .style(move |_theme: &Theme| container::Style {
+        background: Some(Background::Color(p.bg_secondary)),
+        border: Border {
+            color: p.border,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..Default::default()
+    });
+
+    let font_alpha = if props.desktop_lyrics_enabled {
+        1.0
+    } else {
+        0.45
+    };
+    let mut font_slider = slider(
+        16..=48,
+        props.desktop_lyrics_font_size,
+        cb.on_desktop_lyrics_font_change,
+    )
+    .width(160.0);
+    if props.desktop_lyrics_enabled {
+        font_slider = font_slider.on_release(cb.on_desktop_lyrics_font_release.clone());
+    }
+    let font_row = row![
+        text(t.desktop_lyrics_font_size)
+            .size(12)
+            .color(with_alpha(p.text_secondary, font_alpha)),
+        font_slider,
+        text(format!("{}px", props.desktop_lyrics_font_size))
+            .size(11)
+            .color(with_alpha(p.text_tertiary, font_alpha)),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+
+    column![
+        about_card,
+        section_title(p, t.theme),
+        theme_cards,
+        section_title(p, t.accent_color),
+        color_row,
+        text(t.accent_hint).size(11).color(p.text_tertiary),
+        section_title(p, t.close_behavior),
+        close_cards,
+        section_title(p, t.desktop_lyrics),
+        dl_switch_row,
+        font_row,
+        text(t.desktop_lyrics_hint).size(11).color(p.text_tertiary),
+    ]
+    .spacing(10)
+    .into()
+}
+
+fn view_default_apps<'a, M: Clone + 'a>(
+    props: &SettingsViewProps<'a>,
+    cb: &SettingsViewCallbacks<M>,
+) -> Element<'a, M> {
+    let p = props.palette;
+    let t = props.texts;
+
+    let mut list = column![].spacing(6).max_width(440.0);
+    for st in props.default_apps {
+        let status_el: Element<'a, M> = if st.is_default {
+            text(t.default_yes).size(12).color(p.accent).into()
+        } else if st.handler_name.is_empty() {
+            text(t.default_none).size(12).color(p.text_tertiary).into()
+        } else {
+            text(t.default_by(&st.handler_name))
+                .size(12)
+                .color(p.text_secondary)
+                .into()
+        };
+
+        let card = container(
+            row![
+                text(st.ext.to_ascii_uppercase())
+                    .size(12)
+                    .font(Font {
+                        weight: iced::font::Weight::Semibold,
+                        ..Font::with_name("Segoe UI")
+                    })
+                    .color(p.text_primary)
+                    .width(Length::Fill),
+                status_el,
+            ]
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([9, 12])
+        .style(move |_theme: &Theme| container::Style {
+            background: Some(Background::Color(p.bg_secondary)),
+            border: Border {
+                color: p.border,
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            ..Default::default()
+        });
+        list = list.push(card);
+    }
+
+    let primary_btn = button(text(t.set_as_default).size(12).color(Color::WHITE))
+        .padding([7, 14])
+        .style(move |_theme: &Theme, status: button::Status| {
+            let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: Some(Background::Color(if h { p.brand_from } else { p.accent })),
+                text_color: Color::WHITE,
+                border: Border {
+                    radius: 6.0.into(),
+                    ..Default::default()
+                },
+                shadow: Shadow::default(),
+            }
+        })
+        .on_press(cb.on_set_as_default.clone());
+
+    let refresh_btn = outlined_btn(p, t.refresh_status, cb.on_refresh_default_apps.clone());
+
+    column![
+        text(t.default_apps_hint).size(12).color(p.text_secondary),
+        section_title(p, t.default_apps_formats),
+        list,
+        Space::with_height(4.0),
+        row![primary_btn, refresh_btn]
+            .spacing(10)
+            .align_y(Alignment::Center),
+    ]
+    .spacing(10)
+    .into()
+}
+
+fn view_library<'a, M: Clone + 'a>(
+    props: &SettingsViewProps<'a>,
+    cb: &SettingsViewCallbacks<M>,
+) -> Element<'a, M> {
+    let p = props.palette;
+    let t = props.texts;
+    let scanning = props.scanning;
+    let clear_armed = props.clear_confirm_armed;
+
+    // 1. 监控文件夹
+    let mut music_folders_col = column![].spacing(6).max_width(520.0);
+    for folder in props.watched_folders {
+        music_folders_col = music_folders_col.push(folder_row(
+            p,
+            t.remove,
+            folder.as_str(),
+            (cb.on_remove_music_folder)(folder.clone()),
+        ));
+    }
+    let mut add_music_btn = button(
+        text(if scanning { t.scanning } else { t.add_folder })
+            .size(12)
+            .color(Color::WHITE),
+    )
+    .padding([6, 12])
+    .style(move |_theme: &Theme, status: button::Status| {
+        let h = !scanning && matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: Some(Background::Color(if scanning {
+                with_alpha(p.accent, 0.5)
+            } else if h {
+                p.brand_from
+            } else {
+                p.accent
+            })),
+            text_color: Color::WHITE,
+            border: Border {
+                radius: 6.0.into(),
+                ..Default::default()
+            },
+            shadow: Shadow::default(),
+        }
+    });
+    if !scanning {
+        add_music_btn = add_music_btn.on_press(cb.on_add_music_folder.clone());
+    }
+
+    let rescan_music_btn = outlined_btn(p, t.rescan, cb.on_rescan_music.clone());
+
+    // 2. 歌词文件夹
+    let mut lyric_folders_col = column![].spacing(6).max_width(520.0);
+    if props.lyric_folders.is_empty() {
+        lyric_folders_col = lyric_folders_col.push(
+            text(t.no_lyrics_folders_hint)
+                .size(11)
+                .color(p.text_tertiary),
+        );
+    } else {
+        for folder in props.lyric_folders {
+            lyric_folders_col = lyric_folders_col.push(folder_row(
+                p,
+                t.remove,
+                folder.as_str(),
+                (cb.on_remove_lyric_folder)(folder.clone()),
+            ));
+        }
+    }
+    let add_lyric_btn = outlined_btn(p, t.add_lyrics_folder, cb.on_add_lyric_folder.clone());
+    let rescan_lyric_btn = outlined_btn(p, t.rescan, cb.on_rescan_lyrics.clone());
+
+    // 3. 底部统计与 3 秒二次确认「清空列表」按钮
+    let clear_label = if clear_armed { "?" } else { t.clear_list };
+    let clear_btn =
+        button(
+            text(clear_label)
+                .size(12)
+                .color(if clear_armed { Color::WHITE } else { p.danger }),
+        )
+        .padding([6, 12])
+        .style(move |_theme: &Theme, status: button::Status| {
+            let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: Some(Background::Color(if clear_armed {
+                    p.danger
+                } else if h {
+                    with_alpha(p.danger, 0.14)
+                } else {
+                    Color::TRANSPARENT
+                })),
+                text_color: if clear_armed { Color::WHITE } else { p.danger },
+                border: Border {
+                    color: with_alpha(p.danger, 0.55),
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                shadow: Shadow::default(),
+            }
+        })
+        .on_press(cb.on_clear_list_click.clone());
+
+    let footer = container(
+        row![
+            text(t.imported_songs(props.total_tracks))
+                .size(12)
+                .color(p.text_secondary)
+                .width(Length::Fill),
+            clear_btn,
+        ]
+        .align_y(Alignment::Center),
+    )
+    .max_width(520.0)
+    .padding(Padding {
+        top: 12.0,
+        right: 0.0,
+        bottom: 0.0,
+        left: 0.0,
+    });
+
+    column![
+        section_title(p, t.watched_folders),
+        music_folders_col,
+        row![add_music_btn, rescan_music_btn].spacing(8),
+        Space::with_height(8.0),
+        section_title(p, t.lyrics_folders),
+        lyric_folders_col,
+        row![add_lyric_btn, rescan_lyric_btn].spacing(8),
+        Space::with_height(8.0),
+        container(Space::with_height(1.0))
+            .width(Length::Fill)
+            .max_width(520.0)
+            .height(1.0)
+            .style(move |_theme: &Theme| container::Style {
+                background: Some(Background::Color(p.border)),
+                ..Default::default()
+            }),
+        footer,
+    ]
+    .spacing(10)
+    .into()
+}
+
+fn view_sound<'a, M: Clone + 'a>(
+    props: &SettingsViewProps<'a>,
+    cb: &SettingsViewCallbacks<M>,
+) -> Element<'a, M> {
+    let p = props.palette;
+    let t = props.texts;
+
+    // 顶部「旁通」开关：严格反向绑定 !eq.enabled（默认 eq.enabled == false 时旁通开关点亮！）
+    let bypassed = !props.eq.enabled;
+    let bypass_row = row![
+        text(t.eq_bypass)
+            .size(13)
+            .font(Font {
+                weight: iced::font::Weight::Semibold,
+                ..Font::with_name("Microsoft YaHei")
+            })
+            .color(p.text_primary),
+        Space::with_width(Length::Fill),
+        capsule_switch(p, bypassed, cb.on_toggle_eq_bypass.clone()),
+    ]
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
+    // 预设药丸行（5 内置 + 自定义 + 保存当前）
+    let builtin_names = [t.eq_flat, t.eq_pop, t.eq_rock, t.eq_jazz, t.eq_vocal];
+    let mut presets_row1 = row![].spacing(6).align_y(Alignment::Center);
+    for (idx, preset) in BUILTIN_PRESETS.iter().enumerate() {
+        let active = props.eq.active_preset_id.as_deref() == Some(preset.id);
+        let btn = button(text(builtin_names[idx]).size(11).color(if active {
+            p.accent
+        } else {
+            p.text_secondary
+        }))
+        .padding([4, 10])
+        .style(move |_theme: &Theme, status: button::Status| {
+            let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: if active {
+                    Some(Background::Color(p.accent_soft))
+                } else if h {
+                    Some(Background::Color(p.hover))
+                } else {
+                    None
+                },
+                text_color: if active { p.accent } else { p.text_secondary },
+                border: Border {
+                    color: if active { p.accent } else { p.border_strong },
+                    width: 1.0,
+                    radius: 12.0.into(),
+                },
+                shadow: Shadow::default(),
+            }
+        })
+        .on_press((cb.on_apply_eq_preset)(preset.id.to_string()));
+        presets_row1 = presets_row1.push(btn);
+    }
+
+    // 自定义预设 + 保存当前按钮
+    let mut custom_row = row![].spacing(6).align_y(Alignment::Center);
+    for cp in &props.eq.custom_presets {
+        let active = props.eq.active_preset_id.as_deref() == Some(cp.id.as_str());
+        let apply_btn = button(text(cp.name.as_str()).size(11).color(if active {
+            p.accent
+        } else {
+            p.text_secondary
+        }))
+        .padding([4, 6])
+        .style(|_theme: &Theme, _status: button::Status| button::Style {
+            background: None,
+            ..Default::default()
+        })
+        .on_press((cb.on_apply_eq_preset)(cp.id.clone()));
+
+        let del_btn = tooltip(
+            button(icon_svg(IconKind::Cross, 11.0, p.text_tertiary))
+                .padding([2, 3])
+                .style(|_theme: &Theme, _status: button::Status| button::Style {
+                    background: None,
+                    ..Default::default()
+                })
+                .on_press((cb.on_delete_eq_preset)(cp.id.clone())),
+            container(text(t.eq_delete_preset).size(11)).padding([3, 6]),
+            tooltip::Position::Top,
+        )
+        .style(tooltip_container_style(p));
+
+        let pill = container(row![apply_btn, del_btn].align_y(Alignment::Center))
+            .padding([0, 4])
+            .style(move |_theme: &Theme| container::Style {
+                background: if active {
+                    Some(Background::Color(p.accent_soft))
+                } else {
+                    None
+                },
+                border: Border {
+                    color: if active { p.accent } else { p.border_strong },
+                    width: 1.0,
+                    radius: 12.0.into(),
+                },
+                ..Default::default()
+            });
+        custom_row = custom_row.push(pill);
+    }
+
+    if props.eq_saving_preset {
+        let inp = text_input(t.eq_preset_name, props.eq_preset_name)
+            .id(eq_preset_input_id())
+            .on_input(cb.on_eq_preset_input)
+            .on_submit(cb.on_eq_preset_confirm.clone())
+            .size(11)
+            .padding([3, 6])
+            .width(120.0)
+            .style(
+                move |_theme: &Theme, _status: text_input::Status| text_input::Style {
+                    background: Background::Color(p.bg_input),
+                    border: Border {
+                        color: p.accent,
+                        width: 1.0,
+                        radius: 5.0.into(),
+                    },
+                    icon: p.text_tertiary,
+                    placeholder: p.text_tertiary,
+                    value: p.text_primary,
+                    selection: p.accent_soft_hover,
+                },
+            );
+        custom_row = custom_row.push(
+            row![
+                inp,
+                inline_confirm(
+                    p,
+                    t.cancel,
+                    t.save,
+                    cb.on_eq_preset_cancel.clone(),
+                    cb.on_eq_preset_confirm.clone(),
+                ),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+        );
+    } else if props.eq.custom_presets.len() < MAX_CUSTOM_PRESETS {
+        let save_btn = button(
+            row![
+                icon_svg(IconKind::Plus, 11.0, p.text_secondary),
+                text(t.eq_save_current).size(11).color(p.text_secondary),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+        )
+        .padding([4, 9])
+        .style(move |_theme: &Theme, status: button::Status| {
+            let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: if h {
+                    Some(Background::Color(p.hover))
+                } else {
+                    None
+                },
+                text_color: if h { p.accent } else { p.text_secondary },
+                border: Border {
+                    color: p.border_strong,
+                    width: 1.0,
+                    radius: 12.0.into(),
+                },
+                shadow: Shadow::default(),
+            }
+        })
+        .on_press(cb.on_start_save_eq_preset.clone());
+        custom_row = custom_row.push(save_btn);
+    }
+
+    // 10 段竖向推子 Canvas
+    let mut gains_arr = [0.0; 10];
+    for (i, slot) in gains_arr.iter_mut().enumerate() {
+        *slot = props.eq.gains.get(i).copied().unwrap_or(0.0);
+    }
+    let faders = Canvas::new(EqFadersCanvas {
+        palette: p,
+        enabled: props.eq.enabled,
+        gains: gains_arr,
+        focused_band: props.eq_focused_band,
+        dragging_band: props.eq_dragging_band,
+        on_band_change: cb.on_eq_band_change,
+    })
+    .width(Length::Fill)
+    .height(166.0);
+
+    let reset_btn = button(text(t.eq_reset_flat).size(11).color(p.text_secondary))
+        .padding([4, 8])
+        .style(move |_theme: &Theme, status: button::Status| {
+            let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: if h {
+                    Some(Background::Color(p.hover))
+                } else {
+                    None
+                },
+                text_color: if h { p.accent } else { p.text_secondary },
+                border: Border {
+                    radius: 5.0.into(),
+                    ..Default::default()
+                },
+                shadow: Shadow::default(),
+            }
+        })
+        .on_press(cb.on_eq_reset_flat.clone());
+
+    let mut col = column![
+        bypass_row,
+        text(t.eq_bypass_hint).size(11).color(p.text_tertiary),
+        section_title(p, t.eq_presets),
+        presets_row1,
+        custom_row,
+    ]
+    .spacing(8)
+    .max_width(560.0);
+
+    if let Some(err) = props.eq_preset_error {
+        col = col.push(text(err).size(10).color(p.danger));
+    }
+
+    col = col
+        .push(
+            container(Space::with_height(1.0))
+                .width(Length::Fill)
+                .height(1.0)
+                .style(move |_theme: &Theme| container::Style {
+                    background: Some(Background::Color(p.border)),
+                    ..Default::default()
+                }),
+        )
+        .push(faders)
+        .push(
+            container(Space::with_height(1.0))
+                .width(Length::Fill)
+                .height(1.0)
+                .style(move |_theme: &Theme| container::Style {
+                    background: Some(Background::Color(p.border)),
+                    ..Default::default()
+                }),
+        )
+        .push(
+            row![
+                text("-12 ~ +12 dB")
+                    .size(11)
+                    .color(p.text_tertiary)
+                    .width(Length::Fill),
+                reset_btn,
+            ]
+            .align_y(Alignment::Center),
+        );
+
+    col.into()
+}
+
+fn view_language<'a, M: Clone + 'a>(
+    props: &SettingsViewProps<'a>,
+    cb: &SettingsViewCallbacks<M>,
+) -> Element<'a, M> {
+    let p = props.palette;
+    let t = props.texts;
+
+    column![
+        text(t.language_hint).size(12).color(p.text_secondary),
+        column![
+            radio_card(
+                p,
+                t.follow_system,
+                props.language == "system",
+                (cb.on_set_language)("system"),
+            ),
+            radio_card(
+                p,
+                "中文",
+                props.language == "zh",
+                (cb.on_set_language)("zh")
+            ),
+            radio_card(
+                p,
+                "English",
+                props.language == "en",
+                (cb.on_set_language)("en"),
+            ),
+            radio_card(
+                p,
+                "Русский",
+                props.language == "ru",
+                (cb.on_set_language)("ru"),
+            ),
+        ]
+        .spacing(6)
+        .max_width(260.0),
+    ]
+    .spacing(12)
+    .into()
+}
+
+fn section_title<'a, M: 'a>(p: UiPalette, label: &'a str) -> Element<'a, M> {
+    container(text(label).size(11).color(p.text_tertiary))
+        .padding(Padding {
+            top: 6.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        })
+        .into()
+}
+
+fn radio_card<'a, M: Clone + 'a>(
+    p: UiPalette,
+    label: &'a str,
+    selected: bool,
+    on_press: M,
+) -> Element<'a, M> {
+    let mut r = row![text(label)
+        .size(12)
+        .color(if selected { p.accent } else { p.text_primary })
+        .width(Length::Fill),]
+    .align_y(Alignment::Center);
+    if selected {
+        r = r.push(icon_svg(IconKind::Check, 14.0, p.accent));
+    }
+    button(r)
+        .width(Length::Fill)
+        .padding([9, 12])
+        .style(move |_theme: &Theme, status: button::Status| {
+            let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: Some(Background::Color(if selected {
+                    p.accent_soft
+                } else if h {
+                    p.hover
+                } else {
+                    p.bg_secondary
+                })),
+                text_color: if selected { p.accent } else { p.text_primary },
+                border: Border {
+                    color: if selected { p.accent } else { p.border },
+                    width: 1.0,
+                    radius: 7.0.into(),
+                },
+                shadow: Shadow::default(),
+            }
+        })
+        .on_press(on_press)
+        .into()
+}
+
+/// 34×20 圆角胶囊开关
+fn capsule_switch<'a, M: Clone + 'a>(p: UiPalette, on: bool, on_toggle: M) -> Element<'a, M> {
+    let knob = container(Space::new(14.0, 14.0)).style(|_theme: &Theme| container::Style {
+        background: Some(Background::Color(Color::WHITE)),
+        border: Border {
+            radius: 7.0.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let track = container(knob)
+        .width(34.0)
+        .height(20.0)
+        .padding(3)
+        .align_x(if on { Alignment::End } else { Alignment::Start })
+        .align_y(Alignment::Center)
+        .style(move |_theme: &Theme| container::Style {
+            background: Some(Background::Color(if on { p.accent } else { p.track_bg })),
+            border: Border {
+                radius: 10.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    button(track)
+        .padding(0)
+        .style(|_theme: &Theme, _status: button::Status| button::Style {
+            background: None,
+            ..Default::default()
+        })
+        .on_press(on_toggle)
+        .into()
+}
+
+fn outlined_btn<'a, M: Clone + 'a>(p: UiPalette, label: &'a str, on_press: M) -> Element<'a, M> {
+    button(text(label).size(12).color(p.text_secondary))
+        .padding([6, 12])
+        .style(move |_theme: &Theme, status: button::Status| {
+            let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: if h {
+                    Some(Background::Color(p.hover))
+                } else {
+                    None
+                },
+                text_color: if h { p.text_primary } else { p.text_secondary },
+                border: Border {
+                    color: p.border_strong,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                shadow: Shadow::default(),
+            }
+        })
+        .on_press(on_press)
+        .into()
+}
+
+fn folder_row<'a, M: Clone + 'a>(
+    p: UiPalette,
+    remove_label: &'a str,
+    folder: &str,
+    on_remove: M,
+) -> Element<'a, M> {
+    let del_btn = button(text(remove_label).size(11))
+        .padding([3, 7])
+        .style(move |_theme: &Theme, status: button::Status| {
+            let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: if h {
+                    Some(Background::Color(with_alpha(p.danger, 0.14)))
+                } else {
+                    None
+                },
+                text_color: if h { p.danger } else { p.text_tertiary },
+                border: Border {
+                    radius: 4.0.into(),
+                    ..Default::default()
+                },
+                shadow: Shadow::default(),
+            }
+        })
+        .on_press(on_remove);
+
+    container(
+        row![
+            text(folder.to_string())
+                .size(12)
+                .color(p.text_primary)
+                .wrapping(text::Wrapping::None)
+                .width(Length::Fill),
+            del_btn,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([7, 10])
+    .style(move |_theme: &Theme| container::Style {
+        background: Some(Background::Color(p.bg_secondary)),
+        border: Border {
+            color: p.border,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        ..Default::default()
+    })
+    .into()
+}

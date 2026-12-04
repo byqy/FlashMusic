@@ -1,0 +1,1137 @@
+use crate::models::{
+    EqPreset, EqSettings, LyricPosition, PersistedState, Playlist, Track, WindowState,
+};
+use crate::services::file_ops::RenameResult;
+use crate::utils::accent::normalize_accent;
+use crate::utils::equalizer::{
+    clamp_gain, create_preset_id, find_preset_gains, is_preset_name_taken, normalize_eq_gains,
+    normalize_eq_settings, BAND_FREQUENCIES, MAX_CUSTOM_PRESETS,
+};
+use crate::utils::lyrics::LyricLine;
+use crate::utils::marquee::normalize_desktop_lyrics_font_size;
+use crate::utils::playback::{
+    get_next_index, get_prev_index, merge_scanned_tracks, next_random_usize, PlayMode,
+};
+use crate::utils::playlist::{
+    add_track_id, create_playlist_id, is_playlist_name_taken, move_id, normalize_playlist_name,
+    prune_track_ids, remove_track_id, replace_track_id, resolve_track_ids, FAVORITES_VIEW_ID,
+};
+use crate::utils::search::matches_title;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// 侧栏内容（5 态主界面布局状态机）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SideContent {
+    None,
+    Playlists,
+    Songs,
+}
+
+/// 控制栏点击歌曲名进入全宽歌词前的布局快照
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayoutSnapshot {
+    pub main_is_lyrics: bool,
+    pub side_content: SideContent,
+    pub show_settings: bool,
+}
+
+/// 删除歌单 6 秒可撤销快照
+#[derive(Debug, Clone)]
+pub struct DeletedPlaylistRecord {
+    pub playlist: Playlist,
+    pub index: usize,
+    pub was_active: bool,
+    pub was_source: bool,
+    pub expires_at: Instant,
+}
+
+/// 核心业务状态机（完全与 UI 渲染层解耦，便于单元测试全量覆盖）
+pub struct PlayerState {
+    // ---- 持久化状态 ----
+    pub tracks: Vec<Track>,
+    pub watched_folders: Vec<String>,
+    pub lyric_folders: Vec<String>,
+    pub current_path: Option<String>,
+    pub current_index: Option<usize>,
+    pub position: f64,
+    pub duration: f64,
+    pub volume: f32,
+    pub mode: PlayMode,
+    pub language: String,
+    pub theme: String,
+    pub close_behavior: String,
+    pub accent_color: String,
+    pub playlists: Vec<Playlist>,
+    pub favorite_track_ids: Vec<String>,
+    pub active_playlist_id: Option<String>,
+    pub playing_from_playlist_id: Option<String>,
+    pub sidebar_collapsed: bool,
+    pub eq: EqSettings,
+    pub desktop_lyrics_enabled: bool,
+    pub desktop_lyrics_font_size: u32,
+    pub desktop_lyrics_position: Option<LyricPosition>,
+    pub window_size: WindowState,
+
+    // ---- 非持久化运行时状态 ----
+    pub is_playing: bool,
+    pub is_seeking: bool,
+    pub is_loading: bool,
+    pub needs_resume: bool,
+    pub play_token: u64,
+    pub search_query: String,
+    pub next_up_id: Option<String>,
+    pub next_up_view_id: Option<String>,
+    pub play_history: Vec<String>,
+    pub main_is_lyrics: bool,
+    pub side_content: SideContent,
+    pub full_lyrics_snapshot: Option<LayoutSnapshot>,
+    pub desktop_lyrics_unlocked: bool,
+    pub lyric_index: HashMap<String, String>,
+    pub lyric_index_dirty: bool,
+    pub lyric_index_version: u64,
+    pub current_lyrics: Vec<LyricLine>,
+    pub lyrics_loaded: bool,
+    pub deleted_playlist_undo: Option<DeletedPlaylistRecord>,
+}
+
+impl Default for PlayerState {
+    fn default() -> Self {
+        Self::from_persisted(PersistedState::default())
+    }
+}
+
+impl PlayerState {
+    pub fn from_persisted(p: PersistedState) -> Self {
+        let valid_ids: HashSet<&str> = p.tracks.iter().map(|t| t.id.as_str()).collect();
+        let playlists: Vec<Playlist> = p
+            .playlists
+            .into_iter()
+            .map(|mut pl| {
+                pl.track_ids = prune_track_ids(&pl.track_ids, &valid_ids);
+                pl
+            })
+            .collect();
+        let favorite_track_ids = prune_track_ids(&p.favorite_track_ids, &valid_ids);
+
+        let is_valid_view = |id: &Option<String>| -> bool {
+            match id.as_deref() {
+                None => true,
+                Some(FAVORITES_VIEW_ID) => true,
+                Some(pid) => playlists.iter().any(|pl| pl.id == pid),
+            }
+        };
+
+        let active_playlist_id = if is_valid_view(&p.active_playlist_id) {
+            p.active_playlist_id
+        } else {
+            None
+        };
+        let playing_from_playlist_id = if is_valid_view(&p.playing_from_playlist_id) {
+            p.playing_from_playlist_id
+        } else {
+            None
+        };
+
+        let current_index = p
+            .current_path
+            .as_deref()
+            .and_then(|path| p.tracks.iter().position(|t| t.path == path));
+        // 同步恢复时长，防止启动未点播放时进度条停在 0
+        let duration = current_index
+            .and_then(|idx| p.tracks.get(idx))
+            .map(|t| t.duration as f64)
+            .unwrap_or(0.0);
+        let position = p.position.max(0.0);
+        let needs_resume = current_index.is_some() && position > 0.0;
+        let side_content = if p.sidebar_collapsed {
+            SideContent::None
+        } else {
+            SideContent::Playlists
+        };
+
+        Self {
+            tracks: p.tracks,
+            watched_folders: p.watched_folders,
+            lyric_folders: p.lyric_folders,
+            current_path: p.current_path,
+            current_index,
+            position,
+            duration,
+            volume: (p.volume as f32).clamp(0.0, 1.0),
+            mode: PlayMode::from_str_code(&p.mode),
+            language: if matches!(p.language.as_str(), "system" | "zh" | "en" | "ru") {
+                p.language
+            } else {
+                "system".to_string()
+            },
+            theme: if matches!(p.theme.as_str(), "system" | "dark" | "light") {
+                p.theme
+            } else {
+                "system".to_string()
+            },
+            close_behavior: if matches!(p.close_behavior.as_str(), "tray" | "exit") {
+                p.close_behavior
+            } else {
+                "tray".to_string()
+            },
+            accent_color: normalize_accent(&p.accent_color),
+            playlists,
+            favorite_track_ids,
+            active_playlist_id,
+            playing_from_playlist_id,
+            sidebar_collapsed: p.sidebar_collapsed,
+            eq: normalize_eq_settings(&p.eq),
+            desktop_lyrics_enabled: p.desktop_lyrics_enabled,
+            desktop_lyrics_font_size: normalize_desktop_lyrics_font_size(
+                p.desktop_lyrics_font_size,
+            ),
+            desktop_lyrics_position: p.desktop_lyrics_position,
+            window_size: p.window,
+
+            is_playing: false,
+            is_seeking: false,
+            is_loading: false,
+            needs_resume,
+            play_token: 0,
+            search_query: String::new(),
+            next_up_id: None,
+            next_up_view_id: None,
+            play_history: Vec::new(),
+            main_is_lyrics: false,
+            side_content,
+            full_lyrics_snapshot: None,
+            desktop_lyrics_unlocked: false,
+            lyric_index: HashMap::new(),
+            lyric_index_dirty: true,
+            lyric_index_version: 0,
+            current_lyrics: Vec::new(),
+            lyrics_loaded: true,
+            deleted_playlist_undo: None,
+        }
+    }
+
+    /// 构建落盘快照
+    pub fn to_persisted(&self) -> PersistedState {
+        PersistedState {
+            version: 1,
+            tracks: self.tracks.clone(),
+            watched_folders: self.watched_folders.clone(),
+            current_path: self.current_path.clone(),
+            position: self.position,
+            volume: self.volume as f64,
+            mode: self.mode.as_str().to_string(),
+            language: self.language.clone(),
+            theme: self.theme.clone(),
+            close_behavior: self.close_behavior.clone(),
+            accent_color: self.accent_color.clone(),
+            playlists: self.playlists.clone(),
+            favorite_track_ids: self.favorite_track_ids.clone(),
+            active_playlist_id: self.active_playlist_id.clone(),
+            playing_from_playlist_id: self.playing_from_playlist_id.clone(),
+            sidebar_collapsed: self.sidebar_collapsed,
+            eq: normalize_eq_settings(&self.eq),
+            lyric_folders: self.lyric_folders.clone(),
+            desktop_lyrics_enabled: self.desktop_lyrics_enabled,
+            desktop_lyrics_font_size: normalize_desktop_lyrics_font_size(
+                self.desktop_lyrics_font_size,
+            ),
+            desktop_lyrics_position: self.desktop_lyrics_position,
+            window: self.window_size,
+        }
+    }
+
+    pub fn current_track(&self) -> Option<&Track> {
+        self.current_index.and_then(|i| self.tracks.get(i))
+    }
+
+    pub fn is_favorites_view(&self) -> bool {
+        self.active_playlist_id.as_deref() == Some(FAVORITES_VIEW_ID)
+    }
+
+    pub fn search_visible(&self) -> bool {
+        !self.main_is_lyrics || self.side_content == SideContent::Songs
+    }
+
+    /// 唯一视图序列解析入口（全部歌曲 / 收藏 / 指定歌单；歌单已删则回退全部歌曲）
+    pub fn tracks_for_view(&self, view_id: Option<&str>) -> Vec<Track> {
+        match view_id {
+            None => self.tracks.clone(),
+            Some(FAVORITES_VIEW_ID) => resolve_track_ids(&self.favorite_track_ids, &self.tracks),
+            Some(pid) => match self.playlists.iter().find(|p| p.id == pid) {
+                Some(pl) => resolve_track_ids(&pl.track_ids, &self.tracks),
+                None => self.tracks.clone(),
+            },
+        }
+    }
+
+    /// 当前浏览视图的歌曲序列（仅用于展示与搜索）
+    pub fn view_tracks(&self) -> Vec<Track> {
+        self.tracks_for_view(self.active_playlist_id.as_deref())
+    }
+
+    /// 当前播放队列（严格锁定在 playing_from_playlist_id，不随浏览视图变化）
+    pub fn queue_tracks(&self) -> Vec<Track> {
+        self.tracks_for_view(self.playing_from_playlist_id.as_deref())
+    }
+
+    /// 当前浏览视图经三路搜索过滤后的列表
+    pub fn filtered_tracks(&self) -> Vec<Track> {
+        let view = self.view_tracks();
+        let q = self.search_query.trim();
+        if q.is_empty() {
+            return view;
+        }
+        view.into_iter()
+            .filter(|t| matches_title(&t.title, q))
+            .collect()
+    }
+
+    /// 准备起播 tracks[index]；返回目标曲目路径
+    pub fn prepare_play_at(
+        &mut self,
+        index: usize,
+        record_history: bool,
+        keep_source: bool,
+    ) -> Option<String> {
+        let target = self.tracks.get(index)?.clone();
+        if record_history {
+            if let Some(prev) = self.current_track() {
+                if prev.id != target.id {
+                    self.play_history.push(prev.id.clone());
+                    if self.play_history.len() > 100 {
+                        self.play_history.remove(0);
+                    }
+                }
+            }
+        }
+        self.current_index = Some(index);
+        self.current_path = Some(target.path.clone());
+        if !keep_source {
+            self.playing_from_playlist_id = self.active_playlist_id.clone();
+            self.next_up_id = None;
+            self.next_up_view_id = None;
+        }
+        self.position = 0.0;
+        self.needs_resume = false;
+        self.duration = target.duration as f64;
+        self.play_token = self.play_token.wrapping_add(1);
+        Some(target.path)
+    }
+
+    /// 双击侧栏视图：切换浏览视图并返回该视图应起播的曲目全局索引（空视图只切视图返回 None）
+    pub fn prepare_play_view(&mut self, view_id: Option<&str>) -> Option<usize> {
+        if let Some(id) = view_id {
+            if id != FAVORITES_VIEW_ID && !self.playlists.iter().any(|p| p.id == id) {
+                return None;
+            }
+        }
+        self.active_playlist_id = view_id.map(str::to_string);
+        let queue = self.tracks_for_view(view_id);
+        if queue.is_empty() {
+            return None;
+        }
+        let pos = if self.mode == PlayMode::Shuffle && queue.len() > 1 {
+            next_random_usize(queue.len())
+        } else {
+            0
+        };
+        let target_id = &queue[pos].id;
+        self.tracks.iter().position(|t| &t.id == target_id)
+    }
+
+    /// 「添加到下一曲」延迟登记：只记录 ID 与所在视图，不改队列、不改来源、不重排列表
+    pub fn play_next_track(&mut self, track_id: &str) {
+        self.next_up_id = Some(track_id.to_string());
+        self.next_up_view_id = self.active_playlist_id.clone();
+    }
+
+    /// 计算并消费下一曲目标索引（含延迟 next_up 优先判定，不重排任何序列）
+    pub fn resolve_next_track(&mut self) -> Option<usize> {
+        if let Some(pending_id) = self.next_up_id.take() {
+            let pending_view = self.next_up_view_id.take();
+            if let Some(pending_idx) = self.tracks.iter().position(|t| t.id == pending_id) {
+                let effective_view = match pending_view.as_deref() {
+                    None => None,
+                    Some(FAVORITES_VIEW_ID) => Some(FAVORITES_VIEW_ID.to_string()),
+                    Some(pid) if self.playlists.iter().any(|p| p.id == pid) => {
+                        Some(pid.to_string())
+                    }
+                    Some(_) => None,
+                };
+                self.playing_from_playlist_id = effective_view;
+                return Some(pending_idx);
+            }
+        }
+
+        let queue = self.queue_tracks();
+        if queue.is_empty() {
+            return None;
+        }
+        let current_pos = self
+            .current_track()
+            .and_then(|cur| queue.iter().position(|t| t.id == cur.id))
+            .map(|i| i as isize)
+            .unwrap_or(-1);
+        let pos = get_next_index(self.mode, current_pos, queue.len())?;
+        let target_id = &queue[pos].id;
+        self.tracks.iter().position(|t| &t.id == target_id)
+    }
+
+    /// 计算上一曲目标索引（取消未生效 next_up；随机模式仅在历史命中队列时弹出）
+    pub fn resolve_prev_track(&mut self) -> Option<usize> {
+        self.next_up_id = None;
+        self.next_up_view_id = None;
+        let queue = self.queue_tracks();
+        if self.mode == PlayMode::Shuffle {
+            for i in (0..self.play_history.len()).rev() {
+                let hist_id = &self.play_history[i];
+                if !queue.iter().any(|t| &t.id == hist_id) {
+                    continue;
+                }
+                if let Some(global_idx) = self.tracks.iter().position(|t| &t.id == hist_id) {
+                    self.play_history.remove(i);
+                    return Some(global_idx);
+                }
+            }
+        }
+        if queue.is_empty() {
+            return None;
+        }
+        let current_pos = self
+            .current_track()
+            .and_then(|cur| queue.iter().position(|t| t.id == cur.id))
+            .map(|i| i as isize)
+            .unwrap_or(-1);
+        let pos = get_prev_index(current_pos, queue.len())?;
+        let target_id = &queue[pos].id;
+        self.tracks.iter().position(|t| &t.id == target_id)
+    }
+
+    /// 定位当前曲目所属视图：仅认 playing_from_playlist_id，绝不反查歌单
+    pub fn playlist_for_current_track(&self) -> Option<String> {
+        match self.playing_from_playlist_id.as_deref() {
+            None => None,
+            Some(FAVORITES_VIEW_ID) => Some(FAVORITES_VIEW_ID.to_string()),
+            Some(pid) => self
+                .playlists
+                .iter()
+                .find(|p| p.id == pid)
+                .map(|p| p.id.clone()),
+        }
+    }
+
+    /// 显式定位按钮：无条件切回来源视图并清空搜索词
+    pub fn switch_to_track_source(&mut self) {
+        self.active_playlist_id = self.playlist_for_current_track();
+        self.search_query.clear();
+    }
+
+    /// 合并扫描结果并统计真正新增路径数，重定位 current_index
+    pub fn merge_imported_tracks(&mut self, folders: &[String], scanned: Vec<Track>) -> usize {
+        let before_paths: HashSet<String> = self.tracks.iter().map(|t| t.path.clone()).collect();
+        let path_before = self.current_path.clone();
+        let id_before = self.current_track().map(|t| t.id.clone());
+
+        let added_unique: HashSet<&str> = scanned
+            .iter()
+            .filter(|t| !before_paths.contains(&t.path))
+            .map(|t| t.path.as_str())
+            .collect();
+        let added_count = added_unique.len();
+
+        merge_scanned_tracks(&mut self.tracks, scanned);
+        self.relocate_current(path_before.as_deref(), id_before.as_deref());
+
+        for folder in folders {
+            if !self.watched_folders.contains(folder) {
+                self.watched_folders.push(folder.clone());
+            }
+        }
+        self.lyric_index_dirty = true;
+        self.lyric_index_version = self.lyric_index_version.wrapping_add(1);
+        added_count
+    }
+
+    fn relocate_current(&mut self, path_before: Option<&str>, id_before: Option<&str>) {
+        let Some(p) = path_before else {
+            self.current_index = None;
+            return;
+        };
+        let mut idx = self.tracks.iter().position(|t| t.path == p);
+        if idx.is_none() {
+            if let Some(id) = id_before {
+                idx = self.tracks.iter().position(|t| t.id == id);
+            }
+        }
+        self.current_index = idx;
+        if let Some(i) = idx {
+            self.current_path = Some(self.tracks[i].path.clone());
+        }
+    }
+
+    /// 根据磁盘存在性掩码清理失效文件及其全量引用；
+    /// 返回 (被清理条数, 当 auto_play_next=true 且当前曲失效时应续播的全局索引)
+    pub fn apply_missing_files_mask(
+        &mut self,
+        exists: &[bool],
+        auto_play_next: bool,
+    ) -> (usize, Option<usize>) {
+        if self.tracks.is_empty() || exists.len() != self.tracks.len() {
+            return (0, None);
+        }
+        let mut removed_ids = HashSet::new();
+        let mut valid_tracks = Vec::with_capacity(self.tracks.len());
+        let current_id = self.current_track().map(|t| t.id.clone());
+        let old_current_idx = self.current_index.unwrap_or(0);
+
+        for (track, &ok) in self.tracks.iter().zip(exists.iter()) {
+            if ok {
+                valid_tracks.push(track.clone());
+            } else {
+                removed_ids.insert(track.id.clone());
+            }
+        }
+
+        let removed = removed_ids.len();
+        if removed == 0 {
+            return (0, None);
+        }
+
+        let was_current_removed = current_id
+            .as_ref()
+            .map(|id| removed_ids.contains(id))
+            .unwrap_or(false);
+
+        self.tracks = valid_tracks;
+        let valid_ids: HashSet<&str> = self.tracks.iter().map(|t| t.id.as_str()).collect();
+        for pl in &mut self.playlists {
+            pl.track_ids = prune_track_ids(&pl.track_ids, &valid_ids);
+        }
+        self.favorite_track_ids = prune_track_ids(&self.favorite_track_ids, &valid_ids);
+        self.play_history
+            .retain(|id| valid_ids.contains(id.as_str()));
+        if self
+            .next_up_id
+            .as_ref()
+            .map(|id| removed_ids.contains(id))
+            .unwrap_or(false)
+        {
+            self.next_up_id = None;
+            self.next_up_view_id = None;
+        }
+
+        if was_current_removed && auto_play_next {
+            if self.tracks.is_empty() {
+                self.is_playing = false;
+                self.current_index = None;
+                self.current_path = None;
+                return (removed, None);
+            }
+            let next_idx = old_current_idx.min(self.tracks.len() - 1);
+            return (removed, Some(next_idx));
+        }
+
+        self.current_index = self
+            .current_path
+            .as_deref()
+            .and_then(|p| self.tracks.iter().position(|t| t.path == p));
+        if self.current_index.is_none() {
+            self.current_path = None;
+            self.is_playing = false;
+        }
+        (removed, None)
+    }
+
+    /// 应用磁盘重命名结果：保持原序、清除同名幽灵条目、迁移全量引用并判断当前曲是否需无缝重载
+    /// 返回 is_current（若为 true 且原在播放，调用方应以新路径在原 position 无缝重载音频）
+    pub fn apply_rename_result(&mut self, old_id: &str, result: RenameResult) -> bool {
+        let Some(pos) = self.tracks.iter().position(|t| t.id == old_id) else {
+            return false;
+        };
+        let old_path = self.tracks[pos].path.clone();
+        let new_id = result.id.clone();
+
+        self.tracks[pos].path = result.path.clone();
+        self.tracks[pos].title = result.title.clone();
+
+        if new_id == old_id {
+            if self.current_path.as_deref() == Some(old_path.as_str()) {
+                self.current_path = Some(result.path);
+            }
+            return false;
+        }
+
+        // 记录改名前当前曲引用，随后清除除目标条目外与新 path / 新 id 冲突的「幽灵条目」
+        let current_was_pos = self.current_index == Some(pos);
+        let current_before_id = self.current_track().map(|t| t.id.clone());
+
+        let mut new_tracks = Vec::with_capacity(self.tracks.len());
+        let mut target_idx_after = 0usize;
+        for (i, mut t) in self.tracks.drain(..).enumerate() {
+            if i == pos {
+                t.id = new_id.clone();
+                target_idx_after = new_tracks.len();
+                new_tracks.push(t);
+            } else if t.id != new_id && t.path != result.path {
+                new_tracks.push(t);
+            }
+        }
+        self.tracks = new_tracks;
+
+        if current_was_pos {
+            self.current_index = Some(target_idx_after);
+        } else if let Some(cid) = current_before_id {
+            // 若当前曲本身是刚被清除的幽灵（cid == new_id），自动指向新改名曲
+            self.current_index = self
+                .tracks
+                .iter()
+                .position(|t| t.id == cid)
+                .or(Some(target_idx_after));
+        }
+
+        let is_current = self.current_index == Some(target_idx_after);
+
+        for pl in &mut self.playlists {
+            replace_track_id(&mut pl.track_ids, old_id, &new_id);
+        }
+        replace_track_id(&mut self.favorite_track_ids, old_id, &new_id);
+        replace_track_id(&mut self.play_history, old_id, &new_id);
+        if self.next_up_id.as_deref() == Some(old_id) {
+            self.next_up_id = Some(new_id);
+        }
+        if is_current || self.current_path.as_deref() == Some(old_path.as_str()) {
+            self.current_path = Some(result.path);
+        }
+
+        if !self.search_query.is_empty() && !matches_title(&result.title, &self.search_query) {
+            self.search_query.clear();
+        }
+        is_current
+    }
+
+    /// 从全库删除歌曲本体并同步清理歌单/收藏/历史/下一曲引用；
+    /// 若删除的是当前曲且库未空，返回应兜底播放的全局索引
+    pub fn remove_track(&mut self, id: &str) -> Option<usize> {
+        let idx = self.tracks.iter().position(|t| t.id == id)?;
+        for pl in &mut self.playlists {
+            remove_track_id(&mut pl.track_ids, id);
+        }
+        remove_track_id(&mut self.favorite_track_ids, id);
+        self.play_history.retain(|h| h != id);
+        if self.next_up_id.as_deref() == Some(id) {
+            self.next_up_id = None;
+            self.next_up_view_id = None;
+        }
+        let was_current = self.current_index == Some(idx);
+        self.tracks.remove(idx);
+
+        if self.tracks.is_empty() {
+            self.is_playing = false;
+            self.current_index = None;
+            self.current_path = None;
+            self.position = 0.0;
+            self.duration = 0.0;
+            None
+        } else if was_current {
+            Some(idx.min(self.tracks.len() - 1))
+        } else {
+            if let Some(cur) = self.current_index {
+                if idx < cur {
+                    self.current_index = Some(cur - 1);
+                }
+            }
+            None
+        }
+    }
+
+    /// 移除监控文件夹并清理其下歌曲及全部引用；返回当前曲是否被删除（需停止音频）
+    pub fn remove_folder(&mut self, folder: &str) -> bool {
+        self.watched_folders.retain(|f| f != folder);
+        let prefix = format!("{}\\", folder.trim_end_matches(['\\', '/'])).to_lowercase();
+        let removed_ids: HashSet<String> = self
+            .tracks
+            .iter()
+            .filter(|t| t.path.to_lowercase().starts_with(&prefix))
+            .map(|t| t.id.clone())
+            .collect();
+        let current_before = self.current_track().map(|t| t.id.clone());
+
+        self.tracks
+            .retain(|t| !t.path.to_lowercase().starts_with(&prefix));
+        let valid_ids: HashSet<&str> = self.tracks.iter().map(|t| t.id.as_str()).collect();
+        for pl in &mut self.playlists {
+            pl.track_ids = prune_track_ids(&pl.track_ids, &valid_ids);
+        }
+        self.favorite_track_ids = prune_track_ids(&self.favorite_track_ids, &valid_ids);
+        self.play_history.retain(|id| !removed_ids.contains(id));
+        if self
+            .next_up_id
+            .as_ref()
+            .map(|id| removed_ids.contains(id))
+            .unwrap_or(false)
+        {
+            self.next_up_id = None;
+            self.next_up_view_id = None;
+        }
+        self.lyric_index_dirty = true;
+        self.lyric_index_version = self.lyric_index_version.wrapping_add(1);
+
+        self.current_index = self
+            .current_path
+            .as_deref()
+            .and_then(|p| self.tracks.iter().position(|t| t.path == p));
+
+        let current_removed = current_before
+            .as_ref()
+            .map(|id| removed_ids.contains(id))
+            .unwrap_or(false);
+        if current_removed {
+            self.is_playing = false;
+            self.current_index = None;
+            self.current_path = None;
+            self.position = 0.0;
+            self.duration = 0.0;
+        }
+        current_removed
+    }
+
+    pub fn clear_tracks(&mut self) {
+        self.is_playing = false;
+        self.next_up_id = None;
+        self.next_up_view_id = None;
+        self.play_history.clear();
+        self.tracks.clear();
+        for pl in &mut self.playlists {
+            pl.track_ids.clear();
+        }
+        self.favorite_track_ids.clear();
+        self.current_index = None;
+        self.current_path = None;
+        self.position = 0.0;
+        self.duration = 0.0;
+        self.playing_from_playlist_id = None;
+    }
+
+    /// 拖拽排序（按 id 移动，搜索过滤时绝不错位）
+    pub fn move_track_to_id(&mut self, from_id: &str, to_id: &str) -> bool {
+        if self.is_favorites_view() {
+            return move_id(&mut self.favorite_track_ids, from_id, to_id);
+        }
+        if let Some(pid) = self.active_playlist_id.as_deref() {
+            if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == pid) {
+                return move_id(&mut pl.track_ids, from_id, to_id);
+            }
+        }
+        let from = match self.tracks.iter().position(|t| t.id == from_id) {
+            Some(i) => i,
+            None => return false,
+        };
+        let to = match self.tracks.iter().position(|t| t.id == to_id) {
+            Some(i) => i,
+            None => return false,
+        };
+        if from == to {
+            return false;
+        }
+        let current_id = self.current_track().map(|t| t.id.clone());
+        let item = self.tracks.remove(from);
+        self.tracks.insert(to, item);
+        self.current_index = current_id
+            .as_deref()
+            .and_then(|cid| self.tracks.iter().position(|t| t.id == cid));
+        true
+    }
+
+    // ---- 歌单与收藏操作 ----
+
+    pub fn create_playlist(&mut self, raw_name: &str) -> Option<Playlist> {
+        let name = normalize_playlist_name(raw_name);
+        if name.is_empty() || is_playlist_name_taken(&self.playlists, &name, None) {
+            return None;
+        }
+        let created_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let pl = Playlist {
+            id: create_playlist_id(),
+            name,
+            track_ids: Vec::new(),
+            created_at,
+        };
+        self.playlists.push(pl.clone());
+        Some(pl)
+    }
+
+    pub fn rename_playlist(&mut self, id: &str, raw_name: &str) -> bool {
+        let name = normalize_playlist_name(raw_name);
+        if name.is_empty() || is_playlist_name_taken(&self.playlists, &name, Some(id)) {
+            return false;
+        }
+        if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == id) {
+            pl.name = name;
+            return true;
+        }
+        false
+    }
+
+    /// 删除歌单并记录 6 秒撤销快照（含 active 与 playing_from 状态）
+    pub fn delete_playlist_with_undo(&mut self, id: &str) -> bool {
+        let Some(index) = self.playlists.iter().position(|p| p.id == id) else {
+            return false;
+        };
+        let snapshot = self.playlists.remove(index);
+        let was_active = self.active_playlist_id.as_deref() == Some(id);
+        let was_source = self.playing_from_playlist_id.as_deref() == Some(id);
+        if was_active {
+            self.active_playlist_id = None;
+        }
+        if was_source {
+            self.playing_from_playlist_id = None;
+        }
+        self.deleted_playlist_undo = Some(DeletedPlaylistRecord {
+            playlist: snapshot,
+            index,
+            was_active,
+            was_source,
+            expires_at: Instant::now() + Duration::from_secs(6),
+        });
+        true
+    }
+
+    /// 6 秒内撤销删除歌单：原位置、原曲序、原激活态与原播放来源一并恢复
+    pub fn undo_delete_playlist(&mut self) -> bool {
+        let Some(rec) = self.deleted_playlist_undo.take() else {
+            return false;
+        };
+        if self.playlists.iter().any(|p| p.id == rec.playlist.id) {
+            return false;
+        }
+        let at = rec.index.min(self.playlists.len());
+        let id = rec.playlist.id.clone();
+        self.playlists.insert(at, rec.playlist);
+        if rec.was_active {
+            self.active_playlist_id = Some(id.clone());
+        }
+        if rec.was_source {
+            self.playing_from_playlist_id = Some(id);
+        }
+        true
+    }
+
+    pub fn add_to_playlist(&mut self, playlist_id: &str, track_id: &str) -> bool {
+        if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == playlist_id) {
+            add_track_id(&mut pl.track_ids, track_id)
+        } else {
+            false
+        }
+    }
+
+    pub fn remove_from_playlist(&mut self, playlist_id: &str, track_id: &str) -> bool {
+        if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == playlist_id) {
+            remove_track_id(&mut pl.track_ids, track_id)
+        } else {
+            false
+        }
+    }
+
+    /// 歌单菜单 Toggle：已加入则移出，未加入则加入；返回操作后是否仍在歌单内
+    pub fn toggle_playlist_track(&mut self, playlist_id: &str, track_id: &str) -> bool {
+        let Some(pl) = self.playlists.iter_mut().find(|p| p.id == playlist_id) else {
+            return false;
+        };
+        if pl.track_ids.iter().any(|id| id == track_id) {
+            remove_track_id(&mut pl.track_ids, track_id);
+            false
+        } else {
+            add_track_id(&mut pl.track_ids, track_id);
+            true
+        }
+    }
+
+    pub fn is_favorite(&self, track_id: &str) -> bool {
+        self.favorite_track_ids.iter().any(|id| id == track_id)
+    }
+
+    pub fn toggle_favorite(&mut self, track_id: &str) -> bool {
+        if add_track_id(&mut self.favorite_track_ids, track_id) {
+            true
+        } else {
+            remove_track_id(&mut self.favorite_track_ids, track_id);
+            false
+        }
+    }
+
+    // ---- 5 态面板布局与控制栏点击占满歌词 ----
+
+    pub fn enter_lyrics(&mut self) {
+        self.main_is_lyrics = true;
+        self.side_content = SideContent::Songs;
+        self.clear_full_lyrics_snapshot();
+    }
+
+    pub fn toggle_main_sidebar(&mut self) {
+        if !self.main_is_lyrics {
+            if self.side_content == SideContent::None {
+                self.side_content = SideContent::Playlists;
+                self.sidebar_collapsed = false;
+            }
+        } else {
+            match self.side_content {
+                SideContent::None => self.side_content = SideContent::Songs,
+                SideContent::Songs => {
+                    self.main_is_lyrics = false;
+                    self.side_content = SideContent::None;
+                }
+                SideContent::Playlists => {
+                    self.main_is_lyrics = false;
+                }
+            }
+        }
+        self.clear_full_lyrics_snapshot();
+    }
+
+    pub fn collapse_sidebar(&mut self) {
+        match self.side_content {
+            SideContent::Songs => self.side_content = SideContent::None,
+            SideContent::Playlists => {
+                if self.main_is_lyrics {
+                    self.side_content = SideContent::Songs;
+                } else {
+                    self.side_content = SideContent::None;
+                    self.sidebar_collapsed = true;
+                }
+            }
+            SideContent::None => {}
+        }
+        self.clear_full_lyrics_snapshot();
+    }
+
+    pub fn expand_playlists_over_songs(&mut self) {
+        if self.side_content == SideContent::Songs {
+            self.side_content = SideContent::Playlists;
+        }
+        self.clear_full_lyrics_snapshot();
+    }
+
+    /// 控制栏曲目点击：严格按「当前是否正处于状态 3（非设置页）」判断进入或恢复
+    /// 返回更新后的 show_settings
+    pub fn toggle_full_lyrics(&mut self, show_settings: bool) -> bool {
+        if self.main_is_lyrics && self.side_content == SideContent::None && !show_settings {
+            let prev = self.full_lyrics_snapshot.take();
+            self.main_is_lyrics = prev.map(|s| s.main_is_lyrics).unwrap_or(false);
+            self.side_content = prev.map(|s| s.side_content).unwrap_or(SideContent::None);
+            prev.map(|s| s.show_settings).unwrap_or(false)
+        } else {
+            self.full_lyrics_snapshot = Some(LayoutSnapshot {
+                main_is_lyrics: self.main_is_lyrics,
+                side_content: self.side_content,
+                show_settings,
+            });
+            self.main_is_lyrics = true;
+            self.side_content = SideContent::None;
+            false
+        }
+    }
+
+    pub fn clear_full_lyrics_snapshot(&mut self) {
+        self.full_lyrics_snapshot = None;
+    }
+
+    // ---- 均衡器操作 ----
+
+    pub fn set_eq_band(&mut self, index: usize, gain: f64) {
+        if index >= BAND_FREQUENCIES.len() {
+            return;
+        }
+        if self.eq.gains.len() < 10 {
+            self.eq.gains.resize(10, 0.0);
+        }
+        self.eq.gains[index] = clamp_gain(gain);
+        self.eq.active_preset_id = None;
+    }
+
+    pub fn apply_eq_preset(&mut self, id: &str) -> bool {
+        let Some(gains) = find_preset_gains(id, &self.eq.custom_presets) else {
+            return false;
+        };
+        self.eq.gains = gains;
+        self.eq.active_preset_id = Some(id.to_string());
+        true
+    }
+
+    pub fn save_eq_preset(&mut self, raw_name: &str) -> bool {
+        let trimmed = raw_name.trim();
+        if trimmed.is_empty()
+            || is_preset_name_taken(trimmed, &self.eq.custom_presets)
+            || self.eq.custom_presets.len() >= MAX_CUSTOM_PRESETS
+        {
+            return false;
+        }
+        self.eq.custom_presets.push(EqPreset {
+            id: create_preset_id(),
+            name: trimmed.to_string(),
+            gains: normalize_eq_gains(&self.eq.gains),
+            builtin: false,
+        });
+        true
+    }
+
+    pub fn delete_eq_preset(&mut self, id: &str) {
+        self.eq.custom_presets.retain(|p| p.id != id);
+        if self.eq.active_preset_id.as_deref() == Some(id) {
+            self.eq.active_preset_id = None;
+        }
+    }
+
+    pub fn reset_eq(&mut self) {
+        self.eq.gains = vec![0.0; 10];
+        self.eq.active_preset_id = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_track(id: &str, path: &str, title: &str, dur: u64) -> Track {
+        Track {
+            id: id.into(),
+            path: path.into(),
+            title: title.into(),
+            duration: dur,
+            added_at: 100,
+        }
+    }
+
+    fn state_with_tracks() -> PlayerState {
+        let mut p = PersistedState::default();
+        p.tracks = vec![
+            mk_track("t1", r"D:\M\a.mp3", "a", 180),
+            mk_track("t2", r"D:\M\b.mp3", "b", 200),
+            mk_track("t3", r"D:\M\c.mp3", "c", 220),
+        ];
+        PlayerState::from_persisted(p)
+    }
+
+    #[test]
+    fn queue_is_decoupled_from_active_browse_view() {
+        let mut s = state_with_tracks();
+        let pl = s.create_playlist("夜晚").unwrap();
+        s.add_to_playlist(&pl.id, "t3");
+
+        // 从「全部歌曲」起播 t1
+        s.prepare_play_at(0, true, false);
+        assert_eq!(s.playing_from_playlist_id, None);
+
+        // 单击切去浏览歌单，不改播放来源，next 仍沿全部歌曲走到 t2
+        s.active_playlist_id = Some(pl.id.clone());
+        assert_eq!(s.resolve_next_track(), Some(1));
+        assert_eq!(s.playing_from_playlist_id, None);
+    }
+
+    #[test]
+    fn play_next_is_delayed_overrides_loop_one_and_does_not_reorder() {
+        let mut s = state_with_tracks();
+        s.mode = PlayMode::LoopOne;
+        s.prepare_play_at(0, true, false);
+
+        // 点击「添加到下一曲」登记 t3，列表顺序保持 [t1, t2, t3] 不变
+        s.play_next_track("t3");
+        assert_eq!(
+            s.tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["t1", "t2", "t3"]
+        );
+
+        // next 优先命中 t3，且列表顺序依然不变
+        assert_eq!(s.resolve_next_track(), Some(2));
+        assert_eq!(
+            s.tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["t1", "t2", "t3"]
+        );
+    }
+
+    #[test]
+    fn delete_playlist_undo_restores_index_active_and_source() {
+        let mut s = state_with_tracks();
+        let pl1 = s.create_playlist("一").unwrap();
+        let pl2 = s.create_playlist("二").unwrap();
+        s.add_to_playlist(&pl1.id, "t1");
+        s.active_playlist_id = Some(pl1.id.clone());
+        s.playing_from_playlist_id = Some(pl1.id.clone());
+
+        assert!(s.delete_playlist_with_undo(&pl1.id));
+        assert_eq!(s.playlists.len(), 1);
+        assert_eq!(s.active_playlist_id, None);
+        assert_eq!(s.playing_from_playlist_id, None);
+
+        assert!(s.undo_delete_playlist());
+        assert_eq!(s.playlists.len(), 2);
+        assert_eq!(s.playlists[0].id, pl1.id);
+        assert_eq!(s.playlists[1].id, pl2.id);
+        assert_eq!(s.active_playlist_id.as_deref(), Some(pl1.id.as_str()));
+        assert_eq!(s.playing_from_playlist_id.as_deref(), Some(pl1.id.as_str()));
+    }
+
+    #[test]
+    fn rename_removes_ghost_and_migrates_all_references() {
+        let mut s = state_with_tracks();
+        let pl = s.create_playlist("P").unwrap();
+        s.add_to_playlist(&pl.id, "t2");
+        s.toggle_favorite("t2");
+        s.prepare_play_at(1, false, false);
+        s.play_history.push("t2".into());
+        s.next_up_id = Some("t2".into());
+
+        // 把 t2 改名成与 t1 相同的路径/id（模拟磁盘删 A 后将 B 改名为 A）
+        let is_cur = s.apply_rename_result(
+            "t2",
+            RenameResult {
+                path: r"D:\M\a.mp3".into(),
+                title: "a".into(),
+                id: "t1".into(),
+            },
+        );
+        assert!(is_cur);
+        // 幽灵条目 t1 被清除，仅剩 2 首歌，当前曲指向新条目且 duration 为原 t2 的 200
+        assert_eq!(s.tracks.len(), 2);
+        assert_eq!(s.current_track().unwrap().duration, 200);
+        assert_eq!(s.playlists[0].track_ids, vec!["t1"]);
+        assert_eq!(s.favorite_track_ids, vec!["t1"]);
+        assert_eq!(s.play_history, vec!["t1"]);
+        assert_eq!(s.next_up_id.as_deref(), Some("t1"));
+    }
+
+    #[test]
+    fn full_lyrics_toggle_checks_current_state_and_restores_settings() {
+        let mut s = state_with_tracks();
+        // 从设置页点击曲目名进入占满歌词
+        let show_settings = s.toggle_full_lyrics(true);
+        assert!(!show_settings);
+        assert!(s.main_is_lyrics);
+        assert_eq!(s.side_content, SideContent::None);
+
+        // 再点一次恢复到设置页
+        let restored = s.toggle_full_lyrics(false);
+        assert!(restored);
+        assert!(!s.main_is_lyrics);
+
+        // 若经把手切离状态 3，快照被清空，下次点击应重新进入状态 3
+        let _ = s.toggle_full_lyrics(false);
+        s.toggle_main_sidebar(); // 3 -> 4，清空快照
+        assert!(s.full_lyrics_snapshot.is_none());
+        let _ = s.toggle_full_lyrics(false);
+        assert!(s.main_is_lyrics);
+        assert_eq!(s.side_content, SideContent::None);
+    }
+
+    #[test]
+    fn toggle_playlist_track_adds_and_removes() {
+        let mut s = state_with_tracks();
+        let pl = s.create_playlist("Mix").unwrap();
+        assert!(s.toggle_playlist_track(&pl.id, "t1"));
+        assert!(!s.toggle_playlist_track(&pl.id, "t1"));
+        assert!(s.playlists[0].track_ids.is_empty());
+    }
+}

@@ -1,0 +1,172 @@
+use crate::models::{LyricFile, ScanResult, Track};
+use crate::services::single_instance::is_audio_file;
+use lofty::file::AudioFile;
+use lofty::read_from_path;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// 最大递归目录深度
+const MAX_DEPTH: usize = 10;
+
+/// 生成路径的 64 位 FNV-1a 十六进制哈希 ID（16 位小写）
+pub fn path_id(path: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in path.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 仅用 lofty 读取音频流属性中的时长（秒），禁止解析任何 ID3 文本标签
+pub fn read_duration(path: &Path) -> u64 {
+    match read_from_path(path) {
+        Ok(file) => file.properties().duration().as_secs(),
+        Err(_) => 0,
+    }
+}
+
+/// 由单个本地路径生成 Track（标题恒为文件名去最后扩展名）
+pub fn track_from_path(path: &Path) -> Track {
+    let path_str = path.to_string_lossy().to_string();
+    let title = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("未知歌曲")
+        .to_string();
+    Track {
+        id: path_id(&path_str),
+        path: path_str,
+        title,
+        duration: read_duration(path),
+        added_at: now_millis(),
+    }
+}
+
+fn scan_recursive(dir: &Path, depth: usize, out: &mut Vec<Track>) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            scan_recursive(&path, depth + 1, out);
+        } else if path.is_file() && is_audio_file(&path) {
+            out.push(track_from_path(&path));
+        }
+    }
+}
+
+/// 同步扫描文件夹列表（兼容直接传入单曲路径，供 backfill_durations 复用）
+pub fn scan_folders_sync(folders: &[String]) -> ScanResult {
+    let mut tracks = Vec::new();
+    for folder in folders {
+        let path = PathBuf::from(folder);
+        if path.is_dir() {
+            scan_recursive(&path, 0, &mut tracks);
+        } else if path.is_file() && is_audio_file(&path) {
+            tracks.push(track_from_path(&path));
+        }
+    }
+    let scanned = tracks.len() as u32;
+    ScanResult { tracks, scanned }
+}
+
+/// 异步扫描文件夹（在阻塞线程池执行，绝不阻塞 UI 主线程）
+pub async fn scan_folders_async(folders: Vec<String>) -> ScanResult {
+    tokio::task::spawn_blocking(move || scan_folders_sync(&folders))
+        .await
+        .unwrap_or(ScanResult {
+            tracks: Vec::new(),
+            scanned: 0,
+        })
+}
+
+/// 扫描「打开方式」传入的精确音频文件路径（不递归）
+pub fn scan_files_sync(paths: &[String]) -> Vec<Track> {
+    paths
+        .iter()
+        .map(PathBuf::from)
+        .filter(|path| path.is_file() && is_audio_file(path))
+        .map(|path| track_from_path(&path))
+        .collect()
+}
+
+fn is_lyric_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.eq_ignore_ascii_case("lrc"))
+        .unwrap_or(false)
+}
+
+fn scan_lyric_recursive(dir: &Path, depth: usize, out: &mut Vec<LyricFile>) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            scan_lyric_recursive(&path, depth + 1, out);
+        } else if path.is_file() && is_lyric_file(&path) {
+            let name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
+            out.push(LyricFile {
+                name,
+                path: path.to_string_lossy().to_string(),
+            });
+        }
+    }
+}
+
+/// 同步扫描歌词文件夹
+pub fn scan_lyric_folders_sync(folders: &[String]) -> Vec<LyricFile> {
+    let mut files = Vec::new();
+    for folder in folders {
+        let path = PathBuf::from(folder);
+        if path.is_dir() {
+            scan_lyric_recursive(&path, 0, &mut files);
+        } else if path.is_file() && is_lyric_file(&path) {
+            let name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
+            files.push(LyricFile {
+                name,
+                path: path.to_string_lossy().to_string(),
+            });
+        }
+    }
+    files
+}
+
+/// 异步扫描歌词文件夹
+pub async fn scan_lyric_folders_async(folders: Vec<String>) -> Vec<LyricFile> {
+    tokio::task::spawn_blocking(move || scan_lyric_folders_sync(&folders))
+        .await
+        .unwrap_or_default()
+}
+
+/// 批量检查磁盘路径是否存在
+pub fn check_paths_exist(paths: &[String]) -> Vec<bool> {
+    paths.iter().map(|p| Path::new(p).exists()).collect()
+}

@@ -5,20 +5,28 @@ pub mod theme;
 pub mod views;
 pub mod widgets;
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
+use iced::event;
 use iced::keyboard::{self, key::Named, Key, Modifiers};
 use iced::mouse;
-use iced::widget::{column, container, mouse_area, row, stack, text, text_input, Space};
+use iced::widget::{
+    column, container, mouse_area, row, scrollable, stack, text, text_input, Space,
+};
 use iced::{window, Alignment, Background, Element, Length, Size, Subscription, Task, Theme};
 
 use crate::audio::AudioEngine;
 use crate::i18n::{resolve_language, texts, Texts};
+use crate::services::file_ops::{self, RenameError};
 use crate::state::{PlayerState, SideContent};
 use crate::storage;
 use crate::ui::theme::UiPalette;
 use crate::ui::views::playlist_sidebar::{
     self, create_playlist_input_id, rename_playlist_input_id,
+};
+use crate::ui::views::song_list::{
+    self, menu_create_playlist_input_id, rename_track_input_id, song_list_scroll_id, ROW_HEIGHT,
 };
 use crate::ui::views::title_bar::{self, search_input_id, search_target_widths};
 use crate::ui::widgets::sidebar_handle;
@@ -258,6 +266,54 @@ pub enum Message {
     SidebarCancelCreate,
     /// 侧栏歌单列表滚动（唤醒 2000ms 自动隐藏滚动条）
     SidebarScrolled,
+    /// 歌曲列表滚动（更新虚拟滚动偏移与视口高度，并立即关闭紧凑浮条）
+    SongListScrolled(f32, f32),
+    /// 歌曲行点击（350ms 内双击起播）
+    SongRowClicked(String),
+    /// 歌曲行悬停进入/离开
+    SongRowHovered(Option<(String, usize)>),
+    /// 紧凑模式行外悬浮条悬停进入/离开
+    CompactFloatHovered(bool),
+    /// 六点拖拽手柄按下开始拖拽
+    SongDragStart(String),
+    /// 全局鼠标移动（用于拖拽命中目标行计算）
+    GlobalCursorMoved(iced::Point),
+    /// 全局鼠标左键释放（提交拖拽排序）
+    GlobalMouseReleased,
+    /// 窗口失焦（取消拖拽、收起浮条）
+    WindowUnfocused,
+    /// 行操作：添加到下一曲（延迟覆盖 + 300ms 动效）
+    SongPlayNext(String),
+    /// 行操作：切换收藏
+    SongToggleFavorite(String),
+    /// 行操作：打开 168px 歌单归属 Toggle 菜单
+    SongOpenPlaylistMenu(String, usize),
+    /// 关闭歌单归属菜单
+    ClosePlaylistMenu,
+    /// 歌单菜单内切换歌曲归属（加入/移出）
+    PlaylistMenuToggle(String, String),
+    /// 歌单菜单内开始新建歌单
+    PlaylistMenuStartCreate,
+    /// 歌单菜单内新建歌单输入
+    PlaylistMenuCreateInput(String),
+    /// 歌单菜单内确认新建歌单并直接加入该曲
+    PlaylistMenuCreateConfirm,
+    /// 歌单菜单内取消新建歌单（保持菜单打开）
+    PlaylistMenuCreateCancel,
+    /// 行操作：打开所在目录
+    SongOpenFolder(String),
+    /// 行操作：开始磁盘文件重命名
+    SongStartRename(String),
+    /// 歌曲重命名输入变更
+    SongRenameInput(String),
+    /// 确认磁盘文件重命名
+    SongRenameConfirm,
+    /// 取消磁盘文件重命名
+    SongRenameCancel,
+    /// 行操作：从当前视图移除（歌单移出 / 全部歌曲移除曲库）
+    SongRemove(String),
+    /// 空状态「添加歌曲」跳转到设置页音乐库分组
+    OpenLibrarySettings,
     /// 全局键盘按键事件
     KeyPressed(Key, Modifiers),
     /// 动画帧心跳（仅在播放中或面板/搜索框动画期运行）
@@ -282,6 +338,7 @@ pub struct App {
     pub close_btn_hovered: bool,
     pub last_titlebar_press: Option<Instant>,
     pub show_settings: bool,
+    pub settings_tab: &'static str,
     pub search_expanded: bool,
     pub search_focused: bool,
     pub hovered_panel: Option<PanelKind>,
@@ -295,6 +352,25 @@ pub struct App {
     pub creating_playlist_name: String,
     pub creating_playlist_error: Option<&'static str>,
     pub sidebar_last_scroll: Option<Instant>,
+    // 歌曲列表交互状态
+    pub song_scroll_y: f32,
+    pub song_viewport_h: f32,
+    pub song_last_scroll: Option<Instant>,
+    pub hovered_track: Option<(String, usize)>,
+    pub compact_float_hovered: bool,
+    pub compact_float_leave_at: Option<Instant>,
+    pub marquee_started_at: Option<Instant>,
+    pub last_song_click: Option<(String, Instant)>,
+    pub dragging_track_id: Option<String>,
+    pub drop_target_id: Option<String>,
+    pub renaming_track_id: Option<String>,
+    pub renaming_track_text: String,
+    pub renaming_track_error: Option<&'static str>,
+    pub next_confirm_anim: Option<(String, Instant)>,
+    pub playlist_menu: Option<(String, f32, f32)>,
+    pub menu_creating: bool,
+    pub menu_create_name: String,
+    pub menu_create_error: Option<&'static str>,
     panel_anim: PanelWidthAnim,
     search_anim: SearchWidthAnim,
     pub system_dark: bool,
@@ -343,6 +419,7 @@ impl App {
             close_btn_hovered: false,
             last_titlebar_press: None,
             show_settings: false,
+            settings_tab: "general",
             search_expanded: false,
             search_focused: false,
             hovered_panel: None,
@@ -356,6 +433,24 @@ impl App {
             creating_playlist_name: String::new(),
             creating_playlist_error: None,
             sidebar_last_scroll: None,
+            song_scroll_y: 0.0,
+            song_viewport_h: 500.0,
+            song_last_scroll: None,
+            hovered_track: None,
+            compact_float_hovered: false,
+            compact_float_leave_at: None,
+            marquee_started_at: None,
+            last_song_click: None,
+            dragging_track_id: None,
+            drop_target_id: None,
+            renaming_track_id: None,
+            renaming_track_text: String::new(),
+            renaming_track_error: None,
+            next_confirm_anim: None,
+            playlist_menu: None,
+            menu_creating: false,
+            menu_create_name: String::new(),
+            menu_create_error: None,
             panel_anim: PanelWidthAnim::new(init_panels),
             search_anim: SearchWidthAnim::new(collapsed_search),
             system_dark,
@@ -424,9 +519,41 @@ impl App {
     }
 
     fn needs_animation_tick(&self) -> bool {
+        let compact_marquee = self.state.main_is_lyrics
+            && self.state.side_content == SideContent::Songs
+            && self.hovered_track.is_some();
         self.panel_anim.is_animating()
             || self.search_anim.is_animating()
+            || self.next_confirm_anim.is_some()
+            || self.compact_float_leave_at.is_some()
+            || compact_marquee
             || (self.state.is_playing && self.main_window.is_some())
+    }
+
+    fn clear_compact_float(&mut self) {
+        self.hovered_track = None;
+        self.compact_float_hovered = false;
+        self.compact_float_leave_at = None;
+        self.marquee_started_at = None;
+    }
+
+    fn scroll_to_current_track_task(&self) -> Task<Message> {
+        let Some(cur) = self.state.current_track() else {
+            return Task::none();
+        };
+        let filtered = self.state.filtered_tracks();
+        let Some(idx) = filtered.iter().position(|t| t.id == cur.id) else {
+            return Task::none();
+        };
+        let target_y =
+            (idx as f32 * ROW_HEIGHT - self.song_viewport_h * 0.5 + ROW_HEIGHT * 0.5).max(0.0);
+        scrollable::scroll_to(
+            song_list_scroll_id(),
+            scrollable::AbsoluteOffset {
+                x: 0.0,
+                y: target_y,
+            },
+        )
     }
 
     /// Iced 更新函数
@@ -560,7 +687,10 @@ impl App {
                     self.show_settings = false;
                     // 释放键盘焦点，但保持搜索框点击前的展开宽度不变（防收窄跳动）
                     self.search_focused = false;
-                    return iced::widget::focus_next();
+                    return Task::batch([
+                        iced::widget::focus_next(),
+                        self.scroll_to_current_track_task(),
+                    ]);
                 }
                 Task::none()
             }
@@ -584,21 +714,29 @@ impl App {
                 Task::none()
             }
             Message::ToggleMainSidebar => {
+                self.clear_compact_float();
+                self.playlist_menu = None;
                 self.state.toggle_main_sidebar();
                 self.sync_panel_targets(true);
                 Task::none()
             }
             Message::CollapseSidebar => {
+                self.clear_compact_float();
+                self.playlist_menu = None;
                 self.state.collapse_sidebar();
                 self.sync_panel_targets(true);
                 Task::none()
             }
             Message::EnterLyrics => {
+                self.clear_compact_float();
+                self.playlist_menu = None;
                 self.state.enter_lyrics();
                 self.sync_panel_targets(true);
                 Task::none()
             }
             Message::ExpandPlaylistsOverSongs => {
+                self.clear_compact_float();
+                self.playlist_menu = None;
                 self.state.expand_playlists_over_songs();
                 self.sync_panel_targets(true);
                 Task::none()
@@ -739,6 +877,303 @@ impl App {
                 self.sidebar_last_scroll = Some(Instant::now());
                 Task::none()
             }
+            Message::SongListScrolled(y, vp_h) => {
+                self.song_scroll_y = y;
+                self.song_viewport_h = vp_h.max(200.0);
+                self.song_last_scroll = Some(Instant::now());
+                self.clear_compact_float();
+                Task::none()
+            }
+            Message::SongRowClicked(track_id) => {
+                let now = Instant::now();
+                let is_double = self
+                    .last_song_click
+                    .as_ref()
+                    .map(|(prev_id, prev_t)| {
+                        *prev_id == track_id
+                            && now.duration_since(*prev_t) < Duration::from_millis(350)
+                    })
+                    .unwrap_or(false);
+                if is_double {
+                    self.last_song_click = None;
+                    if let Some(idx) = self.state.tracks.iter().position(|t| t.id == track_id) {
+                        self.play_track_at(idx, true, false);
+                    }
+                } else {
+                    self.last_song_click = Some((track_id, now));
+                }
+                Task::none()
+            }
+            Message::SongRowHovered(info) => {
+                if let Some((tid, idx)) = info {
+                    self.compact_float_leave_at = None;
+                    let changed = self
+                        .hovered_track
+                        .as_ref()
+                        .map(|(prev, _)| prev != &tid)
+                        .unwrap_or(true);
+                    self.hovered_track = Some((tid, idx));
+                    if changed {
+                        self.marquee_started_at = Some(Instant::now());
+                    }
+                } else if self.state.main_is_lyrics && self.state.side_content == SideContent::Songs
+                {
+                    // 紧凑模式：移出行启动 150ms 延迟，给指针移向行外悬浮条留时间
+                    if !self.compact_float_hovered {
+                        self.compact_float_leave_at =
+                            Some(Instant::now() + Duration::from_millis(150));
+                    }
+                } else {
+                    self.hovered_track = None;
+                    self.marquee_started_at = None;
+                }
+                Task::none()
+            }
+            Message::CompactFloatHovered(entered) => {
+                self.compact_float_hovered = entered;
+                if entered {
+                    self.compact_float_leave_at = None;
+                } else {
+                    self.compact_float_leave_at = Some(Instant::now() + Duration::from_millis(150));
+                }
+                Task::none()
+            }
+            Message::SongDragStart(track_id) => {
+                if self.renaming_track_id.is_none() {
+                    self.dragging_track_id = Some(track_id.clone());
+                    self.drop_target_id = Some(track_id);
+                }
+                Task::none()
+            }
+            Message::GlobalCursorMoved(pt) => {
+                if self.dragging_track_id.is_some() {
+                    // 标题栏高 36px，列表顶内边距 6px
+                    let rel_y = (pt.y - 36.0 - 6.0 + self.song_scroll_y).max(0.0);
+                    let hit_idx = (rel_y / ROW_HEIGHT).floor() as usize;
+                    let filtered = self.state.filtered_tracks();
+                    self.drop_target_id = filtered.get(hit_idx).map(|t| t.id.clone());
+                }
+                Task::none()
+            }
+            Message::GlobalMouseReleased => {
+                if let (Some(from_id), Some(to_id)) =
+                    (self.dragging_track_id.take(), self.drop_target_id.take())
+                {
+                    if from_id != to_id && self.state.move_track_to_id(&from_id, &to_id) {
+                        let _ = storage::save_state(&self.state.to_persisted());
+                    }
+                } else {
+                    self.dragging_track_id = None;
+                    self.drop_target_id = None;
+                }
+                Task::none()
+            }
+            Message::WindowUnfocused => {
+                self.dragging_track_id = None;
+                self.drop_target_id = None;
+                self.clear_compact_float();
+                Task::none()
+            }
+            Message::SongPlayNext(track_id) => {
+                self.state.play_next_track(&track_id);
+                self.next_confirm_anim = Some((track_id, Instant::now()));
+                Task::none()
+            }
+            Message::SongToggleFavorite(track_id) => {
+                self.state.toggle_favorite(&track_id);
+                let _ = storage::save_state(&self.state.to_persisted());
+                Task::none()
+            }
+            Message::SongOpenPlaylistMenu(track_id, row_idx) => {
+                if self
+                    .playlist_menu
+                    .as_ref()
+                    .map(|(tid, _, _)| tid == &track_id)
+                    .unwrap_or(false)
+                {
+                    self.playlist_menu = None;
+                    return Task::none();
+                }
+                let is_compact =
+                    self.state.main_is_lyrics && self.state.side_content == SideContent::Songs;
+                let row_screen_y = 36.0 + 6.0 + (row_idx as f32 * ROW_HEIGHT) - self.song_scroll_y;
+                let menu_w = 168.0_f32;
+                let menu_est_h = 210.0_f32;
+                let x = if is_compact {
+                    (250.0 - 16.0 - menu_w).max(8.0)
+                } else {
+                    (self.window_size.width - menu_w - 48.0).max(8.0)
+                };
+                // 下方剩余空间不足 150px 时自动向上弹出
+                let y = if self.window_size.height - (row_screen_y + ROW_HEIGHT) < 150.0 {
+                    (row_screen_y - menu_est_h).max(8.0)
+                } else {
+                    (row_screen_y + ROW_HEIGHT).min(self.window_size.height - 60.0)
+                };
+                self.playlist_menu = Some((track_id, x, y));
+                self.menu_creating = false;
+                self.menu_create_name.clear();
+                self.menu_create_error = None;
+                Task::none()
+            }
+            Message::ClosePlaylistMenu => {
+                self.playlist_menu = None;
+                self.menu_creating = false;
+                self.menu_create_name.clear();
+                self.menu_create_error = None;
+                Task::none()
+            }
+            Message::PlaylistMenuToggle(pl_id, track_id) => {
+                self.state.toggle_playlist_track(&pl_id, &track_id);
+                self.playlist_menu = None;
+                let _ = storage::save_state(&self.state.to_persisted());
+                Task::none()
+            }
+            Message::PlaylistMenuStartCreate => {
+                self.menu_creating = true;
+                self.menu_create_name.clear();
+                self.menu_create_error = None;
+                text_input::focus(menu_create_playlist_input_id())
+            }
+            Message::PlaylistMenuCreateInput(val) => {
+                self.menu_create_name = val.chars().take(40).collect();
+                self.menu_create_error = None;
+                Task::none()
+            }
+            Message::PlaylistMenuCreateConfirm => {
+                let norm = normalize_playlist_name(&self.menu_create_name);
+                if norm.is_empty() {
+                    self.menu_creating = false;
+                    self.menu_create_name.clear();
+                    self.menu_create_error = None;
+                    return Task::none();
+                }
+                if is_playlist_name_taken(&self.state.playlists, &norm, None) {
+                    self.menu_create_error = Some(self.texts.playlist_exists);
+                    return Task::none();
+                }
+                if let Some(pl) = self.state.create_playlist(&norm) {
+                    if let Some((tid, _, _)) = self.playlist_menu.take() {
+                        self.state.add_to_playlist(&pl.id, &tid);
+                    }
+                    self.menu_creating = false;
+                    self.menu_create_name.clear();
+                    self.menu_create_error = None;
+                    let _ = storage::save_state(&self.state.to_persisted());
+                }
+                Task::none()
+            }
+            Message::PlaylistMenuCreateCancel => {
+                self.menu_creating = false;
+                self.menu_create_name.clear();
+                self.menu_create_error = None;
+                Task::none()
+            }
+            Message::SongOpenFolder(path) => {
+                let _ = file_ops::reveal_in_folder(&path);
+                Task::none()
+            }
+            Message::SongStartRename(track_id) => {
+                if let Some(title) = self
+                    .state
+                    .tracks
+                    .iter()
+                    .find(|t| t.id == track_id)
+                    .map(|t| t.title.clone())
+                {
+                    self.clear_compact_float();
+                    self.playlist_menu = None;
+                    self.renaming_track_id = Some(track_id);
+                    self.renaming_track_text = title;
+                    self.renaming_track_error = None;
+                    return Task::batch([
+                        text_input::focus(rename_track_input_id()),
+                        text_input::select_all(rename_track_input_id()),
+                    ]);
+                }
+                Task::none()
+            }
+            Message::SongRenameInput(val) => {
+                self.renaming_track_text = val;
+                self.renaming_track_error = None;
+                Task::none()
+            }
+            Message::SongRenameConfirm => {
+                let Some(tid) = self.renaming_track_id.clone() else {
+                    return Task::none();
+                };
+                let Some(old_path) = self
+                    .state
+                    .tracks
+                    .iter()
+                    .find(|t| t.id == tid)
+                    .map(|t| t.path.clone())
+                else {
+                    self.renaming_track_id = None;
+                    return Task::none();
+                };
+                match file_ops::rename_track_file_on_disk(&old_path, &self.renaming_track_text) {
+                    Ok(res) => {
+                        let new_path = res.path.clone();
+                        let was_playing = self.state.is_playing;
+                        let resume_pos =
+                            self.audio.current_position().unwrap_or(self.state.position);
+                        let is_cur = self.state.apply_rename_result(&tid, res);
+                        if is_cur && was_playing {
+                            let _ =
+                                self.audio
+                                    .load_and_play(&new_path, resume_pos, self.state.volume);
+                        }
+                        self.renaming_track_id = None;
+                        self.renaming_track_text.clear();
+                        self.renaming_track_error = None;
+                        let _ = storage::save_state(&self.state.to_persisted());
+                    }
+                    Err(err) => {
+                        self.renaming_track_error = Some(match err {
+                            RenameError::EmptyName | RenameError::InvalidChars => {
+                                self.texts.invalid_file_name
+                            }
+                            RenameError::TargetExists => self.texts.file_already_exists,
+                            _ => self.texts.rename_failed,
+                        });
+                    }
+                }
+                Task::none()
+            }
+            Message::SongRenameCancel => {
+                self.renaming_track_id = None;
+                self.renaming_track_text.clear();
+                self.renaming_track_error = None;
+                Task::none()
+            }
+            Message::SongRemove(track_id) => {
+                if self.state.is_favorites_view() {
+                    return Task::none();
+                }
+                if let Some(pl_id) = self.state.active_playlist_id.clone() {
+                    self.state.remove_from_playlist(&pl_id, &track_id);
+                } else {
+                    let was_current = self.state.current_track().map(|t| t.id.as_str())
+                        == Some(track_id.as_str());
+                    let fallback = self.state.remove_track(&track_id);
+                    if was_current {
+                        if let Some(next_idx) = fallback {
+                            self.play_track_at(next_idx, false, true);
+                        } else {
+                            self.audio.stop();
+                            self.state.is_playing = false;
+                        }
+                    }
+                }
+                let _ = storage::save_state(&self.state.to_persisted());
+                Task::none()
+            }
+            Message::OpenLibrarySettings => {
+                self.settings_tab = "library";
+                self.show_settings = true;
+                Task::none()
+            }
             Message::KeyPressed(key, modifiers) => {
                 if modifiers.command() {
                     match key.as_ref() {
@@ -753,7 +1188,11 @@ impl App {
                         _ => {}
                     }
                 } else if key == Key::Named(Named::Escape) {
-                    if self.editing_playlist_id.is_some() {
+                    if self.renaming_track_id.is_some() {
+                        return self.update(Message::SongRenameCancel);
+                    } else if self.playlist_menu.is_some() {
+                        return self.update(Message::ClosePlaylistMenu);
+                    } else if self.editing_playlist_id.is_some() {
                         return self.update(Message::SidebarCancelRename);
                     } else if self.creating_playlist {
                         return self.update(Message::SidebarCancelCreate);
@@ -775,6 +1214,18 @@ impl App {
                     .as_secs_f32();
                 self.panel_anim.tick(now, self.window_size.width);
                 self.search_anim.tick(now);
+                // 300ms「添加到下一曲」动效自动收尾
+                if let Some((_, started)) = self.next_confirm_anim {
+                    if now.saturating_duration_since(started) >= Duration::from_millis(300) {
+                        self.next_confirm_anim = None;
+                    }
+                }
+                // 150ms 紧凑模式悬浮条离开自动关闭
+                if let Some(deadline) = self.compact_float_leave_at {
+                    if now >= deadline && !self.compact_float_hovered {
+                        self.clear_compact_float();
+                    }
+                }
                 Task::none()
             }
             Message::SystemPollTick(now) => {
@@ -877,13 +1328,92 @@ impl App {
         .width(Length::Fill)
         .height(Length::Fill);
 
-        if self.is_maximized {
-            main_layout.into()
-        } else {
-            stack![main_layout, self.view_resize_borders()]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
+        let mut root_layers: Vec<Element<'_, Message>> = vec![main_layout.into()];
+
+        // 紧凑模式行外纵向悬浮操作条（严格右缘对齐所悬停行右缘）
+        if !self.show_settings
+            && self.state.main_is_lyrics
+            && self.state.side_content == SideContent::Songs
+            && self.renaming_track_id.is_none()
+        {
+            if let Some((ref tid, row_idx)) = self.hovered_track {
+                if let Some(tr) = self.state.tracks.iter().find(|t| &t.id == tid) {
+                    let is_fav = self.state.is_favorite(&tr.id);
+                    let bar_w = 30.0_f32;
+                    let bar_h = if self.state.is_favorites_view() {
+                        136.0_f32
+                    } else {
+                        162.0_f32
+                    };
+                    // 250px 侧栏扣除右侧 16px 把手槽与 1px 分隔线
+                    let x = (250.0 - 16.0 - 1.0 - bar_w).max(8.0);
+                    let row_top = 36.0 + 6.0 + (row_idx as f32 * ROW_HEIGHT) - self.song_scroll_y;
+                    let y = row_top.clamp(8.0, (self.window_size.height - bar_h - 8.0).max(8.0));
+                    let cb = self.song_list_callbacks();
+                    root_layers.push(song_list::view_compact_float_actions(
+                        p,
+                        t,
+                        tr,
+                        row_idx,
+                        is_fav,
+                        self.state.is_favorites_view(),
+                        self.state.active_playlist_id.is_some(),
+                        x,
+                        y,
+                        Message::CompactFloatHovered,
+                        &cb,
+                    ));
+                }
+            }
+        }
+
+        // 168px 歌单归属 Toggle 弹出菜单
+        if let Some((ref tid, mx, my)) = self.playlist_menu {
+            root_layers.push(song_list::view_playlist_menu(
+                p,
+                t,
+                tid,
+                &self.state.playlists,
+                mx,
+                my,
+                self.menu_creating,
+                &self.menu_create_name,
+                self.menu_create_error,
+                Message::ClosePlaylistMenu,
+                Message::PlaylistMenuToggle,
+                Message::PlaylistMenuStartCreate,
+                Message::PlaylistMenuCreateInput,
+                Message::PlaylistMenuCreateConfirm,
+                Message::PlaylistMenuCreateCancel,
+            ));
+        }
+
+        if !self.is_maximized {
+            root_layers.push(self.view_resize_borders());
+        }
+
+        stack(root_layers)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn song_list_callbacks(&self) -> song_list::SongListCallbacks<Message> {
+        song_list::SongListCallbacks {
+            on_scroll: Message::SongListScrolled,
+            on_row_click: Message::SongRowClicked,
+            on_row_hover: Message::SongRowHovered,
+            on_start_drag: Message::SongDragStart,
+            on_play_next: Message::SongPlayNext,
+            on_toggle_favorite: Message::SongToggleFavorite,
+            on_open_playlist_menu: Message::SongOpenPlaylistMenu,
+            on_open_folder: Message::SongOpenFolder,
+            on_start_rename: Message::SongStartRename,
+            on_rename_input: Message::SongRenameInput,
+            on_rename_confirm: Message::SongRenameConfirm,
+            on_rename_cancel: Message::SongRenameCancel,
+            on_remove_track: Message::SongRemove,
+            on_open_library_settings: Message::OpenLibrarySettings,
         }
     }
 
@@ -1013,25 +1543,54 @@ impl App {
                 )
             };
 
-            let label = if is_compact {
-                format!("{} (Compact 250px)", t.all_songs)
-            } else {
-                t.all_songs.to_string()
+            let filtered = self.state.filtered_tracks();
+            let fav_set: HashSet<String> = self.state.favorite_track_ids.iter().cloned().collect();
+            let scroll_vis = self
+                .song_last_scroll
+                .map(|ts| ts.elapsed() < Duration::from_millis(2000))
+                .unwrap_or(false);
+            let (next_tid, next_prog) = match self.next_confirm_anim {
+                Some((ref tid, started)) => (
+                    Some(tid.as_str()),
+                    (started.elapsed().as_secs_f32() / 0.30).clamp(0.0, 1.0),
+                ),
+                None => (None, 0.0),
             };
-            let content = container(
-                column![
-                    text(label).size(14).color(p.text_primary),
-                    text(t.imported_songs(self.state.tracks.len()))
-                        .size(12)
-                        .color(p.text_tertiary),
-                ]
-                .spacing(6)
-                .align_x(Alignment::Center),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center);
+            let marquee_secs = self
+                .marquee_started_at
+                .map(|t0| t0.elapsed().as_secs_f32())
+                .unwrap_or(0.0);
+
+            let content = song_list::view(
+                song_list::SongListProps {
+                    palette: p,
+                    texts: t,
+                    filtered_tracks: &filtered,
+                    total_library_tracks: self.state.tracks.len(),
+                    search_query: &self.state.search_query,
+                    active_playlist_id: self.state.active_playlist_id.as_deref(),
+                    playing_from_playlist_id: self.state.playing_from_playlist_id.as_deref(),
+                    is_favorites_view: self.state.is_favorites_view(),
+                    current_track_id: self.state.current_track().map(|tr| tr.id.as_str()),
+                    is_playing: self.state.is_playing,
+                    compact: is_compact,
+                    scroll_y: self.song_scroll_y,
+                    viewport_h: self.song_viewport_h,
+                    scrollbar_visible: scroll_vis,
+                    favorite_ids: &fav_set,
+                    hovered_track_id: self.hovered_track.as_ref().map(|(id, _)| id.as_str()),
+                    dragging_track_id: self.dragging_track_id.as_deref(),
+                    drop_target_id: self.drop_target_id.as_deref(),
+                    renaming_track_id: self.renaming_track_id.as_deref(),
+                    renaming_text: &self.renaming_track_text,
+                    renaming_error: self.renaming_track_error,
+                    next_confirm_track_id: next_tid,
+                    next_confirm_progress: next_prog,
+                    anim_elapsed_secs: self.anim_elapsed_secs,
+                    marquee_elapsed_secs: marquee_secs,
+                },
+                self.song_list_callbacks(),
+            );
 
             let mut inner = row![left_gutter, content, right_gutter].height(Length::Fill);
             if is_compact {
@@ -1237,6 +1796,16 @@ impl App {
             window::close_requests().map(Message::CloseRequested),
             window::resize_events().map(|(id, size)| Message::WindowResized(id, size)),
             keyboard::on_key_press(|key, modifiers| Some(Message::KeyPressed(key, modifiers))),
+            event::listen_with(|ev, _status, _id| match ev {
+                iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                    Some(Message::GlobalCursorMoved(position))
+                }
+                iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                    Some(Message::GlobalMouseReleased)
+                }
+                iced::Event::Window(window::Event::Unfocused) => Some(Message::WindowUnfocused),
+                _ => None,
+            }),
             iced::time::every(Duration::from_secs(2)).map(Message::SystemPollTick),
         ];
         if self.needs_animation_tick() {

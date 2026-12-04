@@ -1,0 +1,431 @@
+use crate::utils::equalizer::{clamp_gain, BAND_FREQUENCIES};
+use rodio::source::SeekError;
+use rodio::Source;
+use std::f64::consts::{PI, SQRT_2};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+/// UI 线程与音频渲染线程共享的均衡器参数
+pub struct EqShared {
+    enabled: AtomicBool,
+    gains: RwLock<[f64; 10]>,
+    version: AtomicU64,
+}
+
+impl Default for EqShared {
+    fn default() -> Self {
+        Self::new(false, [0.0; 10])
+    }
+}
+
+impl EqShared {
+    pub fn new(enabled: bool, gains: [f64; 10]) -> Self {
+        Self {
+            enabled: AtomicBool::new(enabled),
+            gains: RwLock::new(gains.map(clamp_gain)),
+            version: AtomicU64::new(1),
+        }
+    }
+
+    pub fn update(&self, enabled: bool, gains: &[f64]) {
+        self.enabled.store(enabled, Ordering::Release);
+        if let Ok(mut guard) = self.gains.write() {
+            for (i, slot) in guard.iter_mut().enumerate() {
+                *slot = clamp_gain(gains.get(i).copied().unwrap_or(0.0));
+            }
+        }
+        self.version.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
+    pub fn gains_snapshot(&self) -> [f64; 10] {
+        self.gains.read().map(|g| *g).unwrap_or([0.0; 10])
+    }
+}
+
+/// 归一化二阶 IIR Biquad 系数（Direct Form II Transposed）
+#[derive(Clone, Copy)]
+struct BiquadCoeffs {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+}
+
+impl Default for BiquadCoeffs {
+    fn default() -> Self {
+        Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+        }
+    }
+}
+
+impl BiquadCoeffs {
+    /// Robert Bristow-Johnson Audio EQ Cookbook 标准公式
+    fn design(band_idx: usize, freq: f64, sample_rate: f64, db_gain: f64) -> Self {
+        if sample_rate <= 0.0 || freq >= sample_rate * 0.49 || db_gain.abs() < 1e-4 {
+            return Self::default();
+        }
+        let a = 10.0_f64.powf(db_gain / 40.0);
+        let w0 = 2.0 * PI * freq / sample_rate;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+
+        let (b0, b1, b2, a0, a1, a2) = if band_idx == 0 {
+            // LowShelf (S = 1)
+            let alpha = sin_w0 / 2.0 * SQRT_2;
+            let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+            (
+                a * ((a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha),
+                2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w0),
+                a * ((a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha),
+                (a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha,
+                -2.0 * ((a - 1.0) + (a + 1.0) * cos_w0),
+                (a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha,
+            )
+        } else if band_idx == BAND_FREQUENCIES.len() - 1 {
+            // HighShelf (S = 1)
+            let alpha = sin_w0 / 2.0 * SQRT_2;
+            let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+            (
+                a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha),
+                -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0),
+                a * ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha),
+                (a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha,
+                2.0 * ((a - 1.0) - (a + 1.0) * cos_w0),
+                (a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha,
+            )
+        } else {
+            // PeakingEQ (Q = sqrt(2))
+            let alpha = sin_w0 / (2.0 * SQRT_2);
+            (
+                1.0 + alpha * a,
+                -2.0 * cos_w0,
+                1.0 - alpha * a,
+                1.0 + alpha / a,
+                -2.0 * cos_w0,
+                1.0 - alpha / a,
+            )
+        };
+
+        Self {
+            b0: b0 / a0,
+            b1: b1 / a0,
+            b2: b2 / a0,
+            a1: a1 / a0,
+            a2: a2 / a0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct BiquadState {
+    z1: f64,
+    z2: f64,
+}
+
+impl BiquadState {
+    #[inline]
+    fn process(&mut self, x: f64, c: &BiquadCoeffs) -> f64 {
+        let y = c.b0 * x + self.z1;
+        self.z1 = c.b1 * x - c.a1 * y + self.z2;
+        self.z2 = c.b2 * x - c.a2 * y;
+        y
+    }
+
+    fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+}
+
+/// 包装任意 rodio f32 Source 的 10 段均衡器音频源（透传 try_seek 与时长）
+pub struct EqSource<S>
+where
+    S: Source<Item = f32>,
+{
+    inner: S,
+    shared: Arc<EqShared>,
+    applied_version: u64,
+    sample_rate: u32,
+    channels: usize,
+    channel_cursor: usize,
+    coeffs: [BiquadCoeffs; 10],
+    states: Vec<[BiquadState; 10]>,
+}
+
+impl<S> EqSource<S>
+where
+    S: Source<Item = f32>,
+{
+    pub fn new(inner: S, shared: Arc<EqShared>) -> Self {
+        let sr = inner.sample_rate();
+        let ch = inner.channels().max(1) as usize;
+        let mut me = Self {
+            inner,
+            shared,
+            applied_version: 0,
+            sample_rate: sr,
+            channels: ch,
+            channel_cursor: 0,
+            coeffs: [BiquadCoeffs::default(); 10],
+            states: vec![[BiquadState::default(); 10]; ch],
+        };
+        me.sync_if_needed();
+        me
+    }
+
+    fn sync_if_needed(&mut self) {
+        let sr = self.inner.sample_rate();
+        let ch = self.inner.channels().max(1) as usize;
+        let ver = self.shared.version();
+        if ver == self.applied_version && sr == self.sample_rate && ch == self.channels {
+            return;
+        }
+        if ch != self.channels {
+            self.channels = ch;
+            self.states = vec![[BiquadState::default(); 10]; ch];
+            self.channel_cursor = 0;
+        }
+        self.sample_rate = sr;
+        self.applied_version = ver;
+        let gains = self.shared.gains_snapshot();
+        for (i, &freq) in BAND_FREQUENCIES.iter().enumerate() {
+            self.coeffs[i] = BiquadCoeffs::design(i, freq as f64, sr as f64, gains[i]);
+        }
+    }
+}
+
+impl<S> Iterator for EqSource<S>
+where
+    S: Source<Item = f32>,
+{
+    type Item = f32;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let sample = self.inner.next()?;
+        let ch_idx = self.channel_cursor;
+        self.channel_cursor = (self.channel_cursor + 1) % self.channels.max(1);
+
+        if ch_idx == 0 {
+            self.sync_if_needed();
+        }
+
+        // 真旁通：直接输出原始干声样本，无任何相位与算力开销
+        if !self.shared.is_enabled() {
+            return Some(sample);
+        }
+
+        let mut acc = sample as f64;
+        if let Some(bands) = self.states.get_mut(ch_idx) {
+            for (band_idx, state) in bands.iter_mut().enumerate() {
+                acc = state.process(acc, &self.coeffs[band_idx]);
+            }
+        }
+        Some((acc as f32).clamp(-1.0, 1.0))
+    }
+}
+
+impl<S> Source for EqSource<S>
+where
+    S: Source<Item = f32>,
+{
+    fn current_frame_len(&self) -> Option<usize> {
+        self.inner.current_frame_len()
+    }
+
+    fn channels(&self) -> u16 {
+        self.inner.channels()
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        let res = self.inner.try_seek(pos);
+        self.channel_cursor = 0;
+        for ch in &mut self.states {
+            for b in ch.iter_mut() {
+                b.reset();
+            }
+        }
+        res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct SineSource {
+        freq: f64,
+        sample_rate: u32,
+        total: usize,
+        pos: usize,
+    }
+
+    impl Iterator for SineSource {
+        type Item = f32;
+        fn next(&mut self) -> Option<f32> {
+            if self.pos >= self.total {
+                return None;
+            }
+            let t = self.pos as f64 / self.sample_rate as f64;
+            self.pos += 1;
+            Some((0.25 * (2.0 * PI * self.freq * t).sin()) as f32)
+        }
+    }
+
+    impl Source for SineSource {
+        fn current_frame_len(&self) -> Option<usize> {
+            None
+        }
+        fn channels(&self) -> u16 {
+            1
+        }
+        fn sample_rate(&self) -> u32 {
+            self.sample_rate
+        }
+        fn total_duration(&self) -> Option<Duration> {
+            Some(Duration::from_secs_f64(
+                self.total as f64 / self.sample_rate as f64,
+            ))
+        }
+        fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+            self.pos = (pos.as_secs_f64() * self.sample_rate as f64) as usize;
+            Ok(())
+        }
+    }
+
+    fn rms(samples: &[f32]) -> f64 {
+        let sum: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
+        (sum / samples.len().max(1) as f64).sqrt()
+    }
+
+    #[test]
+    fn bypass_leaves_samples_bit_identical() {
+        let shared = Arc::new(EqShared::new(false, [12.0; 10]));
+        let raw: Vec<f32> = SineSource {
+            freq: 1000.0,
+            sample_rate: 44100,
+            total: 512,
+            pos: 0,
+        }
+        .collect();
+        let processed: Vec<f32> = EqSource::new(
+            SineSource {
+                freq: 1000.0,
+                sample_rate: 44100,
+                total: 512,
+                pos: 0,
+            },
+            shared,
+        )
+        .collect();
+        assert_eq!(raw, processed);
+    }
+
+    #[test]
+    fn flat_0db_gains_preserve_signal_amplitude() {
+        let shared = Arc::new(EqShared::new(true, [0.0; 10]));
+        let raw: Vec<f32> = SineSource {
+            freq: 1000.0,
+            sample_rate: 44100,
+            total: 512,
+            pos: 0,
+        }
+        .collect();
+        let processed: Vec<f32> = EqSource::new(
+            SineSource {
+                freq: 1000.0,
+                sample_rate: 44100,
+                total: 512,
+                pos: 0,
+            },
+            shared,
+        )
+        .collect();
+        for (a, b) in raw.iter().zip(processed.iter()) {
+            assert!((a - b).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn positive_boost_increases_target_band_energy() {
+        let mut boost = [0.0; 10];
+        boost[5] = 12.0; // 1000 Hz
+        let mut cut = [0.0; 10];
+        cut[5] = -12.0;
+
+        let base_rms = rms(&SineSource {
+            freq: 1000.0,
+            sample_rate: 44100,
+            total: 4096,
+            pos: 0,
+        }
+        .collect::<Vec<_>>()[2048..]);
+        let boost_rms = rms(&EqSource::new(
+            SineSource {
+                freq: 1000.0,
+                sample_rate: 44100,
+                total: 4096,
+                pos: 0,
+            },
+            Arc::new(EqShared::new(true, boost)),
+        )
+        .collect::<Vec<_>>()[2048..]);
+        let cut_rms = rms(&EqSource::new(
+            SineSource {
+                freq: 1000.0,
+                sample_rate: 44100,
+                total: 4096,
+                pos: 0,
+            },
+            Arc::new(EqShared::new(true, cut)),
+        )
+        .collect::<Vec<_>>()[2048..]);
+
+        assert!(boost_rms > base_rms * 2.5);
+        assert!(cut_rms < base_rms * 0.4);
+    }
+
+    #[test]
+    fn seek_resets_filter_states_cleanly() {
+        let shared = Arc::new(EqShared::new(true, [6.0; 10]));
+        let mut src = EqSource::new(
+            SineSource {
+                freq: 1000.0,
+                sample_rate: 44100,
+                total: 44100,
+                pos: 0,
+            },
+            shared,
+        );
+        for _ in 0..100 {
+            let _ = src.next();
+        }
+        assert!(src.try_seek(Duration::from_millis(500)).is_ok());
+        assert_eq!(src.channel_cursor, 0);
+        assert_eq!(src.states[0][0].z1, 0.0);
+        assert_eq!(src.states[0][0].z2, 0.0);
+    }
+}

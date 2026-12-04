@@ -1,0 +1,412 @@
+//! Windows 系统托盘、280ms 单双击分流与防遮挡任务栏右键菜单（严格遵守 Shell WM_NULL 协议）
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+use tokio::sync::mpsc;
+
+use crate::i18n::Texts;
+
+/// 托盘发往主应用循环的事件
+#[derive(Debug, Clone, Copy)]
+pub enum TrayAppEvent {
+    /// 左键单击（已过 280ms 延迟且非双击尾随），携带物理屏幕坐标
+    SingleClick { x: i32, y: i32 },
+    /// 左键双击：唤起主窗并关闭迷你窗
+    DoubleClick,
+    /// 右键菜单：切换桌面歌词开关
+    MenuToggleLyrics,
+    /// 右键菜单：切换调整桌面歌词位置
+    MenuToggleAdjustLyrics,
+    /// 右键菜单：安全退出程序
+    MenuQuit,
+}
+
+static TRAY_TX: OnceLock<mpsc::UnboundedSender<TrayAppEvent>> = OnceLock::new();
+static QUIT_CONFIRMED: AtomicBool = AtomicBool::new(false);
+
+/// 标记安全退出落盘已确认（供 10 秒看门狗检测）
+pub fn mark_quit_confirmed() {
+    QUIT_CONFIRMED.store(true, Ordering::SeqCst);
+}
+
+/// 启动 10 秒安全退出兜底看门狗线程
+pub fn arm_quit_watchdog() {
+    QUIT_CONFIRMED.store(false, Ordering::SeqCst);
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        if !QUIT_CONFIRMED.load(Ordering::SeqCst) {
+            std::process::exit(0);
+        }
+    });
+}
+
+/// 工作区矩形（物理像素）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkArea {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// 将托盘右键菜单弹出坐标夹紧到显示器工作区内侧（留 4px 安全边距，绝不压任务栏）
+pub fn clamp_tray_menu_point(x: i32, y: i32, work: WorkArea) -> (i32, i32) {
+    const MENU_GAP: i32 = 4;
+    let min_x = work.left + MENU_GAP;
+    let max_x = (work.right - MENU_GAP).max(min_x);
+    let min_y = work.top + MENU_GAP;
+    let max_y = (work.bottom - MENU_GAP).max(min_y);
+    (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
+}
+
+/// 计算 320×190 迷你窗口的物理弹出坐标（水平居中于点击点，优先贴工作区底缘或点击点上方，四周留 8px 边距）
+pub fn compute_mini_window_pos(
+    click_x: i32,
+    click_y: i32,
+    win_w: i32,
+    win_h: i32,
+    work: WorkArea,
+) -> (i32, i32) {
+    const GAP: i32 = 8;
+    let min_x = work.left + GAP;
+    let max_x = (work.right - win_w - GAP).max(min_x);
+    let min_y = work.top + GAP;
+    let max_y = (work.bottom - win_h - GAP).max(min_y);
+
+    let x = (click_x - win_w / 2).clamp(min_x, max_x);
+    let preferred_y = if click_y >= work.bottom {
+        work.bottom - win_h - GAP
+    } else if click_y <= work.top {
+        work.top + GAP
+    } else {
+        click_y - win_h - GAP
+    };
+    let y = preferred_y.clamp(min_y, max_y);
+    (x, y)
+}
+
+/// 获取指定物理点所在显示器的工作区矩形与 DPI 缩放比
+#[cfg(target_os = "windows")]
+pub fn monitor_work_area_at(x: i32, y: i32) -> (WorkArea, f32) {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let work = if GetMonitorInfoW(hmon, &mut info).as_bool() {
+            WorkArea {
+                left: info.rcWork.left,
+                top: info.rcWork.top,
+                right: info.rcWork.right,
+                bottom: info.rcWork.bottom,
+            }
+        } else {
+            WorkArea {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1040,
+            }
+        };
+        let mut dpi_x = 96u32;
+        let mut dpi_y = 96u32;
+        let scale = if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+            && dpi_x > 0
+        {
+            dpi_x as f32 / 96.0
+        } else {
+            1.0
+        };
+        (work, scale)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn monitor_work_area_at(_x: i32, _y: i32) -> (WorkArea, f32) {
+    (
+        WorkArea {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        },
+        1.0,
+    )
+}
+
+/// 为迷你播放器窗口设置 WS_EX_TOOLWINDOW（使其不进任务栏）
+pub fn apply_tool_window_style(hwnd_raw: isize) {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongW, SetWindowLongW, GWL_EXSTYLE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+        };
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        let cur = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let next = (cur | WS_EX_TOOLWINDOW.0) & !WS_EX_APPWINDOW.0;
+        SetWindowLongW(hwnd, GWL_EXSTYLE, next as i32);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd_raw;
+    }
+}
+
+/// 编译期内嵌的默认紫 32×32 PNG 托盘图标（固定使用默认紫，绝不随主题色变化）
+const TRAY_ICON_PNG: &[u8] = include_bytes!("../../assets/icons/32x32.png");
+
+fn decode_tray_icon() -> Result<tray_icon::Icon, String> {
+    let decoder = png::Decoder::new(std::io::Cursor::new(TRAY_ICON_PNG));
+    let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
+    let mut buf = vec![0; reader.output_buffer_size().unwrap_or(32 * 32 * 4)];
+    let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
+    let bytes = &buf[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => bytes.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for chunk in bytes.as_chunks::<3>().0 {
+                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+            out
+        }
+        _ => return Err("不支持的托盘图标 PNG 色彩格式".to_string()),
+    };
+    tray_icon::Icon::from_rgba(rgba, info.width, info.height).map_err(|e| e.to_string())
+}
+
+/// 系统托盘管理器（持有 TrayIcon 与三语勾选菜单项）
+pub struct SystemTray {
+    _tray: tray_icon::TrayIcon,
+    item_lyrics: tray_icon::menu::CheckMenuItem,
+    item_adjust: tray_icon::menu::CheckMenuItem,
+    item_quit: tray_icon::menu::MenuItem,
+}
+
+impl SystemTray {
+    /// 初始化系统托盘并返回事件接收通道
+    pub fn new(
+        t: &Texts,
+        lyrics_enabled: bool,
+        lyrics_unlocked: bool,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<TrayAppEvent>), String> {
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+        use tray_icon::menu::{CheckMenuItem, ContextMenu, Menu, MenuItem};
+        use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+        let icon = decode_tray_icon()?;
+        let item_lyrics = CheckMenuItem::new(t.desktop_lyrics, true, lyrics_enabled, None);
+        let item_adjust =
+            CheckMenuItem::new(t.tray_adjust_lyrics, lyrics_enabled, lyrics_unlocked, None);
+        let item_quit = MenuItem::new(t.tray_exit, true, None);
+
+        let menu = Menu::new();
+        menu.append(&item_lyrics).map_err(|e| e.to_string())?;
+        menu.append(&item_adjust).map_err(|e| e.to_string())?;
+        menu.append(&item_quit).map_err(|e| e.to_string())?;
+
+        let tray = TrayIconBuilder::new()
+            .with_tooltip("FlashMusic")
+            .with_icon(icon)
+            .with_menu(Box::new(menu.clone()))
+            .with_menu_on_left_click(false)
+            .build()
+            .map_err(|e| e.to_string())?;
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let _ = TRAY_TX.set(tx.clone());
+
+        #[cfg(target_os = "windows")]
+        let menu_hwnd_raw = tray.window_handle() as isize;
+        #[cfg(target_os = "windows")]
+        let hmenu_raw = menu.hpopupmenu();
+
+        let pending_single = Arc::new(AtomicBool::new(false));
+        let last_double = Arc::new(Mutex::new(Option::<Instant>::None));
+
+        let tx_ev = tx;
+        TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| match event {
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                position,
+                ..
+            } => {
+                pending_single.store(true, Ordering::SeqCst);
+                let pending_c = pending_single.clone();
+                let last_dbl_c = last_double.clone();
+                let tx_c = tx_ev.clone();
+                let px = position.x.round() as i32;
+                let py = position.y.round() as i32;
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(280));
+                    if !pending_c.swap(false, Ordering::SeqCst) {
+                        return;
+                    }
+                    let within_double = last_dbl_c
+                        .lock()
+                        .ok()
+                        .and_then(|g| *g)
+                        .map(|t0| t0.elapsed() < Duration::from_millis(600))
+                        .unwrap_or(false);
+                    if !within_double {
+                        let _ = tx_c.send(TrayAppEvent::SingleClick { x: px, y: py });
+                    }
+                });
+            }
+            TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => {
+                pending_single.store(false, Ordering::SeqCst);
+                if let Ok(mut g) = last_double.lock() {
+                    *g = Some(Instant::now());
+                }
+                let _ = tx_ev.send(TrayAppEvent::DoubleClick);
+            }
+            TrayIconEvent::Click {
+                button: MouseButton::Right,
+                button_state: MouseButtonState::Up,
+                position,
+                ..
+            } => {
+                #[cfg(target_os = "windows")]
+                {
+                    let px = position.x.round() as i32;
+                    let py = position.y.round() as i32;
+                    show_tray_context_menu_win32(menu_hwnd_raw, hmenu_raw, px, py, &tx_ev);
+                }
+            }
+            _ => {}
+        }));
+
+        Ok((
+            Self {
+                _tray: tray,
+                item_lyrics,
+                item_adjust,
+                item_quit,
+            },
+            rx,
+        ))
+    }
+
+    /// 同步右键菜单三语文案与桌面歌词勾选状态
+    pub fn sync_menu(&self, t: &Texts, lyrics_enabled: bool, lyrics_unlocked: bool) {
+        self.item_lyrics.set_text(t.desktop_lyrics);
+        self.item_lyrics.set_checked(lyrics_enabled);
+        self.item_adjust.set_text(t.tray_adjust_lyrics);
+        self.item_adjust.set_enabled(lyrics_enabled);
+        self.item_adjust
+            .set_checked(lyrics_enabled && lyrics_unlocked);
+        self.item_quit.set_text(t.tray_exit);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn show_tray_context_menu_win32(
+    menu_hwnd_raw: isize,
+    hmenu_raw: isize,
+    click_x: i32,
+    click_y: i32,
+    tx: &mpsc::UnboundedSender<TrayAppEvent>,
+) {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetMenuItemID, PostMessageW, SetForegroundWindow, TrackPopupMenuEx, HMENU, TPM_LEFTALIGN,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_WORKAREA, WM_NULL,
+    };
+
+    let (work, _) = monitor_work_area_at(click_x, click_y);
+    let (x, y) = clamp_tray_menu_point(click_x, click_y, work);
+    let hwnd = HWND(menu_hwnd_raw as *mut core::ffi::c_void);
+    let hmenu = HMENU(hmenu_raw as *mut core::ffi::c_void);
+
+    unsafe {
+        let _ = SetForegroundWindow(hwnd);
+        let flags = TPM_LEFTALIGN | TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_WORKAREA;
+        let cmd = TrackPopupMenuEx(hmenu, flags.0, x, y, hwnd, None);
+        // 强制收尾协议：必须立刻投递 WM_NULL 释放 Explorer 菜单捕获，否则全系统鼠标左键失灵！
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+
+        if cmd.0 != 0 {
+            let cmd_id = cmd.0 as u32;
+            let id0 = GetMenuItemID(hmenu, 0);
+            let id1 = GetMenuItemID(hmenu, 1);
+            let id2 = GetMenuItemID(hmenu, 2);
+            if cmd_id == id0 {
+                let _ = tx.send(TrayAppEvent::MenuToggleLyrics);
+            } else if cmd_id == id1 {
+                let _ = tx.send(TrayAppEvent::MenuToggleAdjustLyrics);
+            } else if cmd_id == id2 {
+                let _ = tx.send(TrayAppEvent::MenuQuit);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_tray_menu_respects_work_area_on_all_four_taskbar_edges() {
+        // 任务栏在底部
+        let bottom_bar = WorkArea {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        assert_eq!(clamp_tray_menu_point(1850, 1060, bottom_bar), (1850, 1028));
+
+        // 任务栏在顶部
+        let top_bar = WorkArea {
+            left: 0,
+            top: 48,
+            right: 1920,
+            bottom: 1080,
+        };
+        assert_eq!(clamp_tray_menu_point(1850, 20, top_bar), (1850, 52));
+
+        // 任务栏在左侧
+        let left_bar = WorkArea {
+            left: 60,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        assert_eq!(clamp_tray_menu_point(20, 900, left_bar), (64, 900));
+
+        // 任务栏在右侧
+        let right_bar = WorkArea {
+            left: 0,
+            top: 0,
+            right: 1860,
+            bottom: 1080,
+        };
+        assert_eq!(clamp_tray_menu_point(1900, 900, right_bar), (1856, 900));
+    }
+
+    #[test]
+    fn mini_window_position_clamps_cleanly_inside_work_area() {
+        let work = WorkArea {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        let (x, y) = compute_mini_window_pos(1880, 1056, 320, 190, work);
+        assert_eq!(x, 1920 - 320 - 8);
+        assert_eq!(y, 1032 - 190 - 8);
+    }
+}

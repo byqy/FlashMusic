@@ -23,6 +23,7 @@ use crate::state::{PlayerState, SideContent};
 use crate::storage;
 use crate::ui::theme::UiPalette;
 use crate::ui::views::lyrics_panel::{self, LYRIC_LINE_HEIGHT};
+use crate::ui::views::mini_player;
 use crate::ui::views::player_controls;
 use crate::ui::views::playlist_sidebar::{
     self, create_playlist_input_id, rename_playlist_input_id,
@@ -37,6 +38,10 @@ use crate::utils::equalizer::{is_preset_name_taken, MAX_CUSTOM_PRESETS};
 use crate::utils::lyrics::{find_active_line_index, lyric_base_name, parse_lrc, to_lrc_path};
 use crate::utils::playlist::{is_playlist_name_taken, normalize_playlist_name};
 use crate::win;
+#[cfg(target_os = "windows")]
+use crate::win::taskbar::TaskbarToolbar;
+use crate::win::taskbar::{init_taskbar_channel, TaskbarAction};
+use crate::win::tray::{self, SystemTray, TrayAppEvent};
 
 /// 面板标识（用于悬停显示对应面板边缘的梯形把手）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -285,10 +290,20 @@ pub enum Message {
     GlobalCursorMoved(iced::Point),
     /// 全局鼠标左键释放（提交拖拽排序）
     GlobalMouseReleased,
-    /// 窗口失焦（取消拖拽、收起浮条）
-    WindowUnfocused,
-    /// 窗口重新获焦（停留在默认程序分组时自动刷新 5 种格式状态）
-    WindowFocused,
+    /// 窗口失焦（取消拖拽、收起浮条；迷你窗失焦启动 320ms 自动关闭）
+    WindowUnfocused(window::Id),
+    /// 窗口重新获焦（停留在默认程序分组时自动刷新 5 种格式状态；迷你窗获焦取消自动关闭）
+    WindowFocused(window::Id),
+    /// 迷你窗打开完成
+    MiniWindowOpened(window::Id),
+    /// 迷你窗拖动标题栏
+    MiniDragWindow,
+    /// 迷你窗打开并聚焦主窗口
+    MiniOpenMain,
+    /// 迷你窗收藏当前曲
+    MiniToggleFavorite,
+    /// 托盘与任务栏事件轮询心跳
+    BackgroundEventsTick(Instant),
     /// 行操作：添加到下一曲（延迟覆盖 + 300ms 动效）
     SongPlayNext(String),
     /// 行操作：切换收藏
@@ -434,6 +449,13 @@ pub struct App {
     pub main_window: Option<window::Id>,
     pub main_hwnd: Option<isize>,
     pub mini_window: Option<window::Id>,
+    pub mini_unfocus_deadline: Option<Instant>,
+    pub tray: Option<SystemTray>,
+    pub tray_rx: Option<tokio::sync::mpsc::UnboundedReceiver<TrayAppEvent>>,
+    pub taskbar_rx: tokio::sync::mpsc::UnboundedReceiver<TaskbarAction>,
+    #[cfg(target_os = "windows")]
+    pub taskbar: Option<TaskbarToolbar>,
+    pub taskbar_is_dark: bool,
     pub window_size: Size,
     pub is_maximized: bool,
     pub close_btn_hovered: bool,
@@ -512,8 +534,16 @@ impl App {
         let audio = AudioEngine::new(state.eq.enabled, &state.eq.gains);
 
         let system_dark = win::system_uses_dark_theme();
+        let taskbar_is_dark = win::system_taskbar_is_dark();
         let palette = UiPalette::resolve(&state.theme, system_dark, &state.accent_color);
         let app_texts = texts(resolve_language(&state.language));
+
+        let (tray, tray_rx) = match SystemTray::new(app_texts, state.desktop_lyrics_enabled, false)
+        {
+            Ok((tr, rx)) => (Some(tr), Some(rx)),
+            Err(_) => (None, None),
+        };
+        let taskbar_rx = init_taskbar_channel();
 
         let init_panels = compute_panel_targets(state.main_is_lyrics, state.side_content, init_w);
         let (collapsed_search, _) = search_target_widths(init_w);
@@ -536,6 +566,13 @@ impl App {
             main_window: Some(main_id),
             main_hwnd: None,
             mini_window: None,
+            mini_unfocus_deadline: None,
+            tray,
+            tray_rx,
+            taskbar_rx,
+            #[cfg(target_os = "windows")]
+            taskbar: None,
+            taskbar_is_dark,
             window_size: init_size,
             is_maximized: false,
             close_btn_hovered: false,
@@ -604,7 +641,7 @@ impl App {
         (app, init_task)
     }
 
-    /// 刷新缓存色板与文案
+    /// 刷新缓存色板、三语文案、托盘菜单与任务栏缩略图按钮
     pub fn refresh_visuals(&mut self) {
         self.palette = UiPalette::resolve(
             &self.state.theme,
@@ -612,6 +649,86 @@ impl App {
             &self.state.accent_color,
         );
         self.texts = texts(resolve_language(&self.state.language));
+        self.sync_tray_and_taskbar(true);
+    }
+
+    /// 同步托盘菜单文案/勾选态与任务栏缩略图三键
+    pub fn sync_tray_and_taskbar(&mut self, rebuild_icons: bool) {
+        if let Some(ref tr) = self.tray {
+            tr.sync_menu(
+                self.texts,
+                self.state.desktop_lyrics_enabled,
+                self.state.desktop_lyrics_unlocked,
+            );
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(ref mut tb) = self.taskbar {
+            tb.update(
+                self.state.is_playing,
+                &self.state.accent_color,
+                self.taskbar_is_dark,
+                rebuild_icons,
+                self.texts.previous,
+                self.texts.play,
+                self.texts.pause,
+                self.texts.next,
+            );
+        }
+    }
+
+    /// 安全落盘：仅当音频已加载当前曲且非待恢复态时采样实时秒数，避免刚启动关窗把进度冲成 0
+    pub fn flush_persist(&mut self) -> Result<(), String> {
+        if !self.state.needs_resume && self.audio.has_active_track() {
+            if let Some(pos) = self.audio.current_position() {
+                self.state.position = pos;
+            }
+        }
+        storage::save_state(&self.state.to_persisted())
+    }
+
+    /// 按需打开或唤起主窗口
+    fn open_or_focus_main_window(&mut self) -> Task<Message> {
+        if let Some(id) = self.main_window {
+            return Task::batch([window::minimize(id, false), window::gain_focus(id)]);
+        }
+        let w = (self.state.window_size.width as f32).max(600.0);
+        let h = (self.state.window_size.height as f32).max(400.0);
+        let (id, open_task) = window::open(window::Settings {
+            size: Size::new(w, h),
+            min_size: Some(Size::new(600.0, 400.0)),
+            position: window::Position::Centered,
+            resizable: true,
+            decorations: false,
+            exit_on_close_request: false,
+            ..Default::default()
+        });
+        self.main_window = Some(id);
+        open_task.map(Message::MainWindowOpened)
+    }
+
+    /// 在托盘点击物理坐标处弹出（或重定位聚焦）320×190 迷你窗口
+    fn show_mini_window_at(&mut self, click_x: i32, click_y: i32) -> Task<Message> {
+        self.mini_unfocus_deadline = None;
+        let (work, scale) = tray::monitor_work_area_at(click_x, click_y);
+        let phys_w = (320.0 * scale).round() as i32;
+        let phys_h = (190.0 * scale).round() as i32;
+        let (px, py) = tray::compute_mini_window_pos(click_x, click_y, phys_w, phys_h, work);
+        let logical_pos = iced::Point::new(px as f32 / scale, py as f32 / scale);
+
+        if let Some(id) = self.mini_window {
+            return Task::batch([window::move_to(id, logical_pos), window::gain_focus(id)]);
+        }
+        let (id, open_task) = window::open(window::Settings {
+            size: Size::new(320.0, 190.0),
+            position: window::Position::Specific(logical_pos),
+            resizable: false,
+            decorations: false,
+            level: window::Level::AlwaysOnTop,
+            exit_on_close_request: false,
+            ..Default::default()
+        });
+        self.mini_window = Some(id);
+        open_task.map(Message::MiniWindowOpened)
     }
 
     fn sync_panel_targets(&mut self, animate: bool) {
@@ -698,6 +815,7 @@ impl App {
                 self.state.is_playing = false;
             }
         }
+        self.sync_tray_and_taskbar(false);
         let _ = storage::save_state(&self.state.to_persisted());
     }
 
@@ -807,6 +925,57 @@ impl App {
             }
             Message::MainWindowHwndReady(hwnd) => {
                 self.main_hwnd = hwnd;
+                #[cfg(target_os = "windows")]
+                if let Some(h) = hwnd {
+                    self.taskbar = TaskbarToolbar::attach(
+                        h,
+                        self.state.is_playing,
+                        &self.state.accent_color,
+                        self.taskbar_is_dark,
+                        self.texts.previous,
+                        self.texts.play,
+                        self.texts.pause,
+                        self.texts.next,
+                    );
+                }
+                Task::none()
+            }
+            Message::MiniWindowOpened(id) => {
+                self.mini_window = Some(id);
+                self.mini_unfocus_deadline = None;
+                Task::batch([
+                    window::run_with_handle(id, |handle| {
+                        use raw_window_handle::RawWindowHandle;
+                        if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                            let hwnd = win32.hwnd.get();
+                            tray::apply_tool_window_style(hwnd);
+                            win::apply_win11_rounded_corners(hwnd);
+                        }
+                    })
+                    .discard(),
+                    window::gain_focus(id),
+                ])
+            }
+            Message::MiniDragWindow => {
+                if let Some(id) = self.mini_window {
+                    return window::drag(id);
+                }
+                Task::none()
+            }
+            Message::MiniOpenMain => {
+                let mut tasks = Vec::new();
+                if let Some(mid) = self.mini_window.take() {
+                    self.mini_unfocus_deadline = None;
+                    tasks.push(window::close(mid));
+                }
+                tasks.push(self.open_or_focus_main_window());
+                Task::batch(tasks)
+            }
+            Message::MiniToggleFavorite => {
+                if let Some(tid) = self.state.current_track().map(|t| t.id.clone()) {
+                    self.state.toggle_favorite(&tid);
+                    let _ = storage::save_state(&self.state.to_persisted());
+                }
                 Task::none()
             }
             Message::WindowResized(id, size) => {
@@ -871,8 +1040,38 @@ impl App {
                 Task::none()
             }
             Message::CloseRequested(id) => {
+                if Some(id) == self.mini_window {
+                    self.mini_window = None;
+                    self.mini_unfocus_deadline = None;
+                    return window::close(id);
+                }
                 if Some(id) == self.main_window {
-                    let _ = storage::save_state(&self.state.to_persisted());
+                    if self.flush_persist().is_err() {
+                        let title = "FlashMusic".to_string();
+                        let msg = self.texts.save_failed.to_string();
+                        return Task::perform(
+                            async move {
+                                let _ = rfd::AsyncMessageDialog::new()
+                                    .set_title(&title)
+                                    .set_description(&msg)
+                                    .set_level(rfd::MessageLevel::Error)
+                                    .show()
+                                    .await;
+                            },
+                            |_| Message::Noop,
+                        );
+                    }
+                    if self.state.close_behavior != "exit" {
+                        // 最小化到托盘：关闭主窗但守护进程常驻，内存瞬间回落至 ~12MB
+                        self.main_window = None;
+                        self.main_hwnd = None;
+                        #[cfg(target_os = "windows")]
+                        {
+                            self.taskbar = None;
+                        }
+                        return window::close(id);
+                    }
+                    self.tray = None;
                     return iced::exit();
                 }
                 window::close(id)
@@ -1202,13 +1401,22 @@ impl App {
                 }
                 Task::none()
             }
-            Message::WindowUnfocused => {
+            Message::WindowUnfocused(id) => {
+                if Some(id) == self.mini_window {
+                    // 迷你窗失焦 320ms 后自动关闭释放缓冲
+                    self.mini_unfocus_deadline = Some(Instant::now() + Duration::from_millis(320));
+                    return Task::none();
+                }
                 self.dragging_track_id = None;
                 self.drop_target_id = None;
                 self.clear_compact_float();
                 Task::none()
             }
-            Message::WindowFocused => {
+            Message::WindowFocused(id) => {
+                if Some(id) == self.mini_window {
+                    self.mini_unfocus_deadline = None;
+                    return Task::none();
+                }
                 if self.show_settings && self.settings_tab == SettingsTab::DefaultApps {
                     self.default_apps_status = default_apps::get_default_app_status();
                 }
@@ -1442,6 +1650,7 @@ impl App {
             }
             Message::TogglePlay => {
                 self.toggle_play_pause();
+                self.sync_tray_and_taskbar(false);
                 Task::none()
             }
             Message::PlayPrev => {
@@ -1556,6 +1765,10 @@ impl App {
             }
             Message::SettingsToggleDesktopLyrics => {
                 self.state.desktop_lyrics_enabled = !self.state.desktop_lyrics_enabled;
+                if !self.state.desktop_lyrics_enabled {
+                    self.state.desktop_lyrics_unlocked = false;
+                }
+                self.sync_tray_and_taskbar(false);
                 let _ = storage::save_state(&self.state.to_persisted());
                 Task::none()
             }
@@ -2013,10 +2226,94 @@ impl App {
                 }
                 Task::none()
             }
+            Message::BackgroundEventsTick(now) => {
+                let mut tasks = Vec::new();
+                // 迷你窗失焦 320ms 自动关闭
+                if let Some(deadline) = self.mini_unfocus_deadline {
+                    if now >= deadline {
+                        self.mini_unfocus_deadline = None;
+                        if let Some(mid) = self.mini_window.take() {
+                            tasks.push(window::close(mid));
+                        }
+                    }
+                }
+                // 处理托盘事件
+                let mut tray_events = Vec::new();
+                if let Some(ref mut rx) = self.tray_rx {
+                    while let Ok(ev) = rx.try_recv() {
+                        tray_events.push(ev);
+                    }
+                }
+                for ev in tray_events {
+                    match ev {
+                        TrayAppEvent::SingleClick { x, y } => {
+                            tasks.push(self.show_mini_window_at(x, y));
+                        }
+                        TrayAppEvent::DoubleClick => {
+                            if let Some(mid) = self.mini_window.take() {
+                                self.mini_unfocus_deadline = None;
+                                tasks.push(window::close(mid));
+                            }
+                            tasks.push(self.open_or_focus_main_window());
+                        }
+                        TrayAppEvent::MenuToggleLyrics => {
+                            tasks.push(self.update(Message::SettingsToggleDesktopLyrics));
+                        }
+                        TrayAppEvent::MenuToggleAdjustLyrics => {
+                            if self.state.desktop_lyrics_enabled {
+                                self.state.desktop_lyrics_unlocked =
+                                    !self.state.desktop_lyrics_unlocked;
+                                self.sync_tray_and_taskbar(false);
+                            }
+                        }
+                        TrayAppEvent::MenuQuit => {
+                            tray::arm_quit_watchdog();
+                            if self.flush_persist().is_ok() {
+                                tray::mark_quit_confirmed();
+                                self.tray = None;
+                                return iced::exit();
+                            }
+                            tray::mark_quit_confirmed();
+                            let title = "FlashMusic".to_string();
+                            let msg = self.texts.save_failed.to_string();
+                            tasks.push(Task::perform(
+                                async move {
+                                    let _ = rfd::AsyncMessageDialog::new()
+                                        .set_title(&title)
+                                        .set_description(&msg)
+                                        .set_level(rfd::MessageLevel::Error)
+                                        .show()
+                                        .await;
+                                },
+                                |_| Message::Noop,
+                            ));
+                        }
+                    }
+                }
+                // 处理任务栏缩略图三键事件
+                let mut tb_events = Vec::new();
+                while let Ok(act) = self.taskbar_rx.try_recv() {
+                    tb_events.push(act);
+                }
+                for act in tb_events {
+                    match act {
+                        TaskbarAction::Prev => tasks.push(self.update(Message::PlayPrev)),
+                        TaskbarAction::TogglePlay => tasks.push(self.update(Message::TogglePlay)),
+                        TaskbarAction::Next => tasks.push(self.update(Message::PlayNextTrack)),
+                    }
+                }
+                if tasks.is_empty() {
+                    Task::none()
+                } else {
+                    Task::batch(tasks)
+                }
+            }
             Message::SystemPollTick(now) => {
                 let dark = win::system_uses_dark_theme();
-                if dark != self.system_dark {
+                let tb_dark = win::system_taskbar_is_dark();
+                if dark != self.system_dark || tb_dark != self.taskbar_is_dark {
                     self.system_dark = dark;
+                    self.taskbar_is_dark = tb_dark;
                     self.refresh_visuals();
                 }
                 // 6 秒删除歌单撤销条自动到期清理
@@ -2038,9 +2335,38 @@ impl App {
     }
 
     /// Iced 视图函数（按 window_id 区分主窗与迷你窗）
-    pub fn view(&self, _window_id: window::Id) -> Element<'_, Message> {
+    pub fn view(&self, window_id: window::Id) -> Element<'_, Message> {
         let p = self.palette;
         let t = self.texts;
+
+        if Some(window_id) == self.mini_window {
+            let cur = self.state.current_track();
+            let is_fav = cur
+                .map(|tr| self.state.is_favorite(&tr.id))
+                .unwrap_or(false);
+            return mini_player::view(
+                mini_player::MiniPlayerProps {
+                    palette: p,
+                    texts: t,
+                    track_title: cur.map(|tr| tr.title.as_str()),
+                    is_favorite: is_fav,
+                    is_playing: self.state.is_playing,
+                    position: self.state.position,
+                    duration: self.state.duration,
+                    mode: self.state.mode,
+                },
+                mini_player::MiniPlayerCallbacks {
+                    on_drag: Message::MiniDragWindow,
+                    on_open_main: Message::MiniOpenMain,
+                    on_seek: Message::SeekCommit,
+                    on_toggle_favorite: Message::MiniToggleFavorite,
+                    on_prev: Message::PlayPrev,
+                    on_toggle_play: Message::TogglePlay,
+                    on_next: Message::PlayNextTrack,
+                    on_cycle_mode: Message::CyclePlayMode,
+                },
+            );
+        }
 
         let titlebar = title_bar::view(
             title_bar::TitleBarProps {
@@ -2665,17 +2991,18 @@ impl App {
             window::close_requests().map(Message::CloseRequested),
             window::resize_events().map(|(id, size)| Message::WindowResized(id, size)),
             keyboard::on_key_press(|key, modifiers| Some(Message::KeyPressed(key, modifiers))),
-            event::listen_with(|ev, _status, _id| match ev {
+            event::listen_with(|ev, _status, id| match ev {
                 iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
                     Some(Message::GlobalCursorMoved(position))
                 }
                 iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                     Some(Message::GlobalMouseReleased)
                 }
-                iced::Event::Window(window::Event::Unfocused) => Some(Message::WindowUnfocused),
-                iced::Event::Window(window::Event::Focused) => Some(Message::WindowFocused),
+                iced::Event::Window(window::Event::Unfocused) => Some(Message::WindowUnfocused(id)),
+                iced::Event::Window(window::Event::Focused) => Some(Message::WindowFocused(id)),
                 _ => None,
             }),
+            iced::time::every(Duration::from_millis(60)).map(Message::BackgroundEventsTick),
             iced::time::every(Duration::from_secs(2)).map(Message::SystemPollTick),
         ];
         if self.needs_animation_tick() {

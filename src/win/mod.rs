@@ -1,4 +1,7 @@
-//! Windows 平台系统集成基础模块（COM 初始化、系统字体、深浅色注册表检测、Win11 圆角与原生取色器）
+//! Windows 平台系统集成基础模块（COM 初始化、系统字体、深浅色注册表检测、Win11 圆角、原生取色器、托盘与任务栏）
+
+pub mod taskbar;
+pub mod tray;
 
 use std::path::PathBuf;
 

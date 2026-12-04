@@ -17,8 +17,12 @@ use crate::i18n::{resolve_language, texts, Texts};
 use crate::state::{PlayerState, SideContent};
 use crate::storage;
 use crate::ui::theme::UiPalette;
+use crate::ui::views::playlist_sidebar::{
+    self, create_playlist_input_id, rename_playlist_input_id,
+};
 use crate::ui::views::title_bar::{self, search_input_id, search_target_widths};
 use crate::ui::widgets::sidebar_handle;
+use crate::utils::playlist::{is_playlist_name_taken, normalize_playlist_name};
 use crate::win;
 
 /// 面板标识（用于悬停显示对应面板边缘的梯形把手）
@@ -228,6 +232,32 @@ pub enum Message {
     EnterLyrics,
     /// 5 态面板把手动作：紧凑歌曲侧栏左缘切到歌单侧栏
     ExpandPlaylistsOverSongs,
+    /// 侧栏视图单击（350ms 内双击同一项自动触发起播）
+    SidebarViewPressed(Option<String>),
+    /// 侧栏歌单项悬停
+    SidebarPlaylistHovered(Option<String>),
+    /// 侧栏开始重命名歌单
+    SidebarStartRename(String),
+    /// 侧栏重命名输入变更
+    SidebarRenameInput(String),
+    /// 侧栏确认重命名
+    SidebarConfirmRename,
+    /// 侧栏取消重命名
+    SidebarCancelRename,
+    /// 侧栏删除歌单（生成 6 秒撤销）
+    SidebarDeletePlaylist(String),
+    /// 侧栏撤销删除歌单
+    SidebarUndoDelete,
+    /// 侧栏开始新建歌单
+    SidebarStartCreate,
+    /// 侧栏新建歌单输入变更
+    SidebarCreateInput(String),
+    /// 侧栏确认新建歌单
+    SidebarConfirmCreate,
+    /// 侧栏取消新建歌单
+    SidebarCancelCreate,
+    /// 侧栏歌单列表滚动（唤醒 2000ms 自动隐藏滚动条）
+    SidebarScrolled,
     /// 全局键盘按键事件
     KeyPressed(Key, Modifiers),
     /// 动画帧心跳（仅在播放中或面板/搜索框动画期运行）
@@ -256,6 +286,15 @@ pub struct App {
     pub search_focused: bool,
     pub hovered_panel: Option<PanelKind>,
     pub hovered_handle: Option<HandleSlot>,
+    pub hovered_playlist_id: Option<String>,
+    pub last_sidebar_click: Option<(Option<String>, Instant)>,
+    pub editing_playlist_id: Option<String>,
+    pub editing_playlist_name: String,
+    pub editing_playlist_error: Option<&'static str>,
+    pub creating_playlist: bool,
+    pub creating_playlist_name: String,
+    pub creating_playlist_error: Option<&'static str>,
+    pub sidebar_last_scroll: Option<Instant>,
     panel_anim: PanelWidthAnim,
     search_anim: SearchWidthAnim,
     pub system_dark: bool,
@@ -308,6 +347,15 @@ impl App {
             search_focused: false,
             hovered_panel: None,
             hovered_handle: None,
+            hovered_playlist_id: None,
+            last_sidebar_click: None,
+            editing_playlist_id: None,
+            editing_playlist_name: String::new(),
+            editing_playlist_error: None,
+            creating_playlist: false,
+            creating_playlist_name: String::new(),
+            creating_playlist_error: None,
+            sidebar_last_scroll: None,
             panel_anim: PanelWidthAnim::new(init_panels),
             search_anim: SearchWidthAnim::new(collapsed_search),
             system_dark,
@@ -343,6 +391,36 @@ impl App {
         let is_exp = self.search_expanded || !self.state.search_query.is_empty();
         self.search_anim
             .set_target(if is_exp { expanded } else { collapsed }, animate);
+    }
+
+    /// 统一音频起播方法（更新状态机、调用原生音频引擎并落盘）
+    pub fn play_track_at(&mut self, index: usize, record_history: bool, keep_source: bool) {
+        let Some(path) = self
+            .state
+            .prepare_play_at(index, record_history, keep_source)
+        else {
+            return;
+        };
+        match self.audio.load_and_play(&path, 0.0, self.state.volume) {
+            Ok(Some(dur)) => {
+                if self.state.duration <= 0.0 {
+                    self.state.duration = dur as f64;
+                }
+                if let Some(t) = self.state.tracks.get_mut(index) {
+                    if t.duration == 0 {
+                        t.duration = dur;
+                    }
+                }
+                self.state.is_playing = true;
+            }
+            Ok(None) => {
+                self.state.is_playing = true;
+            }
+            Err(_) => {
+                self.state.is_playing = false;
+            }
+        }
+        let _ = storage::save_state(&self.state.to_persisted());
     }
 
     fn needs_animation_tick(&self) -> bool {
@@ -525,6 +603,142 @@ impl App {
                 self.sync_panel_targets(true);
                 Task::none()
             }
+            Message::SidebarViewPressed(view_id) => {
+                // 单击立即切换浏览视图（严格保留搜索词且不改 playing_from_playlist_id）
+                self.state.active_playlist_id = view_id.clone();
+                let now = Instant::now();
+                let is_double = self
+                    .last_sidebar_click
+                    .as_ref()
+                    .map(|(prev_id, prev_t)| {
+                        *prev_id == view_id
+                            && now.duration_since(*prev_t) < Duration::from_millis(350)
+                    })
+                    .unwrap_or(false);
+                if is_double {
+                    self.last_sidebar_click = None;
+                    if let Some(idx) = self.state.prepare_play_view(view_id.as_deref()) {
+                        self.play_track_at(idx, true, false);
+                    }
+                } else {
+                    self.last_sidebar_click = Some((view_id, now));
+                }
+                Task::none()
+            }
+            Message::SidebarPlaylistHovered(id) => {
+                self.hovered_playlist_id = id;
+                Task::none()
+            }
+            Message::SidebarStartRename(id) => {
+                if let Some(pl) = self.state.playlists.iter().find(|p| p.id == id) {
+                    self.creating_playlist = false;
+                    self.creating_playlist_error = None;
+                    self.editing_playlist_id = Some(id);
+                    self.editing_playlist_name = pl.name.clone();
+                    self.editing_playlist_error = None;
+                    return Task::batch([
+                        text_input::focus(rename_playlist_input_id()),
+                        text_input::select_all(rename_playlist_input_id()),
+                    ]);
+                }
+                Task::none()
+            }
+            Message::SidebarRenameInput(val) => {
+                self.editing_playlist_name = val.chars().take(40).collect();
+                self.editing_playlist_error = None;
+                Task::none()
+            }
+            Message::SidebarConfirmRename => {
+                let Some(id) = self.editing_playlist_id.clone() else {
+                    return Task::none();
+                };
+                let norm = normalize_playlist_name(&self.editing_playlist_name);
+                if norm.is_empty() {
+                    self.editing_playlist_error = Some(self.texts.playlist_name);
+                    return Task::none();
+                }
+                if is_playlist_name_taken(&self.state.playlists, &norm, Some(&id)) {
+                    self.editing_playlist_error = Some(self.texts.playlist_exists);
+                    return Task::none();
+                }
+                if self.state.rename_playlist(&id, &norm) {
+                    self.editing_playlist_id = None;
+                    self.editing_playlist_name.clear();
+                    self.editing_playlist_error = None;
+                    let _ = storage::save_state(&self.state.to_persisted());
+                }
+                Task::none()
+            }
+            Message::SidebarCancelRename => {
+                self.editing_playlist_id = None;
+                self.editing_playlist_name.clear();
+                self.editing_playlist_error = None;
+                Task::none()
+            }
+            Message::SidebarDeletePlaylist(id) => {
+                if self.editing_playlist_id.as_deref() == Some(id.as_str()) {
+                    self.editing_playlist_id = None;
+                    self.editing_playlist_error = None;
+                }
+                if self.hovered_playlist_id.as_deref() == Some(id.as_str()) {
+                    self.hovered_playlist_id = None;
+                }
+                if self.state.delete_playlist_with_undo(&id) {
+                    let _ = storage::save_state(&self.state.to_persisted());
+                }
+                Task::none()
+            }
+            Message::SidebarUndoDelete => {
+                if self.state.undo_delete_playlist() {
+                    let _ = storage::save_state(&self.state.to_persisted());
+                }
+                Task::none()
+            }
+            Message::SidebarStartCreate => {
+                self.editing_playlist_id = None;
+                self.editing_playlist_error = None;
+                self.creating_playlist = true;
+                self.creating_playlist_name.clear();
+                self.creating_playlist_error = None;
+                text_input::focus(create_playlist_input_id())
+            }
+            Message::SidebarCreateInput(val) => {
+                self.creating_playlist_name = val.chars().take(40).collect();
+                self.creating_playlist_error = None;
+                Task::none()
+            }
+            Message::SidebarConfirmCreate => {
+                let norm = normalize_playlist_name(&self.creating_playlist_name);
+                // 纯空白直接收起不报错
+                if norm.is_empty() {
+                    self.creating_playlist = false;
+                    self.creating_playlist_name.clear();
+                    self.creating_playlist_error = None;
+                    return Task::none();
+                }
+                if is_playlist_name_taken(&self.state.playlists, &norm, None) {
+                    self.creating_playlist_error = Some(self.texts.playlist_exists);
+                    return Task::none();
+                }
+                if let Some(pl) = self.state.create_playlist(&norm) {
+                    self.state.active_playlist_id = Some(pl.id);
+                    self.creating_playlist = false;
+                    self.creating_playlist_name.clear();
+                    self.creating_playlist_error = None;
+                    let _ = storage::save_state(&self.state.to_persisted());
+                }
+                Task::none()
+            }
+            Message::SidebarCancelCreate => {
+                self.creating_playlist = false;
+                self.creating_playlist_name.clear();
+                self.creating_playlist_error = None;
+                Task::none()
+            }
+            Message::SidebarScrolled => {
+                self.sidebar_last_scroll = Some(Instant::now());
+                Task::none()
+            }
             Message::KeyPressed(key, modifiers) => {
                 if modifiers.command() {
                     match key.as_ref() {
@@ -539,7 +753,11 @@ impl App {
                         _ => {}
                     }
                 } else if key == Key::Named(Named::Escape) {
-                    if self.show_settings {
+                    if self.editing_playlist_id.is_some() {
+                        return self.update(Message::SidebarCancelRename);
+                    } else if self.creating_playlist {
+                        return self.update(Message::SidebarCancelCreate);
+                    } else if self.show_settings {
                         self.show_settings = false;
                     } else if self.search_focused || self.search_expanded {
                         self.search_focused = false;
@@ -559,11 +777,17 @@ impl App {
                 self.search_anim.tick(now);
                 Task::none()
             }
-            Message::SystemPollTick(_) => {
+            Message::SystemPollTick(now) => {
                 let dark = win::system_uses_dark_theme();
                 if dark != self.system_dark {
                     self.system_dark = dark;
                     self.refresh_visuals();
+                }
+                // 6 秒删除歌单撤销条自动到期清理
+                if let Some(ref undo) = self.state.deleted_playlist_undo {
+                    if now >= undo.expires_at {
+                        self.state.deleted_playlist_undo = None;
+                    }
                 }
                 Task::none()
             }
@@ -680,18 +904,49 @@ impl App {
                 Message::CollapseSidebar,
             );
 
-            let content = container(
-                column![
-                    text(t.playlists).size(13).color(p.text_primary),
-                    text(format!("{}", self.state.tracks.len()))
-                        .size(11)
-                        .color(p.text_tertiary),
-                ]
-                .spacing(6),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .padding(12);
+            let sidebar_scroll_vis = self
+                .sidebar_last_scroll
+                .map(|ts| ts.elapsed() < Duration::from_millis(2000))
+                .unwrap_or(false);
+
+            let content = playlist_sidebar::view(
+                playlist_sidebar::PlaylistSidebarProps {
+                    palette: p,
+                    texts: t,
+                    total_tracks: self.state.tracks.len(),
+                    favorite_count: self.state.favorite_track_ids.len(),
+                    playlists: &self.state.playlists,
+                    active_playlist_id: self.state.active_playlist_id.as_deref(),
+                    playing_from_playlist_id: self.state.playing_from_playlist_id.as_deref(),
+                    has_current_track: self.state.current_track().is_some(),
+                    is_playing: self.state.is_playing,
+                    anim_elapsed_secs: self.anim_elapsed_secs,
+                    hovered_playlist_id: self.hovered_playlist_id.as_deref(),
+                    editing_playlist_id: self.editing_playlist_id.as_deref(),
+                    editing_name: &self.editing_playlist_name,
+                    editing_error: self.editing_playlist_error,
+                    creating_playlist: self.creating_playlist,
+                    creating_name: &self.creating_playlist_name,
+                    creating_error: self.creating_playlist_error,
+                    deleted_undo: self.state.deleted_playlist_undo.as_ref(),
+                    scrollbar_visible: sidebar_scroll_vis,
+                },
+                playlist_sidebar::PlaylistSidebarCallbacks {
+                    on_select_view: Message::SidebarViewPressed,
+                    on_hover_playlist: Message::SidebarPlaylistHovered,
+                    on_start_rename: Message::SidebarStartRename,
+                    on_rename_input: Message::SidebarRenameInput,
+                    on_rename_confirm: Message::SidebarConfirmRename,
+                    on_rename_cancel: Message::SidebarCancelRename,
+                    on_delete_playlist: Message::SidebarDeletePlaylist,
+                    on_undo_delete: Message::SidebarUndoDelete,
+                    on_start_create: Message::SidebarStartCreate,
+                    on_create_input: Message::SidebarCreateInput,
+                    on_create_confirm: Message::SidebarConfirmCreate,
+                    on_create_cancel: Message::SidebarCancelCreate,
+                    on_scroll: Message::SidebarScrolled,
+                },
+            );
 
             let divider = container(Space::with_width(1.0))
                 .width(1.0)

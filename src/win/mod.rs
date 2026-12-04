@@ -124,6 +124,49 @@ pub fn apply_win11_rounded_corners(hwnd_raw: isize) {
     }
 }
 
+/// 窗口边缘缩放方向
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeDirection {
+    North,
+    South,
+    East,
+    West,
+    NorthWest,
+    NorthEast,
+    SouthWest,
+    SouthEast,
+}
+
+/// 通过 Win32 WM_SYSCOMMAND(SC_SIZE) 触发原生无边框窗口交互式边缘缩放
+pub fn begin_window_resize(hwnd_raw: isize, dir: ResizeDirection) {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SC_SIZE, WM_SYSCOMMAND};
+        let edge_code: usize = match dir {
+            ResizeDirection::West => 1,
+            ResizeDirection::East => 2,
+            ResizeDirection::North => 3,
+            ResizeDirection::NorthWest => 4,
+            ResizeDirection::NorthEast => 5,
+            ResizeDirection::South => 6,
+            ResizeDirection::SouthWest => 7,
+            ResizeDirection::SouthEast => 8,
+        };
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        let _ = PostMessageW(
+            Some(hwnd),
+            WM_SYSCOMMAND,
+            WPARAM((SC_SIZE as usize) + edge_code),
+            LPARAM(0),
+        );
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd_raw, dir);
+    }
+}
+
 /// 弹出 Windows 原生颜色选择对话框（ChooseColorW），成功返回 `#rrggbb`
 pub fn pick_color_dialog(initial_hex: &str, owner_hwnd: Option<isize>) -> Option<String> {
     #[cfg(target_os = "windows")]

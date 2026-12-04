@@ -1,0 +1,85 @@
+use ib_pinyin::{matcher::PinyinMatcher, pinyin::PinyinNotation};
+
+/// 提取英文单词首字母串：
+/// 仅匹配以 ASCII 字母开头的连续字母数字词（[A-Za-z][A-Za-z0-9]*），
+/// 跳过纯数字（如 "01" / "2002"），连写词（如 "BIGBANG"）只取 1 个首字母。
+/// 运行时现算、不持久化、不缓存。
+pub fn ascii_initials(title: &str) -> String {
+    let mut out = String::new();
+    let bytes = title.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphanumeric() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            if bytes[start].is_ascii_alphabetic() {
+                out.push((bytes[start] as char).to_ascii_lowercase());
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// 英文缩写 query 护栏：仅 >=2 位纯 ASCII 字母/数字才走英文缩写路径
+fn is_ascii_abbrev_query(key: &str) -> bool {
+    key.len() >= 2
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+/// 全项目唯一歌曲搜索匹配判定（供列表过滤与改名后是否清空搜索共用）。
+/// 三路匹配任一命中即可：
+/// 1) 原串大小写不敏感子串（覆盖英/数/俄/日/韩/标点/汉字）
+/// 2) 英文词首字母连续子串（保守版：不跳词、不拆连写词、跳过纯数字）
+/// 3) 简繁汉字拼音匹配（全拼、部分全拼、首字母、多音字）
+pub fn matches_title(title: &str, query: &str) -> bool {
+    let raw = query.trim();
+    if raw.is_empty() {
+        return true;
+    }
+    let key = raw.to_lowercase();
+    if title.to_lowercase().contains(&key) {
+        return true;
+    }
+    if is_ascii_abbrev_query(&key) && ascii_initials(title).contains(&key) {
+        return true;
+    }
+    let matcher = PinyinMatcher::builder(raw)
+        .pinyin_notations(PinyinNotation::Ascii | PinyinNotation::AsciiFirstLetter)
+        .build();
+    matcher.is_match(title)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ascii_initials_skips_pure_numbers_and_keeps_compound_words() {
+        assert_eq!(ascii_initials("01. Imagine Dragons - Believer"), "idb");
+        assert_eq!(ascii_initials("Guns N' Roses"), "gnr");
+        assert_eq!(ascii_initials("BIGBANG - Fantastic Baby"), "bfb");
+    }
+
+    #[test]
+    fn matches_title_three_way_rules() {
+        // 1) 原串与多语言
+        assert!(matches_title("Кино - Группа крови", "группа"));
+        assert!(matches_title("周杰伦 - 夜曲", "夜曲"));
+        // 2) 英文首字母连续子串
+        assert!(matches_title("Imagine Dragons - Believer", "id"));
+        assert!(matches_title("Guns N' Roses", "gnr"));
+        assert!(!matches_title("Imagine Dragons - Believer", "ib"));
+        assert!(!matches_title("BIGBANG", "bb"));
+        // 3) 简繁汉字全拼与简拼
+        assert!(matches_title("周杰伦 - 夜曲", "yq"));
+        assert!(matches_title("周杰伦 - 夜曲", "yequ"));
+        assert!(matches_title("河圖 - 寵兒", "ce"));
+        assert!(matches_title("河圖 - 青山有劍", "qingshan"));
+    }
+}

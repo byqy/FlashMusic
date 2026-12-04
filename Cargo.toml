@@ -1,0 +1,77 @@
+[package]
+name = "flash-music"
+version = "0.1.0"
+description = "FlashMusic - 小巧精美的 Windows 本地音乐播放器"
+authors = ["byqy"]
+edition = "2021"
+license = "MIT"
+build = "build.rs"
+
+[package.metadata.bundle]
+identifier = "xyz.byqy.flashmusic"
+
+[dependencies]
+# 原生 GUI：禁用 wgpu，启用轻量 tiny-skia CPU 渲染器以消除显卡驱动百兆内存开销
+iced = { version = "=0.13.1", default-features = false, features = [
+    "tiny-skia",
+    "svg",
+    "canvas",
+    "tokio",
+    "advanced",
+] }
+tokio = { version = "1", features = ["sync", "time", "rt-multi-thread", "macros", "net"] }
+
+# 原生音频播放与全格式（MP3/FLAC/WAV/M4A/OGG）解码
+rodio = { version = "=0.20.1", default-features = false, features = ["symphonia-all"] }
+# 扫描音频文件流属性中的时长（禁止用于读取 ID3 文本标签）
+lofty = "0.25"
+
+# 简繁汉字 + 多音字 + 全拼/首字母匹配
+ib-pinyin = "0.3"
+# 歌词文件编码回退（GBK）
+encoding_rs = "0.8"
+
+# 序列化与持久化
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# 系统托盘、菜单与原生文件夹/对话框
+tray-icon = "0.25"
+png = "0.18"
+rfd = "0.17"
+raw-window-handle = "0.6"
+
+# Win32 / COM / Direct2D / DirectWrite 系统级集成
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_Ime",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+winres = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

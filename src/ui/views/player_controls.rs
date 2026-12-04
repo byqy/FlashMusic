@@ -1,0 +1,778 @@
+//! 底部三段式播放控制栏（进度条与拖动时间气泡、曲目点击占满歌词、48px 渐变圆形主播放键、四态模式与音量）
+
+use iced::event;
+use iced::mouse;
+use iced::widget::canvas::{self, Canvas, Frame, Geometry, Gradient, Path, Text as CanvasText};
+use iced::widget::{button, column, container, mouse_area, row, text, tooltip, Space};
+use iced::{
+    Alignment, Background, Border, Color, Element, Font, Length, Padding, Point, Rectangle,
+    Renderer, Shadow, Size, Theme,
+};
+
+use crate::i18n::Texts;
+use crate::ui::icons::{icon_svg, IconKind};
+use crate::ui::theme::{tooltip_container_style, with_alpha, UiPalette};
+use crate::ui::widgets::playing_bars;
+use crate::utils::playback::{format_time, PlayMode};
+
+/// 底部播放控制栏渲染参数
+pub struct PlayerControlsProps<'a> {
+    pub palette: UiPalette,
+    pub texts: &'a Texts,
+    pub track_title: Option<&'a str>,
+    pub is_playing: bool,
+    pub position: f64,
+    pub duration: f64,
+    pub seeking: bool,
+    pub seek_preview: f64,
+    pub mode: PlayMode,
+    pub volume: f32,
+    pub volume_hovered: bool,
+    pub volume_dragging: bool,
+    pub anim_elapsed_secs: f32,
+}
+
+/// 底部播放控制栏消息回调
+pub struct PlayerControlsCallbacks<M> {
+    pub on_seek_start: fn(f64) -> M,
+    pub on_seek_move: fn(f64) -> M,
+    pub on_seek_commit: fn(f64) -> M,
+    pub on_toggle_full_lyrics: M,
+    pub on_prev: M,
+    pub on_toggle_play: M,
+    pub on_next: M,
+    pub on_cycle_mode: M,
+    pub on_toggle_mute: M,
+    pub on_volume_change: fn(f32, bool) -> M,
+    pub on_volume_hover: fn(bool) -> M,
+}
+
+/// 进度条交互 Canvas（轨道 4px→6px，渐变填充，圆形拇指，拖动时间气泡，松手提交 seek）
+struct ProgressBarCanvas<M> {
+    palette: UiPalette,
+    position: f64,
+    duration: f64,
+    seeking: bool,
+    seek_preview: f64,
+    on_start: fn(f64) -> M,
+    on_move: fn(f64) -> M,
+    on_commit: fn(f64) -> M,
+}
+
+#[derive(Default)]
+struct ProgressBarState {
+    hovered: bool,
+}
+
+impl<M: Clone> canvas::Program<M> for ProgressBarCanvas<M> {
+    type State = ProgressBarState;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: canvas::Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> (event::Status, Option<M>) {
+        let ratio_from_pos = |pos: Point| -> f64 {
+            let w = bounds.width.max(1.0);
+            ((pos.x - bounds.x) / w).clamp(0.0, 1.0) as f64
+        };
+
+        match event {
+            canvas::Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                state.hovered = bounds.contains(position);
+                if self.seeking && self.duration > 0.0 {
+                    let sec = ratio_from_pos(position) * self.duration;
+                    return (event::Status::Captured, Some((self.on_move)(sec)));
+                }
+            }
+            canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if let Some(pos) = cursor.position_in(bounds) {
+                    if self.duration > 0.0 {
+                        let ratio = (pos.x / bounds.width.max(1.0)).clamp(0.0, 1.0) as f64;
+                        let sec = ratio * self.duration;
+                        return (event::Status::Captured, Some((self.on_start)(sec)));
+                    }
+                }
+            }
+            canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+                if self.seeking =>
+            {
+                let sec = cursor
+                    .position()
+                    .map(|p| ratio_from_pos(p) * self.duration)
+                    .unwrap_or(self.seek_preview);
+                return (event::Status::Captured, Some((self.on_commit)(sec)));
+            }
+            _ => {}
+        }
+        (event::Status::Ignored, None)
+    }
+
+    fn mouse_interaction(
+        &self,
+        state: &Self::State,
+        _bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        if self.duration > 0.0 && (state.hovered || self.seeking) {
+            mouse::Interaction::Pointer
+        } else {
+            mouse::Interaction::default()
+        }
+    }
+
+    fn draw(
+        &self,
+        state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let active = state.hovered || self.seeking;
+        let track_h = if active { 6.0_f32 } else { 4.0_f32 };
+        let track_y = bounds.height - 10.0 - track_h * 0.5;
+        let w = bounds.width.max(1.0);
+        let cur = if self.seeking {
+            self.seek_preview
+        } else {
+            self.position
+        };
+        let ratio = if self.duration > 0.0 {
+            (cur / self.duration).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let fill_w = (w * ratio).clamp(0.0, w);
+
+        // 1. 未播底轨
+        let bg_track = Path::rounded_rectangle(
+            Point::new(0.0, track_y),
+            Size::new(w, track_h),
+            (track_h * 0.5).into(),
+        );
+        frame.fill(&bg_track, self.palette.track_bg);
+
+        // 2. 已播渐变填充
+        if fill_w > 0.5 {
+            let fg_track = Path::rounded_rectangle(
+                Point::new(0.0, track_y),
+                Size::new(fill_w, track_h),
+                (track_h * 0.5).into(),
+            );
+            let grad = canvas::gradient::Linear::new(Point::new(0.0, 0.0), Point::new(w, 0.0))
+                .add_stop(0.0, self.palette.brand_from)
+                .add_stop(1.0, self.palette.brand_to);
+            frame.fill(&fg_track, Gradient::Linear(grad));
+        }
+
+        // 3. 圆形拇指
+        let thumb_r = if active { 7.2_f32 } else { 6.0_f32 };
+        let thumb_cx = fill_w.clamp(thumb_r, (w - thumb_r).max(thumb_r));
+        let thumb_cy = track_y + track_h * 0.5;
+        let thumb = Path::circle(Point::new(thumb_cx, thumb_cy), thumb_r);
+        frame.fill(&thumb, self.palette.accent);
+
+        // 4. 拖动悬浮时间预览气泡（仅 seeking == true 时显示）
+        if self.seeking && self.duration > 0.0 {
+            let label = format_time(self.seek_preview);
+            let bubble_w = 42.0_f32;
+            let bubble_h = 18.0_f32;
+            let bx = (thumb_cx - bubble_w * 0.5).clamp(0.0, (w - bubble_w).max(0.0));
+            let by = (thumb_cy - thumb_r - 14.0 - bubble_h * 0.5).max(0.0);
+            let bubble = Path::rounded_rectangle(
+                Point::new(bx, by),
+                Size::new(bubble_w, bubble_h),
+                4.0.into(),
+            );
+            frame.fill(&bubble, self.palette.bg_elevated);
+            frame.fill_text(CanvasText {
+                content: label,
+                position: Point::new(bx + bubble_w * 0.5, by + bubble_h * 0.5),
+                color: self.palette.text_primary,
+                size: 10.0.into(),
+                font: Font::with_name("Segoe UI"),
+                horizontal_alignment: iced::alignment::Horizontal::Center,
+                vertical_alignment: iced::alignment::Vertical::Center,
+                ..Default::default()
+            });
+        }
+
+        vec![frame.into_geometry()]
+    }
+}
+
+/// 48px 渐变圆形主播放/暂停按钮 Canvas（含光晕阴影与悬停 1.06x 放大）
+struct PlayCircleCanvas<M> {
+    palette: UiPalette,
+    is_playing: bool,
+    on_press: M,
+}
+
+#[derive(Default)]
+struct PlayCircleState {
+    hovered: bool,
+}
+
+impl<M: Clone> canvas::Program<M> for PlayCircleCanvas<M> {
+    type State = PlayCircleState;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: canvas::Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> (event::Status, Option<M>) {
+        match event {
+            canvas::Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                state.hovered = bounds.contains(position);
+            }
+            canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+                if cursor.is_over(bounds) =>
+            {
+                return (event::Status::Captured, Some(self.on_press.clone()));
+            }
+            _ => {}
+        }
+        (event::Status::Ignored, None)
+    }
+
+    fn mouse_interaction(
+        &self,
+        state: &Self::State,
+        _bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        if state.hovered {
+            mouse::Interaction::Pointer
+        } else {
+            mouse::Interaction::default()
+        }
+    }
+
+    fn draw(
+        &self,
+        state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let cx = bounds.width * 0.5;
+        let cy = bounds.height * 0.5;
+        let r = if state.hovered { 25.44_f32 } else { 24.0_f32 };
+
+        // 柔和底部投影光晕
+        let glow_alpha = if state.hovered { 0.36 } else { 0.22 };
+        let glow = Path::circle(Point::new(cx, cy + 2.5), r + 2.5);
+        frame.fill(&glow, with_alpha(self.palette.brand_from, glow_alpha));
+
+        // 135° 品牌线性渐变实心圆
+        let circle = Path::circle(Point::new(cx, cy), r);
+        let grad =
+            canvas::gradient::Linear::new(Point::new(cx - r, cy - r), Point::new(cx + r, cy + r))
+                .add_stop(0.0, self.palette.brand_from)
+                .add_stop(1.0, self.palette.brand_to);
+        frame.fill(&circle, Gradient::Linear(grad));
+
+        // 中心 20px 纯白播放三角 / 暂停双竖
+        if self.is_playing {
+            let left_bar = Path::rounded_rectangle(
+                Point::new(cx - 5.5, cy - 7.0),
+                Size::new(3.8, 14.0),
+                1.0.into(),
+            );
+            let right_bar = Path::rounded_rectangle(
+                Point::new(cx + 1.7, cy - 7.0),
+                Size::new(3.8, 14.0),
+                1.0.into(),
+            );
+            frame.fill(&left_bar, Color::WHITE);
+            frame.fill(&right_bar, Color::WHITE);
+        } else {
+            let tri = Path::new(|b| {
+                b.move_to(Point::new(cx - 4.5, cy - 7.5));
+                b.line_to(Point::new(cx + 7.5, cy));
+                b.line_to(Point::new(cx - 4.5, cy + 7.5));
+                b.close();
+            });
+            frame.fill(&tri, Color::WHITE);
+        }
+
+        vec![frame.into_geometry()]
+    }
+}
+
+/// 56px 音量滑轨 Canvas（轨道 4px→6px，拇指 10px→13px）
+struct VolumeSliderCanvas<M> {
+    palette: UiPalette,
+    volume: f32,
+    dragging: bool,
+    on_change: fn(f32, bool) -> M,
+}
+
+#[derive(Default)]
+struct VolumeSliderState {
+    hovered: bool,
+}
+
+impl<M: Clone> canvas::Program<M> for VolumeSliderCanvas<M> {
+    type State = VolumeSliderState;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: canvas::Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> (event::Status, Option<M>) {
+        let vol_from_x =
+            |x: f32| -> f32 { ((x - bounds.x) / bounds.width.max(1.0)).clamp(0.0, 1.0) };
+        match event {
+            canvas::Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                state.hovered = bounds.contains(position);
+                if self.dragging {
+                    return (
+                        event::Status::Captured,
+                        Some((self.on_change)(vol_from_x(position.x), true)),
+                    );
+                }
+            }
+            canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if let Some(pos) = cursor.position() {
+                    if bounds.contains(pos) {
+                        return (
+                            event::Status::Captured,
+                            Some((self.on_change)(vol_from_x(pos.x), true)),
+                        );
+                    }
+                }
+            }
+            canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+                if self.dragging =>
+            {
+                let v = cursor
+                    .position()
+                    .map(|p| vol_from_x(p.x))
+                    .unwrap_or(self.volume);
+                return (event::Status::Captured, Some((self.on_change)(v, false)));
+            }
+            _ => {}
+        }
+        (event::Status::Ignored, None)
+    }
+
+    fn mouse_interaction(
+        &self,
+        state: &Self::State,
+        _bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        if state.hovered || self.dragging {
+            mouse::Interaction::Pointer
+        } else {
+            mouse::Interaction::default()
+        }
+    }
+
+    fn draw(
+        &self,
+        state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let active = state.hovered || self.dragging;
+        let track_h = if active { 6.0_f32 } else { 4.0_f32 };
+        let cy = bounds.height * 0.5;
+        let w = bounds.width.max(1.0);
+        let fill_w = (w * self.volume.clamp(0.0, 1.0)).clamp(0.0, w);
+
+        let bg = Path::rounded_rectangle(
+            Point::new(0.0, cy - track_h * 0.5),
+            Size::new(w, track_h),
+            (track_h * 0.5).into(),
+        );
+        frame.fill(&bg, self.palette.track_bg);
+
+        if fill_w > 0.5 {
+            let fg = Path::rounded_rectangle(
+                Point::new(0.0, cy - track_h * 0.5),
+                Size::new(fill_w, track_h),
+                (track_h * 0.5).into(),
+            );
+            frame.fill(&fg, self.palette.accent);
+        }
+
+        let thumb_r = if active { 6.5_f32 } else { 5.0_f32 };
+        let cx = fill_w.clamp(thumb_r, (w - thumb_r).max(thumb_r));
+        frame.fill(
+            &Path::circle(Point::new(cx, cy), thumb_r),
+            self.palette.accent,
+        );
+
+        vec![frame.into_geometry()]
+    }
+}
+
+/// 渲染底部三段式播放控制栏
+pub fn view<'a, M: Clone + 'a>(
+    props: PlayerControlsProps<'a>,
+    cb: PlayerControlsCallbacks<M>,
+) -> Element<'a, M> {
+    let p = props.palette;
+    let t = props.texts;
+    let has_track = props.track_title.is_some();
+
+    // ---- 第一行：独立进度行 ----
+    let display_pos = if props.seeking {
+        props.seek_preview
+    } else {
+        props.position
+    };
+    let progress_row = row![
+        container(
+            text(format_time(display_pos))
+                .size(11)
+                .font(Font::with_name("Segoe UI"))
+                .color(p.text_tertiary),
+        )
+        .width(34.0)
+        .align_x(Alignment::Start)
+        .padding(Padding {
+            top: 10.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        }),
+        Canvas::new(ProgressBarCanvas {
+            palette: p,
+            position: props.position,
+            duration: props.duration,
+            seeking: props.seeking,
+            seek_preview: props.seek_preview,
+            on_start: cb.on_seek_start,
+            on_move: cb.on_seek_move,
+            on_commit: cb.on_seek_commit,
+        })
+        .width(Length::Fill)
+        .height(28.0),
+        container(
+            text(format_time(props.duration))
+                .size(11)
+                .font(Font::with_name("Segoe UI"))
+                .color(p.text_tertiary),
+        )
+        .width(34.0)
+        .align_x(Alignment::End)
+        .padding(Padding {
+            top: 10.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        }),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+
+    // ---- 第二行：三段式控制栏 ----
+    // 1. 左区：曲目信息（有曲时点击切换状态 3 占满歌词）
+    let left_info: Element<'a, M> = if let Some(title) = props.track_title {
+        let icon_box: Element<'a, M> = if props.is_playing {
+            playing_bars(14.0, p.accent, props.anim_elapsed_secs, true)
+        } else {
+            icon_svg(IconKind::MusicNote, 18.0, p.accent).into()
+        };
+        let info_btn = button(
+            row![
+                container(icon_box)
+                    .width(40.0)
+                    .height(40.0)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .style(move |_theme: &Theme| container::Style {
+                        background: Some(Background::Color(p.accent_soft)),
+                        border: Border {
+                            radius: 8.0.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                text(title)
+                    .size(13)
+                    .font(Font {
+                        weight: iced::font::Weight::Semibold,
+                        ..Font::with_name("Microsoft YaHei")
+                    })
+                    .color(p.text_primary)
+                    .wrapping(text::Wrapping::None)
+                    .width(Length::Fill),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .padding(0)
+        .style(move |_theme: &Theme, status: button::Status| {
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: None,
+                text_color: if hovered {
+                    with_alpha(p.text_primary, 0.75)
+                } else {
+                    p.text_primary
+                },
+                border: Border::default(),
+                shadow: Shadow::default(),
+            }
+        })
+        .on_press(cb.on_toggle_full_lyrics);
+
+        tooltip(
+            info_btn,
+            container(text(t.lyrics).size(11)).padding([3, 6]),
+            tooltip::Position::Top,
+        )
+        .style(tooltip_container_style(p))
+        .into()
+    } else {
+        container(text(t.no_songs).size(12).color(p.text_tertiary))
+            .height(40.0)
+            .align_y(Alignment::Center)
+            .into()
+    };
+
+    let left_col = container(left_info)
+        .width(Length::FillPortion(1))
+        .align_x(Alignment::Start);
+
+    // 2. 中区：上一首 + 48px 渐变圆钮 + 下一首
+    let skip_btn = |icon: IconKind, tip: &'a str, msg: M| -> Element<'a, M> {
+        let color = if has_track {
+            p.text_secondary
+        } else {
+            with_alpha(p.text_tertiary, 0.35)
+        };
+        let mut b = button(
+            container(icon_svg(icon, 18.0, color))
+                .width(28.0)
+                .height(28.0)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .padding(0)
+        .style(move |_theme: &Theme, status: button::Status| {
+            let h =
+                has_track && matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: if h {
+                    Some(Background::Color(p.hover))
+                } else {
+                    None
+                },
+                text_color: if h { p.text_primary } else { color },
+                border: Border {
+                    radius: 6.0.into(),
+                    ..Default::default()
+                },
+                shadow: Shadow::default(),
+            }
+        });
+        if has_track {
+            b = b.on_press(msg);
+        }
+        tooltip(
+            b,
+            container(text(tip).size(11)).padding([3, 6]),
+            tooltip::Position::Top,
+        )
+        .style(tooltip_container_style(p))
+        .into()
+    };
+
+    let play_circle = tooltip(
+        Canvas::new(PlayCircleCanvas {
+            palette: p,
+            is_playing: props.is_playing,
+            on_press: cb.on_toggle_play,
+        })
+        .width(56.0)
+        .height(56.0),
+        container(text(if props.is_playing { t.pause } else { t.play }).size(11)).padding([3, 6]),
+        tooltip::Position::Top,
+    )
+    .style(tooltip_container_style(p));
+
+    let center_controls = row![
+        skip_btn(IconKind::Prev, t.previous, cb.on_prev),
+        play_circle,
+        skip_btn(IconKind::Next, t.next, cb.on_next),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+
+    // 3. 右区：单按钮四态模式 + 音量组
+    let mode_tip = match props.mode {
+        PlayMode::Sequential => t.mode_sequential,
+        PlayMode::LoopAll => t.mode_loop_all,
+        PlayMode::LoopOne => t.mode_loop_one,
+        PlayMode::Shuffle => t.mode_shuffle,
+    };
+    let mode_btn = tooltip(
+        button(
+            container(
+                text(props.mode.icon())
+                    .size(15)
+                    .font(Font::with_name("Segoe UI Symbol"))
+                    .color(p.accent),
+            )
+            .width(30.0)
+            .height(30.0)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+        )
+        .padding(0)
+        .style(move |_theme: &Theme, status: button::Status| {
+            let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: if h {
+                    Some(Background::Color(p.accent_soft))
+                } else {
+                    None
+                },
+                text_color: p.accent,
+                border: Border {
+                    radius: 6.0.into(),
+                    ..Default::default()
+                },
+                shadow: Shadow::default(),
+            }
+        })
+        .on_press(cb.on_cycle_mode),
+        container(text(mode_tip).size(11)).padding([3, 6]),
+        tooltip::Position::Top,
+    )
+    .style(tooltip_container_style(p));
+
+    let vol_icon = if props.volume <= 0.001 {
+        IconKind::VolumeMute
+    } else if props.volume <= 0.5 {
+        IconKind::VolumeLow
+    } else {
+        IconKind::VolumeHigh
+    };
+    let vol_btn = tooltip(
+        button(
+            container(icon_svg(vol_icon, 16.0, p.text_secondary))
+                .width(24.0)
+                .height(24.0)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .padding(0)
+        .style(move |_theme: &Theme, status: button::Status| {
+            let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: if h {
+                    Some(Background::Color(p.hover))
+                } else {
+                    None
+                },
+                text_color: if h { p.text_primary } else { p.text_secondary },
+                border: Border {
+                    radius: 5.0.into(),
+                    ..Default::default()
+                },
+                shadow: Shadow::default(),
+            }
+        })
+        .on_press(cb.on_toggle_mute),
+        container(
+            text(if props.volume <= 0.001 {
+                t.volume
+            } else {
+                t.mute
+            })
+            .size(11),
+        )
+        .padding([3, 6]),
+        tooltip::Position::Top,
+    )
+    .style(tooltip_container_style(p));
+
+    let vol_pct_text = if props.volume_hovered || props.volume_dragging {
+        format!("{}", (props.volume * 100.0).round() as u32)
+    } else {
+        String::new()
+    };
+
+    let vol_group = mouse_area(
+        row![
+            vol_btn,
+            Canvas::new(VolumeSliderCanvas {
+                palette: p,
+                volume: props.volume,
+                dragging: props.volume_dragging,
+                on_change: cb.on_volume_change,
+            })
+            .width(56.0)
+            .height(20.0),
+            container(
+                text(vol_pct_text)
+                    .size(10)
+                    .font(Font::with_name("Segoe UI"))
+                    .color(p.text_tertiary),
+            )
+            .width(22.0)
+            .align_x(Alignment::End),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+    )
+    .on_enter((cb.on_volume_hover)(true))
+    .on_exit((cb.on_volume_hover)(false));
+
+    let right_col = container(
+        row![mode_btn, vol_group]
+            .spacing(14)
+            .align_y(Alignment::Center),
+    )
+    .width(Length::FillPortion(1))
+    .align_x(Alignment::End);
+
+    let main_row = row![left_col, center_controls, right_col]
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+
+    let top_border = container(Space::with_height(1.0))
+        .width(Length::Fill)
+        .height(1.0)
+        .style(move |_theme: &Theme| container::Style {
+            background: Some(Background::Color(p.border)),
+            ..Default::default()
+        });
+
+    column![
+        top_border,
+        container(column![progress_row, main_row].spacing(6))
+            .width(Length::Fill)
+            .padding(Padding {
+                top: 4.0,
+                right: 20.0,
+                bottom: 14.0,
+                left: 20.0,
+            })
+            .style(move |_theme: &Theme| container::Style {
+                background: Some(Background::Color(p.bg_controls)),
+                ..Default::default()
+            }),
+    ]
+    .width(Length::Fill)
+    .into()
+}

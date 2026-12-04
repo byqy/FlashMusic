@@ -19,9 +19,12 @@ use iced::{window, Alignment, Background, Element, Length, Size, Subscription, T
 use crate::audio::AudioEngine;
 use crate::i18n::{resolve_language, texts, Texts};
 use crate::services::file_ops::{self, RenameError};
+use crate::services::scanner;
 use crate::state::{PlayerState, SideContent};
 use crate::storage;
 use crate::ui::theme::UiPalette;
+use crate::ui::views::lyrics_panel::{self, LYRIC_LINE_HEIGHT};
+use crate::ui::views::player_controls;
 use crate::ui::views::playlist_sidebar::{
     self, create_playlist_input_id, rename_playlist_input_id,
 };
@@ -30,6 +33,7 @@ use crate::ui::views::song_list::{
 };
 use crate::ui::views::title_bar::{self, search_input_id, search_target_widths};
 use crate::ui::widgets::sidebar_handle;
+use crate::utils::lyrics::{find_active_line_index, lyric_base_name, parse_lrc, to_lrc_path};
 use crate::utils::playlist::{is_playlist_name_taken, normalize_playlist_name};
 use crate::win;
 
@@ -314,6 +318,32 @@ pub enum Message {
     SongRemove(String),
     /// 空状态「添加歌曲」跳转到设置页音乐库分组
     OpenLibrarySettings,
+    /// 底部控制栏：开始拖动进度条
+    SeekStart(f64),
+    /// 底部控制栏：拖动进度条预览
+    SeekMove(f64),
+    /// 底部控制栏：松手提交 seek
+    SeekCommit(f64),
+    /// 底部控制栏：点击曲目信息切换全宽歌词（状态 3）
+    ToggleFullLyrics,
+    /// 播放 / 暂停
+    TogglePlay,
+    /// 上一首
+    PlayPrev,
+    /// 下一首
+    PlayNextTrack,
+    /// 切换播放模式
+    CyclePlayMode,
+    /// 静音切换
+    ToggleMute,
+    /// 音量条拖动/释放
+    VolumeChanged(f32, bool),
+    /// 音量区悬停进入/离开
+    VolumeHovered(bool),
+    /// 歌词面板：点击某行跳转
+    LyricsSeekTo(f64),
+    /// 歌词面板：鼠标滚轮滚动
+    LyricsWheelScrolled(f32),
     /// 全局键盘按键事件
     KeyPressed(Key, Modifiers),
     /// 动画帧心跳（仅在播放中或面板/搜索框动画期运行）
@@ -371,6 +401,18 @@ pub struct App {
     pub menu_creating: bool,
     pub menu_create_name: String,
     pub menu_create_error: Option<&'static str>,
+    // 播放控制栏与歌词面板交互状态
+    pub seeking: bool,
+    pub seek_preview: f64,
+    pub volume_hovered: bool,
+    pub volume_dragging: bool,
+    pub lyric_active_index: isize,
+    pub lyric_prev_active_index: isize,
+    pub lyric_scroll_from: f32,
+    pub lyric_scroll_target: f32,
+    pub lyric_scroll_y: f32,
+    pub lyric_anim_started: Option<Instant>,
+    pub lyric_manual_scroll_until: Option<Instant>,
     panel_anim: PanelWidthAnim,
     search_anim: SearchWidthAnim,
     pub system_dark: bool,
@@ -451,6 +493,17 @@ impl App {
             menu_creating: false,
             menu_create_name: String::new(),
             menu_create_error: None,
+            seeking: false,
+            seek_preview: 0.0,
+            volume_hovered: false,
+            volume_dragging: false,
+            lyric_active_index: -1,
+            lyric_prev_active_index: -1,
+            lyric_scroll_from: 0.0,
+            lyric_scroll_target: 0.0,
+            lyric_scroll_y: 0.0,
+            lyric_anim_started: None,
+            lyric_manual_scroll_until: None,
             panel_anim: PanelWidthAnim::new(init_panels),
             search_anim: SearchWidthAnim::new(collapsed_search),
             system_dark,
@@ -488,7 +541,47 @@ impl App {
             .set_target(if is_exp { expanded } else { collapsed }, animate);
     }
 
-    /// 统一音频起播方法（更新状态机、调用原生音频引擎并落盘）
+    /// 加载指定音频路径对应的 .lrc 歌词（同目录优先，其次歌词文件夹/监控文件夹索引）
+    pub fn load_lyrics_for_path(&mut self, audio_path: &str) {
+        self.state.current_lyrics.clear();
+        self.lyric_active_index = -1;
+        self.lyric_prev_active_index = -1;
+        self.lyric_scroll_from = 0.0;
+        self.lyric_scroll_target = 0.0;
+        self.lyric_scroll_y = 0.0;
+        self.lyric_anim_started = None;
+
+        let sibling = to_lrc_path(audio_path);
+        let lrc_path = if std::path::Path::new(&sibling).is_file() {
+            Some(sibling)
+        } else {
+            let key = lyric_base_name(audio_path);
+            let mut found = None;
+            for f in scanner::scan_lyric_folders_sync(&self.state.lyric_folders) {
+                if f.name.to_lowercase() == key {
+                    found = Some(f.path);
+                    break;
+                }
+            }
+            if found.is_none() {
+                for f in scanner::scan_lyric_folders_sync(&self.state.watched_folders) {
+                    if f.name.to_lowercase() == key {
+                        found = Some(f.path);
+                        break;
+                    }
+                }
+            }
+            found
+        };
+
+        if let Some(p) = lrc_path {
+            if let Ok(content) = file_ops::read_lyric_file_sync(std::path::Path::new(&p)) {
+                self.state.current_lyrics = parse_lrc(&content);
+            }
+        }
+    }
+
+    /// 统一音频起播方法（更新状态机、调用原生音频引擎、加载歌词并落盘）
     pub fn play_track_at(&mut self, index: usize, record_history: bool, keep_source: bool) {
         let Some(path) = self
             .state
@@ -496,6 +589,7 @@ impl App {
         else {
             return;
         };
+        self.load_lyrics_for_path(&path);
         match self.audio.load_and_play(&path, 0.0, self.state.volume) {
             Ok(Some(dur)) => {
                 if self.state.duration <= 0.0 {
@@ -518,12 +612,59 @@ impl App {
         let _ = storage::save_state(&self.state.to_persisted());
     }
 
+    /// 播放 / 暂停切换（支持首次恢复上次进度起播）
+    pub fn toggle_play_pause(&mut self) {
+        if self.state.is_playing {
+            self.audio.pause();
+            self.state.is_playing = false;
+            return;
+        }
+        if let Some(cur_idx) = self.state.current_index {
+            let path = self.state.tracks.get(cur_idx).map(|t| t.path.clone());
+            if let Some(p) = path {
+                if self.audio.has_loaded_path(&p) {
+                    self.audio.play();
+                    self.state.is_playing = true;
+                } else {
+                    let start = if self.state.needs_resume {
+                        self.state.position
+                    } else {
+                        0.0
+                    };
+                    self.load_lyrics_for_path(&p);
+                    if self
+                        .audio
+                        .load_and_play(&p, start, self.state.volume)
+                        .is_ok()
+                    {
+                        self.state.needs_resume = false;
+                        self.state.is_playing = true;
+                    }
+                }
+                return;
+            }
+        }
+        let active_view = self.state.active_playlist_id.clone();
+        if let Some(idx) = self.state.prepare_play_view(active_view.as_deref()) {
+            self.play_track_at(idx, false, false);
+        }
+    }
+
+    fn has_active_text_input(&self) -> bool {
+        self.search_focused
+            || self.editing_playlist_id.is_some()
+            || self.creating_playlist
+            || self.renaming_track_id.is_some()
+            || self.menu_creating
+    }
+
     fn needs_animation_tick(&self) -> bool {
         let compact_marquee = self.state.main_is_lyrics
             && self.state.side_content == SideContent::Songs
             && self.hovered_track.is_some();
         self.panel_anim.is_animating()
             || self.search_anim.is_animating()
+            || self.lyric_anim_started.is_some()
             || self.next_confirm_anim.is_some()
             || self.compact_float_leave_at.is_some()
             || compact_marquee
@@ -1174,7 +1315,94 @@ impl App {
                 self.show_settings = true;
                 Task::none()
             }
+            Message::SeekStart(sec) => {
+                self.seeking = true;
+                self.seek_preview = sec.clamp(0.0, self.state.duration.max(0.0));
+                Task::none()
+            }
+            Message::SeekMove(sec) => {
+                if self.seeking {
+                    self.seek_preview = sec.clamp(0.0, self.state.duration.max(0.0));
+                }
+                Task::none()
+            }
+            Message::SeekCommit(sec) => {
+                let target = sec.clamp(0.0, self.state.duration.max(0.0));
+                self.seeking = false;
+                self.state.position = target;
+                self.audio.seek(target);
+                let _ = storage::save_state(&self.state.to_persisted());
+                Task::none()
+            }
+            Message::ToggleFullLyrics => {
+                self.clear_compact_float();
+                self.playlist_menu = None;
+                self.show_settings = self.state.toggle_full_lyrics(self.show_settings);
+                self.sync_panel_targets(true);
+                Task::none()
+            }
+            Message::TogglePlay => {
+                self.toggle_play_pause();
+                Task::none()
+            }
+            Message::PlayPrev => {
+                if let Some(idx) = self.state.resolve_prev_track() {
+                    self.play_track_at(idx, false, true);
+                }
+                Task::none()
+            }
+            Message::PlayNextTrack => {
+                if let Some(idx) = self.state.resolve_next_track() {
+                    self.play_track_at(idx, true, true);
+                }
+                Task::none()
+            }
+            Message::CyclePlayMode => {
+                self.state.mode = self.state.mode.next_mode();
+                let _ = storage::save_state(&self.state.to_persisted());
+                Task::none()
+            }
+            Message::ToggleMute => {
+                self.state.volume = if self.state.volume <= 0.001 { 0.7 } else { 0.0 };
+                self.audio.set_volume(self.state.volume);
+                let _ = storage::save_state(&self.state.to_persisted());
+                Task::none()
+            }
+            Message::VolumeChanged(v, dragging) => {
+                self.volume_dragging = dragging;
+                self.state.volume = v.clamp(0.0, 1.0);
+                self.audio.set_volume(self.state.volume);
+                if !dragging {
+                    let _ = storage::save_state(&self.state.to_persisted());
+                }
+                Task::none()
+            }
+            Message::VolumeHovered(h) => {
+                self.volume_hovered = h;
+                Task::none()
+            }
+            Message::LyricsSeekTo(sec) => {
+                let target = sec.clamp(0.0, self.state.duration.max(0.0));
+                self.state.position = target;
+                self.audio.seek(target);
+                self.lyric_manual_scroll_until = None;
+                Task::none()
+            }
+            Message::LyricsWheelScrolled(dy) => {
+                let max_y = ((self.state.current_lyrics.len().saturating_sub(1)) as f32)
+                    * LYRIC_LINE_HEIGHT;
+                self.lyric_scroll_y = (self.lyric_scroll_y + dy).clamp(0.0, max_y);
+                self.lyric_anim_started = None;
+                self.lyric_manual_scroll_until = Some(Instant::now() + Duration::from_secs(3));
+                Task::none()
+            }
             Message::KeyPressed(key, modifiers) => {
+                // 屏蔽系统上下文菜单键与 Shift+F10
+                if key == Key::Named(Named::ContextMenu)
+                    || (modifiers.shift() && key == Key::Named(Named::F10))
+                {
+                    return Task::none();
+                }
                 if modifiers.command() {
                     match key.as_ref() {
                         Key::Character("f") | Key::Character("F") => {
@@ -1187,7 +1415,9 @@ impl App {
                         }
                         _ => {}
                     }
-                } else if key == Key::Named(Named::Escape) {
+                    return Task::none();
+                }
+                if key == Key::Named(Named::Escape) {
                     if self.renaming_track_id.is_some() {
                         return self.update(Message::SongRenameCancel);
                     } else if self.playlist_menu.is_some() {
@@ -1205,6 +1435,40 @@ impl App {
                             self.sync_search_target(true);
                         }
                     }
+                    return Task::none();
+                }
+                // 以下全局快捷键仅在无文本输入框聚焦且非设置页时触发
+                if !self.has_active_text_input() && !self.show_settings {
+                    match key {
+                        Key::Named(Named::Space) => {
+                            self.toggle_play_pause();
+                        }
+                        Key::Named(Named::ArrowLeft) => {
+                            return self.update(Message::PlayPrev);
+                        }
+                        Key::Named(Named::ArrowRight) => {
+                            return self.update(Message::PlayNextTrack);
+                        }
+                        Key::Named(Named::ArrowUp)
+                            if !matches!(
+                                self.hovered_panel,
+                                Some(PanelKind::Songs | PanelKind::Lyrics)
+                            ) =>
+                        {
+                            let v = (self.state.volume + 0.05).clamp(0.0, 1.0);
+                            return self.update(Message::VolumeChanged(v, false));
+                        }
+                        Key::Named(Named::ArrowDown)
+                            if !matches!(
+                                self.hovered_panel,
+                                Some(PanelKind::Songs | PanelKind::Lyrics)
+                            ) =>
+                        {
+                            let v = (self.state.volume - 0.05).clamp(0.0, 1.0);
+                            return self.update(Message::VolumeChanged(v, false));
+                        }
+                        _ => {}
+                    }
                 }
                 Task::none()
             }
@@ -1214,6 +1478,60 @@ impl App {
                     .as_secs_f32();
                 self.panel_anim.tick(now, self.window_size.width);
                 self.search_anim.tick(now);
+
+                // 同步原生音频实时进度并处理自然播完自动切歌
+                if self.state.is_playing {
+                    if self.audio.is_finished() {
+                        if let Some(next_idx) = self.state.resolve_next_track() {
+                            self.play_track_at(next_idx, true, true);
+                        } else {
+                            self.state.is_playing = false;
+                            self.state.position = 0.0;
+                            self.audio.stop();
+                        }
+                    } else if !self.seeking {
+                        if let Some(pos) = self.audio.current_position() {
+                            self.state.position = pos;
+                        }
+                    }
+                }
+
+                // 歌词当前行检测与 360ms 可中断平滑居中滚动
+                if !self.state.current_lyrics.is_empty() {
+                    let cur_pos = if self.seeking {
+                        self.seek_preview
+                    } else {
+                        self.state.position
+                    };
+                    let idx = find_active_line_index(&self.state.current_lyrics, cur_pos)
+                        .map(|i| i as isize)
+                        .unwrap_or(-1);
+                    if idx != self.lyric_active_index {
+                        self.lyric_prev_active_index = self.lyric_active_index;
+                        self.lyric_active_index = idx;
+                        let manual_active = self
+                            .lyric_manual_scroll_until
+                            .map(|t| now < t)
+                            .unwrap_or(false);
+                        if !manual_active && idx >= 0 {
+                            self.lyric_scroll_from = self.lyric_scroll_y;
+                            self.lyric_scroll_target = idx as f32 * LYRIC_LINE_HEIGHT;
+                            self.lyric_anim_started = Some(now);
+                        }
+                    }
+                }
+                if let Some(started) = self.lyric_anim_started {
+                    let p = (now.saturating_duration_since(started).as_secs_f32() / 0.36)
+                        .clamp(0.0, 1.0);
+                    let ease = 1.0 - (1.0 - p).powi(3);
+                    self.lyric_scroll_y = self.lyric_scroll_from
+                        + (self.lyric_scroll_target - self.lyric_scroll_from) * ease;
+                    if p >= 1.0 {
+                        self.lyric_scroll_y = self.lyric_scroll_target;
+                        self.lyric_anim_started = None;
+                    }
+                }
+
                 // 300ms「添加到下一曲」动效自动收尾
                 if let Some((_, started)) = self.next_confirm_anim {
                     if now.saturating_duration_since(started) >= Duration::from_millis(300) {
@@ -1289,30 +1607,36 @@ impl App {
 
         let body_clickable = mouse_area(body).on_press(Message::BodyBackgroundPressed);
 
-        // 底部控制栏占位（Step 09 实现完整 PlayerControls）
-        let controls_placeholder = container(
-            text(
-                self.state
-                    .current_track()
-                    .map(|tr| tr.title.as_str())
-                    .unwrap_or(t.no_songs),
-            )
-            .size(12)
-            .color(p.text_secondary),
-        )
-        .width(Length::Fill)
-        .height(84.0)
-        .padding([12, 20])
-        .align_y(Alignment::Center)
-        .style(move |_theme: &Theme| container::Style {
-            background: Some(Background::Color(p.bg_controls)),
-            border: iced::Border {
-                color: p.border,
-                width: 1.0,
-                radius: 0.0.into(),
+        let controls = player_controls::view(
+            player_controls::PlayerControlsProps {
+                palette: p,
+                texts: t,
+                track_title: self.state.current_track().map(|tr| tr.title.as_str()),
+                is_playing: self.state.is_playing,
+                position: self.state.position,
+                duration: self.state.duration,
+                seeking: self.seeking,
+                seek_preview: self.seek_preview,
+                mode: self.state.mode,
+                volume: self.state.volume,
+                volume_hovered: self.volume_hovered,
+                volume_dragging: self.volume_dragging,
+                anim_elapsed_secs: self.anim_elapsed_secs,
             },
-            ..Default::default()
-        });
+            player_controls::PlayerControlsCallbacks {
+                on_seek_start: Message::SeekStart,
+                on_seek_move: Message::SeekMove,
+                on_seek_commit: Message::SeekCommit,
+                on_toggle_full_lyrics: Message::ToggleFullLyrics,
+                on_prev: Message::PlayPrev,
+                on_toggle_play: Message::TogglePlay,
+                on_next: Message::PlayNextTrack,
+                on_cycle_mode: Message::CyclePlayMode,
+                on_toggle_mute: Message::ToggleMute,
+                on_volume_change: Message::VolumeChanged,
+                on_volume_hover: Message::VolumeHovered,
+            },
+        );
 
         let main_layout = column![
             titlebar,
@@ -1323,7 +1647,7 @@ impl App {
                     background: Some(Background::Color(p.bg_primary)),
                     ..Default::default()
                 }),
-            controls_placeholder,
+            controls,
         ]
         .width(Length::Fill)
         .height(Length::Fill);
@@ -1628,18 +1952,30 @@ impl App {
                 Message::ToggleMainSidebar,
             );
 
-            let content = container(
-                column![
-                    text(t.lyrics).size(16).color(p.text_primary),
-                    text(t.no_lyrics).size(12).color(p.text_tertiary),
-                ]
-                .spacing(8)
-                .align_x(Alignment::Center),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center);
+            let lyric_anim_p = self
+                .lyric_anim_started
+                .map(|s| (s.elapsed().as_secs_f32() / 0.36).clamp(0.0, 1.0))
+                .unwrap_or(1.0);
+            let content = lyrics_panel::view(
+                lyrics_panel::LyricsPanelProps {
+                    palette: p,
+                    texts: t,
+                    track_title: self.state.current_track().map(|tr| tr.title.as_str()),
+                    lyrics: &self.state.current_lyrics,
+                    active_index: self.lyric_active_index,
+                    prev_active_index: self.lyric_prev_active_index,
+                    anim_progress: lyric_anim_p,
+                    scroll_y: self.lyric_scroll_y,
+                    position: if self.seeking {
+                        self.seek_preview
+                    } else {
+                        self.state.position
+                    },
+                },
+                Message::LyricsSeekTo,
+                Message::LyricsWheelScrolled,
+                Message::OpenLibrarySettings,
+            );
 
             let panel = mouse_area(
                 container(row![left_gutter, content].height(Length::Fill))

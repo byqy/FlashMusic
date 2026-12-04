@@ -1,15 +1,31 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use flash_music::{services, storage};
+//! FlashMusic 主程序入口（Iced 0.13.1 守护进程模式）
 
-fn main() {
+use flash_music::services::single_instance::{self, InstanceAcquireResult};
+use flash_music::ui::App;
+use flash_music::win;
+
+pub fn main() -> iced::Result {
+    // 1. 单实例互斥锁检查：若已有实例运行，则将外部打开的音频路径转发给主实例后退出
     let args: Vec<String> = std::env::args().collect();
-    if let services::single_instance::InstanceAcquireResult::Primary {
-        guard: _guard,
-        rx: _rx,
-    } = services::single_instance::acquire_or_forward(&args)
-    {
-        let state = storage::load_state();
-        let _ = state.version;
+    let (_instance_guard, _ipc_rx) = match single_instance::acquire_or_forward(&args) {
+        InstanceAcquireResult::Primary { guard, rx } => (guard, rx),
+        InstanceAcquireResult::SecondaryForwarded => return Ok(()),
+    };
+
+    // 2. 主线程初始化 COM STA（供 ITaskbarList3 与 rfd 原生对话框复用）
+    win::init_com_sta();
+
+    // 3. 加载 Windows 系统内置字体并启动 Iced 守护进程
+    let mut daemon = iced::daemon("FlashMusic", App::update, App::view)
+        .subscription(App::subscription)
+        .theme(App::theme)
+        .default_font(iced::Font::with_name("Microsoft YaHei"));
+
+    for font_bytes in win::load_windows_system_fonts() {
+        daemon = daemon.font(font_bytes);
     }
+
+    daemon.run_with(App::new)
 }

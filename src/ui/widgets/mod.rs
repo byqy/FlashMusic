@@ -17,19 +17,19 @@ pub use marquee_text::marquee_text;
 pub use playing_bars::playing_bars;
 pub use sidebar_handle::sidebar_handle;
 
-/// 全项目统一的悬停提示气泡组件（复用统一背景、边框、内边距、间距与视口夹紧）
+/// 全项目统一的悬停提示气泡组件（统一显示在鼠标指针右下方，自动视口防裁切）
 pub fn app_tooltip<'a, M: 'a>(
     palette: UiPalette,
     content: impl Into<Element<'a, M>>,
     tip: &'a str,
-    position: tooltip::Position,
+    _position: tooltip::Position,
 ) -> Element<'a, M> {
     tooltip(
         content,
         container(text(tip).size(11).color(palette.text_primary)).padding([3, 6]),
-        position,
+        tooltip::Position::FollowCursor,
     )
-    .gap(4.0)
+    .gap(12.0)
     .snap_within_viewport(true)
     .style(tooltip_container_style(palette))
     .into()

@@ -1,0 +1,37 @@
+{
+  "api_version": 1,
+  "id": "aurora-night",
+  "name": "极光夜空",
+  "version": "1.0.0",
+  "author": "byqy",
+  "description": "纯声明式外观插件示例：零代码、零子进程，启用即应用深邃极光渐变背景与通透面板，关闭即彻底还原。",
+  "permissions": [
+    "appearance"
+  ],
+  "appearance": {
+    "base": "dark",
+    "accent": "#22d3ee",
+    "background": {
+      "type": "gradient",
+      "from": "#0b1120",
+      "via": "#172554",
+      "to": "#1e1b4b",
+      "angle": 135
+    },
+    "surface": {
+      "panel_opacity": 0.72,
+      "controls_opacity": 0.84,
+      "titlebar_opacity": 0.80
+    },
+    "colors": {
+      "bg_primary": "#0e1525",
+      "bg_secondary": "#131c31",
+      "bg_elevated": "#1c2742",
+      "text_primary": "#f1f5f9",
+      "text_secondary": "#94a3b8",
+      "text_tertiary": "#64748b",
+      "border": "#ffffff1a",
+      "hover": "#ffffff14"
+    }
+  }
+}

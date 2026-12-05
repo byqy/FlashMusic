@@ -1,0 +1,60 @@
+{
+  "api_version": 1,
+  "id": "sample-python-tool",
+  "name": "示例交互插件 (Python)",
+  "version": "1.0.0",
+  "author": "byqy",
+  "description": "演示低耦合通用插件协议：匿名挂载点、通用声明式弹窗、NDJSON 实时进度、歌词写入与播放控制。",
+  "permissions": [
+    "ui.modal",
+    "ui.toast",
+    "lyrics.write",
+    "player.control",
+    "events.playback"
+  ],
+  "command": ["python", "main.py"],
+  "timeout_ms": 15000,
+  "slots": [
+    {
+      "id": "open_hub",
+      "mount": "titlebar.action",
+      "label": "示例插件",
+      "tooltip": "打开示例交互插件"
+    },
+    {
+      "id": "quick_lyric",
+      "mount": "lyrics.empty",
+      "label": "生成示例歌词"
+    },
+    {
+      "id": "inspect_track",
+      "mount": "track.action",
+      "label": "查看曲目信息"
+    }
+  ],
+  "hooks": [
+    "on_enable",
+    "on_disable"
+  ],
+  "settings": [
+    {
+      "key": "greeting",
+      "label": "示例前缀文案",
+      "type": "text",
+      "default": "FlashMusic"
+    },
+    {
+      "key": "mode",
+      "label": "示例模式",
+      "type": "select",
+      "options": ["standard", "verbose"],
+      "default": "standard"
+    },
+    {
+      "key": "show_toast",
+      "label": "启用/禁用时显示提示",
+      "type": "toggle",
+      "default": "true"
+    }
+  ]
+}

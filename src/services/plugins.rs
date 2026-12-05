@@ -1264,4 +1264,23 @@ mod tests {
         let huge = "a".repeat(MAX_LYRIC_BYTES + 1);
         assert!(validate_lyric_content(&huge).is_err());
     }
+
+    #[test]
+    fn bundled_example_plugins_scan_cleanly() {
+        let examples_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("docs")
+            .join("examples");
+        let packs = scan_plugins_in(&examples_root);
+        assert_eq!(packs.len(), 2);
+
+        let aurora = packs.iter().find(|p| p.id == "aurora-night").unwrap();
+        assert!(!aurora.has_command());
+        assert!(aurora.static_appearance().is_some());
+
+        let sample = packs.iter().find(|p| p.id == "sample-python-tool").unwrap();
+        assert!(sample.has_command());
+        assert_eq!(sample.manifest.slots.len(), 3);
+        assert!(sample.has_permission(Permission::UiModal));
+        assert!(sample.has_permission(Permission::LyricsWrite));
+    }
 }

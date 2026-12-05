@@ -1559,6 +1559,14 @@ impl App {
                 // 单击立即切换浏览视图（严格保留搜索词且不改 playing_from_playlist_id）
                 let view_changed = self.state.active_playlist_id != view_id;
                 self.state.active_playlist_id = view_id.clone();
+                // 处于「歌单 + 歌词」状态时，点击侧栏歌单项自动切换为「歌单 + 歌曲」模式
+                if self.state.main_is_lyrics && self.state.side_content == SideContent::Playlists {
+                    self.clear_compact_float();
+                    self.playlist_menu = None;
+                    self.state.main_is_lyrics = false;
+                    self.state.clear_full_lyrics_snapshot();
+                    self.sync_panel_targets(true);
+                }
                 let now = Instant::now();
                 let is_double = self
                     .last_sidebar_click

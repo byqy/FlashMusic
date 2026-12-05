@@ -197,6 +197,9 @@ impl<M: Clone> canvas::Program<M> for LyricsCanvas<'_, M> {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
+        if bounds.width <= 1.0 || bounds.height <= 1.0 {
+            return Vec::new();
+        }
         let mut frame = Frame::new(renderer, bounds.size());
         let w = bounds.width;
         let h = bounds.height;
@@ -245,8 +248,9 @@ impl<M: Clone> canvas::Program<M> for LyricsCanvas<'_, M> {
             if is_active {
                 let next_time = self.lyrics.get(i + 1).map(|l| l.time);
                 let fill = lyric_fill_progress(self.position, line.time, next_time);
-                let text_w = estimate_text_width(&line.text, font_size).min(w - 32.0);
-                let x0 = ((w - text_w) * 0.5).max(16.0);
+                let max_text_w = (w - 32.0).max(0.0);
+                let text_w = estimate_text_width(&line.text, font_size).min(max_text_w);
+                let x0 = ((w - text_w) * 0.5).max(0.0);
                 let split_w = (text_w * fill).clamp(0.0, text_w);
                 let line_top = cy - LYRIC_LINE_HEIGHT * 0.5;
 

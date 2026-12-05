@@ -44,7 +44,7 @@ impl<M> canvas::Program<M> for PlayingBarsProgram {
             } else {
                 0.55
             };
-            let h = (self.size * base_ratios[i] * scale).clamp(2.0, bounds.height);
+            let h = (self.size * base_ratios[i] * scale).clamp(2.0, bounds.height.max(2.0));
             let x = start_x + i as f32 * (bar_w + gap);
             let y = bottom_y - h;
 

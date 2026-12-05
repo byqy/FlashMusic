@@ -77,3 +77,7 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
+
+# 修复 iced_tiny_skia 0.13.0 在 Windows 高 DPI（如 125%/150%/200%）下的 SVG 双重缩放与 Canvas 矩阵乘法顺序 Bug
+[patch.crates-io]
+iced_tiny_skia = { path = "patches/iced_tiny_skia" }

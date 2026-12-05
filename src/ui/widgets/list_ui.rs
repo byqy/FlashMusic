@@ -169,6 +169,17 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TouchScroll<'_, Message
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) -> event::Status {
+        // Windows 触摸屏首次 FingerPressed 时鼠标光标往往仍停在上一次触摸位置；
+        // 将触摸坐标注入 eff_cursor 传给子组件，确保内部 button 首次轻触即精准命中！
+        let eff_cursor = match event {
+            Event::Touch(
+                touch::Event::FingerPressed { position, .. }
+                | touch::Event::FingerMoved { position, .. }
+                | touch::Event::FingerLifted { position, .. },
+            ) => mouse::Cursor::Available(position),
+            _ => cursor,
+        };
+
         let state = tree.state.downcast_mut::<TouchScrollState>();
         if !self.enabled {
             state.finger = None;
@@ -177,7 +188,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TouchScroll<'_, Message
                 &mut tree.children[0],
                 event,
                 layout,
-                cursor,
+                eff_cursor,
                 renderer,
                 clipboard,
                 shell,
@@ -201,6 +212,19 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TouchScroll<'_, Message
                 let total_dx = (position.x - state.start.x).abs();
                 if !state.dragging && total_dy > 8.0 && total_dy >= total_dx {
                     state.dragging = true;
+                    // 进入触摸拖拽滚动瞬间向内部 Scrollable 与 Button 发送 FingerLost，
+                    // 立即清除 Scrollable 的 scroll_area_touched_at 与 Button 的 is_pressed，
+                    // 彻底避免滑完之后下一次轻触被残留拖拽态吞掉！
+                    let _ = self.content.as_widget_mut().on_event(
+                        &mut tree.children[0],
+                        Event::Touch(touch::Event::FingerLost { id, position }),
+                        layout,
+                        mouse::Cursor::Available(position),
+                        renderer,
+                        clipboard,
+                        shell,
+                        viewport,
+                    );
                 }
                 if state.dragging {
                     let dy = position.y - state.last_y;
@@ -222,12 +246,23 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TouchScroll<'_, Message
                 }
             }
             Event::Touch(
-                touch::Event::FingerLifted { id, .. } | touch::Event::FingerLost { id, .. },
+                touch::Event::FingerLifted { id, position }
+                | touch::Event::FingerLost { id, position },
             ) if state.finger == Some(id) => {
                 let was_dragging = state.dragging;
                 state.finger = None;
                 state.dragging = false;
                 if was_dragging {
+                    let _ = self.content.as_widget_mut().on_event(
+                        &mut tree.children[0],
+                        Event::Touch(touch::Event::FingerLost { id, position }),
+                        layout,
+                        mouse::Cursor::Available(position),
+                        renderer,
+                        clipboard,
+                        shell,
+                        viewport,
+                    );
                     return event::Status::Captured;
                 }
             }
@@ -238,7 +273,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TouchScroll<'_, Message
             &mut tree.children[0],
             event,
             layout,
-            cursor,
+            eff_cursor,
             renderer,
             clipboard,
             shell,

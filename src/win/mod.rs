@@ -107,22 +107,106 @@ pub fn system_taskbar_is_dark() -> bool {
 
 #[cfg(target_os = "windows")]
 mod ime_hook {
-    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
+    use std::time::{SystemTime, UNIX_EPOCH};
     use tokio::sync::mpsc::UnboundedSender;
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::Input::Ime::{
         ImmAssociateContextEx, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext,
-        GCS_RESULTSTR, HIMC, IACE_DEFAULT,
+        ImmSetCandidateWindow, ImmSetCompositionWindow, CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_POINT,
+        COMPOSITIONFORM, GCS_RESULTSTR, HIMC, IACE_DEFAULT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, GetWindowLongPtrW, SetWindowLongPtrW, GWLP_WNDPROC, WM_IME_COMPOSITION,
-        WNDPROC,
+        CallWindowProcW, GetWindowLongPtrW, GetWindowRect, SetWindowLongPtrW, GWLP_WNDPROC,
+        HTCAPTION, WM_CHAR, WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+        WM_IME_STARTCOMPOSITION, WM_NCHITTEST, WM_NCLBUTTONDOWN, WNDPROC,
     };
 
     static HOOKED_HWND: AtomicIsize = AtomicIsize::new(0);
     static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+    static IME_COMPOSING: AtomicBool = AtomicBool::new(false);
+    static LAST_GCS_MS: AtomicU64 = AtomicU64::new(0);
+    static LAST_IME_END_MS: AtomicU64 = AtomicU64::new(0);
+    static IME_CARET_LOGICAL_X: AtomicI32 = AtomicI32::new(400);
+    static IME_CARET_LOGICAL_Y: AtomicI32 = AtomicI32::new(40);
     static IME_TX: OnceLock<Mutex<Option<UnboundedSender<String>>>> = OnceLock::new();
+    /// 主窗口标题栏原生命中测试状态（供 WM_NCHITTEST -> HTCAPTION 避开搜索框与弹窗）
+    static TITLEBAR_SEARCH_VISIBLE: AtomicBool = AtomicBool::new(true);
+    static TITLEBAR_SEARCH_HALF_W: AtomicU32 = AtomicU32::new(100);
+    static TITLEBAR_MODAL_OPEN: AtomicBool = AtomicBool::new(false);
+    static TITLEBAR_PRESSED: AtomicBool = AtomicBool::new(false);
+
+    unsafe fn apply_ime_window_pos(hwnd: HWND) {
+        let himc = ImmGetContext(hwnd);
+        if himc.is_invalid() {
+            return;
+        }
+        let dpi = GetDpiForWindow(hwnd);
+        let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
+        let px = (IME_CARET_LOGICAL_X.load(Ordering::Relaxed) as f32 * scale).round() as i32;
+        let py = (IME_CARET_LOGICAL_Y.load(Ordering::Relaxed) as f32 * scale).round() as i32;
+        let cf = COMPOSITIONFORM {
+            dwStyle: CFS_POINT,
+            ptCurrentPos: POINT { x: px, y: py },
+            rcArea: RECT::default(),
+        };
+        let _ = ImmSetCompositionWindow(himc, &cf);
+        let cand = CANDIDATEFORM {
+            dwIndex: 0,
+            dwStyle: CFS_CANDIDATEPOS,
+            ptCurrentPos: POINT { x: px, y: py },
+            rcArea: RECT::default(),
+        };
+        let _ = ImmSetCandidateWindow(himc, &cand);
+        let _ = ImmReleaseContext(hwnd, himc);
+    }
+
+    pub fn update_ime_caret(logical_x: f32, logical_y: f32) {
+        let nx = logical_x.round().max(0.0) as i32;
+        let ny = logical_y.round().max(0.0) as i32;
+        let old_x = IME_CARET_LOGICAL_X.swap(nx, Ordering::Relaxed);
+        let old_y = IME_CARET_LOGICAL_Y.swap(ny, Ordering::Relaxed);
+        if old_x != nx || old_y != ny {
+            let hwnd_raw = HOOKED_HWND.load(Ordering::SeqCst);
+            if hwnd_raw != 0 {
+                unsafe {
+                    apply_ime_window_pos(HWND(hwnd_raw as *mut core::ffi::c_void));
+                }
+            }
+        }
+    }
+
+    pub fn update_titlebar_hit_state(search_visible: bool, search_width: f32, modal_open: bool) {
+        TITLEBAR_SEARCH_VISIBLE.store(search_visible, Ordering::Relaxed);
+        TITLEBAR_SEARCH_HALF_W.store((search_width * 0.5).ceil() as u32, Ordering::Relaxed);
+        TITLEBAR_MODAL_OPEN.store(modal_open, Ordering::Relaxed);
+    }
+
+    pub fn take_titlebar_pressed() -> bool {
+        TITLEBAR_PRESSED.swap(false, Ordering::AcqRel)
+    }
+
+    fn now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    fn send_committed(text: String) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(cell) = IME_TX.get() {
+            if let Ok(g) = cell.lock() {
+                if let Some(tx) = g.as_ref() {
+                    let _ = tx.send(text);
+                }
+            }
+        }
+    }
 
     pub fn set_sender(tx: UnboundedSender<String>) {
         let cell = IME_TX.get_or_init(|| Mutex::new(None));
@@ -157,34 +241,80 @@ mod ime_hook {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        if msg == WM_IME_COMPOSITION && (lparam.0 as u32 & GCS_RESULTSTR.0) != 0 {
-            let himc = ImmGetContext(hwnd);
-            if !himc.is_invalid() {
-                let byte_len = ImmGetCompositionStringW(himc, GCS_RESULTSTR, None, 0);
-                if byte_len > 0 {
-                    let u16_len = (byte_len as usize) / 2;
-                    let mut buf = vec![0u16; u16_len];
-                    let copied = ImmGetCompositionStringW(
-                        himc,
-                        GCS_RESULTSTR,
-                        Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
-                        byte_len as u32,
-                    );
-                    if copied > 0 {
-                        let actual_u16 = (copied as usize / 2).min(buf.len());
-                        let text = String::from_utf16_lossy(&buf[..actual_u16]);
-                        if !text.is_empty() {
-                            if let Some(cell) = IME_TX.get() {
-                                if let Ok(g) = cell.lock() {
-                                    if let Some(tx) = g.as_ref() {
-                                        let _ = tx.send(text);
-                                    }
-                                }
+        if msg == WM_NCHITTEST && !TITLEBAR_MODAL_OPEN.load(Ordering::Relaxed) {
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_ok() {
+                let dpi = GetDpiForWindow(hwnd);
+                let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
+                let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let lx = (sx - rect.left) as f32 / scale;
+                let ly = (sy - rect.top) as f32 / scale;
+                let win_w = (rect.right - rect.left) as f32 / scale;
+                // 标题栏空白区（避开顶部 4px 边缘缩放、右侧 168px 按钮区与居中搜索框）返回 HTCAPTION：
+                // 由 Windows DWM 原生接管鼠标/触摸拖动、双击最大化/还原与 Win11 贴靠
+                if (4.0..=40.0).contains(&ly) && lx >= 4.0 && lx < (win_w - 168.0).max(0.0) {
+                    let search_vis = TITLEBAR_SEARCH_VISIBLE.load(Ordering::Relaxed);
+                    let half_w = TITLEBAR_SEARCH_HALF_W.load(Ordering::Relaxed) as f32 + 8.0;
+                    let in_search = search_vis && (lx - win_w * 0.5).abs() <= half_w;
+                    if !in_search {
+                        return LRESULT(HTCAPTION as isize);
+                    }
+                }
+            }
+        } else if msg == WM_NCLBUTTONDOWN && wparam.0 == HTCAPTION as usize {
+            TITLEBAR_PRESSED.store(true, Ordering::Release);
+        } else if msg == WM_IME_STARTCOMPOSITION {
+            IME_COMPOSING.store(true, Ordering::SeqCst);
+            apply_ime_window_pos(hwnd);
+        } else if msg == WM_IME_COMPOSITION {
+            apply_ime_window_pos(hwnd);
+            if (lparam.0 as u32 & GCS_RESULTSTR.0) != 0 {
+                let himc = ImmGetContext(hwnd);
+                if !himc.is_invalid() {
+                    let byte_len = ImmGetCompositionStringW(himc, GCS_RESULTSTR, None, 0);
+                    if byte_len > 0 {
+                        let u16_len = (byte_len as usize) / 2;
+                        let mut buf = vec![0u16; u16_len];
+                        let copied = ImmGetCompositionStringW(
+                            himc,
+                            GCS_RESULTSTR,
+                            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                            byte_len as u32,
+                        );
+                        if copied > 0 {
+                            let actual_u16 = (copied as usize / 2).min(buf.len());
+                            let text = String::from_utf16_lossy(&buf[..actual_u16]);
+                            if !text.is_empty() {
+                                LAST_GCS_MS.store(now_ms(), Ordering::SeqCst);
+                                send_committed(text);
                             }
                         }
                     }
+                    let _ = ImmReleaseContext(hwnd, himc);
                 }
-                let _ = ImmReleaseContext(hwnd, himc);
+            }
+        } else if msg == WM_IME_ENDCOMPOSITION {
+            IME_COMPOSING.store(false, Ordering::SeqCst);
+            LAST_IME_END_MS.store(now_ms(), Ordering::SeqCst);
+        } else if msg == WM_IME_CHAR || msg == WM_CHAR {
+            // 微软拼音等 TSF 输入法按回车直接上屏英文串时，会在组合态中或紧随
+            // WM_IME_ENDCOMPOSITION 注入无配对 WM_CHAR/WM_IME_CHAR；winit 会丢弃此类字符，此处补捕获
+            let scan_code = ((lparam.0 as u32) >> 16) & 0xFF;
+            let now = now_ms();
+            let composing = IME_COMPOSING.load(Ordering::SeqCst);
+            let near_ime_end = now.saturating_sub(LAST_IME_END_MS.load(Ordering::SeqCst)) <= 100;
+            let is_ime_injected = msg == WM_IME_CHAR || composing || scan_code == 0 || near_ime_end;
+            if is_ime_injected {
+                let just_gcs = now.saturating_sub(LAST_GCS_MS.load(Ordering::SeqCst)) <= 30;
+                if !just_gcs {
+                    if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                        if !ch.is_control() {
+                            send_committed(ch.to_string());
+                            return LRESULT(0);
+                        }
+                    }
+                }
             }
         }
         let orig = ORIG_WNDPROC.load(Ordering::SeqCst);
@@ -197,6 +327,34 @@ mod ime_hook {
         } else {
             LRESULT(0)
         }
+    }
+}
+
+/// 同步当前活动输入框光标位置到 Win32 IME（让候选框精准贴在光标下方）
+pub fn set_ime_caret_pos(logical_x: f32, logical_y: f32) {
+    #[cfg(target_os = "windows")]
+    ime_hook::update_ime_caret(logical_x, logical_y);
+    #[cfg(not(target_os = "windows"))]
+    let _ = (logical_x, logical_y);
+}
+
+/// 同步标题栏搜索框与弹窗状态到原生 WM_NCHITTEST 钩子
+pub fn sync_titlebar_hit_state(search_visible: bool, search_width: f32, modal_open: bool) {
+    #[cfg(target_os = "windows")]
+    ime_hook::update_titlebar_hit_state(search_visible, search_width, modal_open);
+    #[cfg(not(target_os = "windows"))]
+    let _ = (search_visible, search_width, modal_open);
+}
+
+/// 读取并清除一次原生标题栏按下标记（用于收起空搜索框）
+pub fn take_titlebar_pressed() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        ime_hook::take_titlebar_pressed()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
     }
 }
 
@@ -214,6 +372,72 @@ pub fn enable_window_ime(hwnd_raw: isize) {
     ime_hook::install(hwnd_raw);
     #[cfg(not(target_os = "windows"))]
     let _ = hwnd_raw;
+}
+
+/// 获取当前物理屏幕指针/触摸绝对坐标（与窗口移动完全解耦，避免拖动反馈漂移）
+pub fn get_cursor_screen_pos() -> Option<(i32, i32)> {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            return Some((pt.x, pt.y));
+        }
+        None
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// 获取窗口当前物理屏幕左上角坐标及 DPI 缩放比例（供触摸拖动标题栏使用）
+pub fn get_window_pos_and_scale(hwnd_raw: isize) -> Option<(i32, i32, f32)> {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::UI::HiDpi::GetDpiForWindow;
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_ok() {
+            let dpi = GetDpiForWindow(hwnd);
+            let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
+            return Some((rect.left, rect.top, scale));
+        }
+        None
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd_raw;
+        None
+    }
+}
+
+/// 将窗口移动到指定物理屏幕坐标（保持尺寸与 Z 序不变）
+pub fn move_window_pos(hwnd_raw: isize, x: i32, y: i32) {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+        };
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd_raw, x, y);
+    }
 }
 
 /// 为无边框窗口启用 Windows 11 系统圆角（Win10 上自动静默忽略）

@@ -1,7 +1,10 @@
 //! 320×190 系统托盘迷你播放器窗口视图
 
+use std::time::{Duration, Instant};
+
 use iced::event;
 use iced::mouse;
+use iced::touch;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Gradient, Path};
 use iced::widget::{button, column, container, mouse_area, row, text, tooltip, Space};
 use iced::{
@@ -57,16 +60,30 @@ impl<M: Clone> canvas::Program<M> for MiniProgressCanvas<M> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> (event::Status, Option<M>) {
-        if let canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event {
-            if let Some(pos) = cursor.position_in(bounds) {
-                if self.duration > 0.0 {
-                    let ratio = (pos.x / bounds.width.max(1.0)).clamp(0.0, 1.0) as f64;
-                    return (
-                        event::Status::Captured,
-                        Some((self.on_seek)(ratio * self.duration)),
-                    );
+        match event {
+            canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if let Some(pos) = cursor.position_in(bounds) {
+                    if self.duration > 0.0 {
+                        let ratio = (pos.x / bounds.width.max(1.0)).clamp(0.0, 1.0) as f64;
+                        return (
+                            event::Status::Captured,
+                            Some((self.on_seek)(ratio * self.duration)),
+                        );
+                    }
                 }
             }
+            canvas::Event::Touch(
+                touch::Event::FingerPressed { position, .. }
+                | touch::Event::FingerMoved { position, .. },
+            ) if bounds.contains(position) && self.duration > 0.0 => {
+                let ratio =
+                    ((position.x - bounds.x) / bounds.width.max(1.0)).clamp(0.0, 1.0) as f64;
+                return (
+                    event::Status::Captured,
+                    Some((self.on_seek)(ratio * self.duration)),
+                );
+            }
+            _ => {}
         }
         (event::Status::Ignored, None)
     }
@@ -128,20 +145,40 @@ struct MiniPlayCircle<M> {
     on_press: M,
 }
 
+#[derive(Default)]
+struct MiniPlayCircleState {
+    last_touch_press: Option<Instant>,
+}
+
 impl<M: Clone> canvas::Program<M> for MiniPlayCircle<M> {
-    type State = ();
+    type State = MiniPlayCircleState;
 
     fn update(
         &self,
-        _state: &mut Self::State,
+        state: &mut Self::State,
         event: canvas::Event,
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> (event::Status, Option<M>) {
-        if let canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event {
-            if cursor.is_over(bounds) {
+        match event {
+            canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if state
+                    .last_touch_press
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(180))
+                {
+                    return (event::Status::Ignored, None);
+                }
+                if cursor.is_over(bounds) {
+                    return (event::Status::Captured, Some(self.on_press.clone()));
+                }
+            }
+            canvas::Event::Touch(touch::Event::FingerPressed { position, .. })
+                if bounds.contains(position) =>
+            {
+                state.last_touch_press = Some(Instant::now());
                 return (event::Status::Captured, Some(self.on_press.clone()));
             }
+            _ => {}
         }
         (event::Status::Ignored, None)
     }

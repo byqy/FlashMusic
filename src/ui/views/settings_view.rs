@@ -2,6 +2,7 @@
 
 use iced::event;
 use iced::mouse;
+use iced::touch;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke, Text as CanvasText};
 use iced::widget::{button, column, container, row, slider, text, text_input, tooltip, Space};
 use iced::{
@@ -14,7 +15,9 @@ use crate::models::EqSettings;
 use crate::services::default_apps::DefaultAppStatus;
 use crate::ui::icons::{icon_svg, IconKind};
 use crate::ui::theme::{font_semibold, hex_to_color, scale_alpha, with_alpha, UiPalette};
-use crate::ui::widgets::{app_tooltip, auto_hide_scroll, inline_confirm, nav_item_button};
+use crate::ui::widgets::{
+    app_tooltip, auto_hide_scroll, inline_confirm, nav_item_button, touch_scroll,
+};
 use crate::utils::accent::ACCENT_PRESETS;
 use crate::utils::equalizer::{
     gain_to_percent, percent_to_gain, BAND_FREQUENCIES, BUILTIN_PRESETS, MAX_CUSTOM_PRESETS,
@@ -262,6 +265,39 @@ impl<M: Clone> canvas::Program<M> for EqFadersCanvas<M> {
                     );
                 }
             }
+            canvas::Event::Touch(touch::Event::FingerPressed { position, .. }) => {
+                if bounds.contains(position) {
+                    let band = band_from_x(position.x);
+                    let g = gain_from_y(position.y);
+                    state.hovered_band = Some(band);
+                    return (
+                        event::Status::Captured,
+                        Some((self.on_band_change)(band, g, true)),
+                    );
+                }
+            }
+            canvas::Event::Touch(touch::Event::FingerMoved { position, .. }) => {
+                if let Some(band) = self.dragging_band {
+                    let g = gain_from_y(position.y);
+                    return (
+                        event::Status::Captured,
+                        Some((self.on_band_change)(band, g, true)),
+                    );
+                }
+            }
+            canvas::Event::Touch(
+                touch::Event::FingerLifted { position, .. }
+                | touch::Event::FingerLost { position, .. },
+            ) => {
+                if let Some(band) = self.dragging_band {
+                    state.hovered_band = None;
+                    let g = gain_from_y(position.y);
+                    return (
+                        event::Status::Captured,
+                        Some((self.on_band_change)(band, g, false)),
+                    );
+                }
+            }
             _ => {}
         }
         (event::Status::Ignored, None)
@@ -491,13 +527,16 @@ pub fn view<'a, M: Clone + 'a>(
     };
 
     let on_scroll_msg = cb.on_scroll;
-    let right_scroll = auto_hide_scroll(
-        p,
-        container(tab_content).width(Length::Fill).padding([20, 24]),
-        props.scrollbar_visible,
-        8.0,
-    )
-    .on_scroll(move |_| on_scroll_msg.clone());
+    let right_scroll = touch_scroll(
+        auto_hide_scroll(
+            p,
+            container(tab_content).width(Length::Fill).padding([20, 24]),
+            props.scrollbar_visible,
+            8.0,
+        )
+        .on_scroll(move |_| on_scroll_msg.clone()),
+        props.eq_dragging_band.is_none(),
+    );
 
     let body = row![left_nav, nav_divider, right_scroll]
         .width(Length::Fill)

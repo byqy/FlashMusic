@@ -1,7 +1,16 @@
-//! 全项目复用的列表项按钮与自动隐藏滚动列表容器
+//! 全项目复用的列表项按钮、自动隐藏滚动列表容器与触摸拖拽滚动包装器
 
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::renderer;
+use iced::advanced::widget::{self, Operation, Tree, Widget};
+use iced::advanced::{overlay, Clipboard, Shell};
+use iced::event::{self, Event};
+use iced::mouse;
+use iced::touch;
 use iced::widget::{button, container, scrollable};
-use iced::{Alignment, Background, Border, Element, Length, Padding, Shadow, Theme};
+use iced::{
+    Alignment, Background, Border, Element, Length, Padding, Point, Rectangle, Shadow, Size, Theme,
+};
 
 use crate::ui::theme::{auto_hide_scrollable_style, UiPalette};
 
@@ -70,4 +79,211 @@ pub fn auto_hide_scroll<'a, M: 'a>(
                 .scroller_width(bar_width),
         ))
         .style(auto_hide_scrollable_style(palette, visible))
+}
+
+/// 为任意 `scrollable` 容器包装单指上下拖拽滚动支持（不影响键鼠滚轮，且在 `enabled == false` 时让位于拖拽排序）
+pub fn touch_scroll<'a, M: 'a>(
+    content: impl Into<Element<'a, M>>,
+    enabled: bool,
+) -> Element<'a, M> {
+    Element::new(TouchScroll {
+        content: content.into(),
+        enabled,
+    })
+}
+
+#[derive(Debug, Default)]
+struct TouchScrollState {
+    finger: Option<touch::Finger>,
+    start: Point,
+    last_y: f32,
+    dragging: bool,
+}
+
+struct TouchScroll<'a, Message> {
+    content: Element<'a, Message>,
+    enabled: bool,
+}
+
+impl<Message> Widget<Message, Theme, iced::Renderer> for TouchScroll<'_, Message> {
+    fn tag(&self) -> widget::tree::Tag {
+        widget::tree::Tag::of::<TouchScrollState>()
+    }
+
+    fn state(&self) -> widget::tree::State {
+        widget::tree::State::new(TouchScrollState::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn layout(
+        &self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content
+            .as_widget()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn on_event(
+        &mut self,
+        tree: &mut Tree,
+        event: Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) -> event::Status {
+        let state = tree.state.downcast_mut::<TouchScrollState>();
+        if !self.enabled {
+            state.finger = None;
+            state.dragging = false;
+            return self.content.as_widget_mut().on_event(
+                &mut tree.children[0],
+                event,
+                layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+        }
+
+        match event {
+            Event::Touch(touch::Event::FingerPressed { id, position }) => {
+                if layout.bounds().contains(position) {
+                    state.finger = Some(id);
+                    state.start = position;
+                    state.last_y = position.y;
+                    state.dragging = false;
+                }
+            }
+            Event::Touch(touch::Event::FingerMoved { id, position })
+                if state.finger == Some(id) =>
+            {
+                let total_dy = (position.y - state.start.y).abs();
+                let total_dx = (position.x - state.start.x).abs();
+                if !state.dragging && total_dy > 8.0 && total_dy >= total_dx {
+                    state.dragging = true;
+                }
+                if state.dragging {
+                    let dy = position.y - state.last_y;
+                    state.last_y = position.y;
+                    let wheel = Event::Mouse(mouse::Event::WheelScrolled {
+                        delta: mouse::ScrollDelta::Pixels { x: 0.0, y: dy },
+                    });
+                    let _ = self.content.as_widget_mut().on_event(
+                        &mut tree.children[0],
+                        wheel,
+                        layout,
+                        mouse::Cursor::Available(position),
+                        renderer,
+                        clipboard,
+                        shell,
+                        viewport,
+                    );
+                    return event::Status::Captured;
+                }
+            }
+            Event::Touch(
+                touch::Event::FingerLifted { id, .. } | touch::Event::FingerLost { id, .. },
+            ) if state.finger == Some(id) => {
+                let was_dragging = state.dragging;
+                state.finger = None;
+                state.dragging = false;
+                if was_dragging {
+                    return event::Status::Captured;
+                }
+            }
+            _ => {}
+        }
+
+        self.content.as_widget_mut().on_event(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        )
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn operate(
+        &self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content
+            .as_widget()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        translation: iced::Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, iced::Renderer>> {
+        self.content
+            .as_widget_mut()
+            .overlay(&mut tree.children[0], layout, renderer, translation)
+    }
 }

@@ -112,7 +112,8 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for CursorTooltip<'a, Mes
                 }
             }
             Event::Mouse(mouse::Event::CursorLeft)
-            | Event::Mouse(mouse::Event::ButtonPressed(_)) => {
+            | Event::Mouse(mouse::Event::ButtonPressed(_))
+            | Event::Touch(_) => {
                 *state = TooltipState::Idle;
             }
             _ => {}

@@ -1,7 +1,10 @@
 //! 应用内双色硬边界连续扫描歌词面板（50px 固定行高、360ms 可中断居中缓动、上下 18% 渐隐遮罩）
 
+use std::time::{Duration, Instant};
+
 use iced::event;
 use iced::mouse;
+use iced::touch;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Text as CanvasText};
 use iced::widget::{button, column, container, text, Space};
 use iced::{
@@ -44,6 +47,11 @@ struct LyricsCanvas<'a, M> {
 #[derive(Default)]
 struct LyricsCanvasState {
     hovered_line: Option<usize>,
+    touch_id: Option<touch::Finger>,
+    touch_start: Point,
+    touch_last_y: f32,
+    touch_dragged: bool,
+    last_touch_at: Option<Instant>,
 }
 
 /// 估算指定字号文本的水平像素宽（用于居中与裁剪扫描分割坐标）
@@ -88,6 +96,12 @@ impl<M: Clone> canvas::Program<M> for LyricsCanvas<'_, M> {
                 };
             }
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if state
+                    .last_touch_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(180))
+                {
+                    return (event::Status::Ignored, None);
+                }
                 if let Some(pos) = cursor.position() {
                     if bounds.contains(pos) {
                         if let Some(idx) = hit_line(pos) {
@@ -107,6 +121,55 @@ impl<M: Clone> canvas::Program<M> for LyricsCanvas<'_, M> {
                     mouse::ScrollDelta::Pixels { y, .. } => -y,
                 };
                 return (event::Status::Captured, Some((self.on_wheel)(dy)));
+            }
+            canvas::Event::Touch(touch::Event::FingerPressed { id, position }) => {
+                if bounds.contains(position) {
+                    state.touch_id = Some(id);
+                    state.touch_start = position;
+                    state.touch_last_y = position.y;
+                    state.touch_dragged = false;
+                    state.last_touch_at = Some(Instant::now());
+                }
+            }
+            canvas::Event::Touch(touch::Event::FingerMoved { id, position })
+                if state.touch_id == Some(id) =>
+            {
+                let total_dy = (position.y - state.touch_start.y).abs();
+                let total_dx = (position.x - state.touch_start.x).abs();
+                if !state.touch_dragged && total_dy > 8.0 && total_dy >= total_dx {
+                    state.touch_dragged = true;
+                }
+                if state.touch_dragged {
+                    let dy = state.touch_last_y - position.y;
+                    state.touch_last_y = position.y;
+                    state.last_touch_at = Some(Instant::now());
+                    return (event::Status::Captured, Some((self.on_wheel)(dy)));
+                }
+            }
+            canvas::Event::Touch(touch::Event::FingerLifted { id, position })
+                if state.touch_id == Some(id) =>
+            {
+                let dragged = state.touch_dragged;
+                state.touch_id = None;
+                state.touch_dragged = false;
+                state.last_touch_at = Some(Instant::now());
+                if dragged {
+                    return (event::Status::Captured, None);
+                }
+                if bounds.contains(position) {
+                    if let Some(idx) = hit_line(position) {
+                        return (
+                            event::Status::Captured,
+                            Some((self.on_seek)(self.lyrics[idx].time)),
+                        );
+                    }
+                }
+            }
+            canvas::Event::Touch(touch::Event::FingerLost { id, .. })
+                if state.touch_id == Some(id) =>
+            {
+                state.touch_id = None;
+                state.touch_dragged = false;
             }
             _ => {}
         }

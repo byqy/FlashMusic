@@ -18,6 +18,7 @@ use crate::ui::icons::{icon_svg, IconKind};
 use crate::ui::theme::{scale_alpha, with_alpha, UiPalette};
 use crate::ui::widgets::{
     app_tooltip, auto_hide_scroll, inline_confirm, marquee_text, nav_item_button, playing_bars,
+    touch_scroll,
 };
 use crate::utils::playback::{format_time, is_playback_source_view};
 
@@ -292,15 +293,17 @@ pub fn view<'a, 'b, M: Clone + 'a>(
         }
     };
 
-    auto_hide_scroll(
-        p,
-        container(rows).width(Length::Fill).padding(list_pad),
-        props.scrollbar_visible,
-        8.0,
+    touch_scroll(
+        auto_hide_scroll(
+            p,
+            container(rows).width(Length::Fill).padding(list_pad),
+            props.scrollbar_visible,
+            8.0,
+        )
+        .id(song_list_scroll_id())
+        .on_scroll(move |vp| on_scroll_fn(vp.absolute_offset().y, vp.bounds().height)),
+        props.dragging_track_id.is_none(),
     )
-    .id(song_list_scroll_id())
-    .on_scroll(move |vp| on_scroll_fn(vp.absolute_offset().y, vp.bounds().height))
-    .into()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -795,7 +798,10 @@ pub fn view_playlist_menu<'a, M: Clone + 'a>(
         }
     }
 
-    let scroll_list = auto_hide_scroll(p, list_col, true, 6.0).height(Length::Shrink);
+    let scroll_list = touch_scroll(
+        auto_hide_scroll(p, list_col, true, 6.0).height(Length::Shrink),
+        true,
+    );
 
     let footer: Element<'a, M> = if creating {
         let input = text_input(t.playlist_name, create_name)

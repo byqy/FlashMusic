@@ -165,9 +165,9 @@ mod imp {
         SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
         SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA,
         SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ULW_ALPHA, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
-        WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_NCLBUTTONDOWN, WM_NCRBUTTONUP, WM_SETCURSOR, WM_TIMER,
-        WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_EX_TRANSPARENT, WS_POPUP,
+        WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCRBUTTONUP,
+        WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     pub const WM_APP_CMD: u32 = WM_APP + 101;
@@ -801,6 +801,15 @@ mod imp {
                     }
                 });
                 LRESULT(0)
+            }
+            WM_NCHITTEST => {
+                // 解锁态直接返回 HTCAPTION，使鼠标与 Windows 原生触摸屏拖动均顺滑生效
+                let unlocked =
+                    CTX.with(|c| c.borrow().as_ref().map(|x| x.unlocked).unwrap_or(false));
+                if unlocked {
+                    return LRESULT(HTCAPTION as isize);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_LBUTTONDOWN => {
                 let unlocked =

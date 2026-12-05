@@ -1,7 +1,10 @@
 //! 底部三段式播放控制栏（进度条与拖动时间气泡、曲目点击占满歌词、48px 渐变圆形主播放键、四态模式与音量）
 
+use std::time::{Duration, Instant};
+
 use iced::event;
 use iced::mouse;
+use iced::touch;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Gradient, Path, Text as CanvasText};
 use iced::widget::{button, column, container, mouse_area, row, text, tooltip, Space};
 use iced::{
@@ -103,6 +106,27 @@ impl<M: Clone> canvas::Program<M> for ProgressBarCanvas<M> {
                     .position()
                     .map(|p| ratio_from_pos(p) * self.duration)
                     .unwrap_or(self.seek_preview);
+                return (event::Status::Captured, Some((self.on_commit)(sec)));
+            }
+            canvas::Event::Touch(touch::Event::FingerPressed { position, .. }) => {
+                if bounds.contains(position) && self.duration > 0.0 {
+                    state.hovered = true;
+                    let sec = ratio_from_pos(position) * self.duration;
+                    return (event::Status::Captured, Some((self.on_start)(sec)));
+                }
+            }
+            canvas::Event::Touch(touch::Event::FingerMoved { position, .. })
+                if self.seeking && self.duration > 0.0 =>
+            {
+                let sec = ratio_from_pos(position) * self.duration;
+                return (event::Status::Captured, Some((self.on_move)(sec)));
+            }
+            canvas::Event::Touch(
+                touch::Event::FingerLifted { position, .. }
+                | touch::Event::FingerLost { position, .. },
+            ) if self.seeking => {
+                state.hovered = false;
+                let sec = ratio_from_pos(position) * self.duration;
                 return (event::Status::Captured, Some((self.on_commit)(sec)));
             }
             _ => {}
@@ -210,6 +234,7 @@ struct PlayCircleCanvas<M> {
 #[derive(Default)]
 struct PlayCircleState {
     hovered: bool,
+    last_touch_press: Option<Instant>,
 }
 
 impl<M: Clone> canvas::Program<M> for PlayCircleCanvas<M> {
@@ -234,11 +259,23 @@ impl<M: Clone> canvas::Program<M> for PlayCircleCanvas<M> {
                 state.hovered = hit_circle(position);
             }
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if state
+                    .last_touch_press
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(180))
+                {
+                    return (event::Status::Ignored, None);
+                }
                 if let Some(pos) = cursor.position() {
                     if hit_circle(pos) {
                         return (event::Status::Captured, Some(self.on_press.clone()));
                     }
                 }
+            }
+            canvas::Event::Touch(touch::Event::FingerPressed { position, .. })
+                if hit_circle(position) =>
+            {
+                state.last_touch_press = Some(Instant::now());
+                return (event::Status::Captured, Some(self.on_press.clone()));
             }
             _ => {}
         }
@@ -380,6 +417,31 @@ impl<M: Clone> canvas::Program<M> for VolumeSliderCanvas<M> {
                     .map(|p| vol_from_x(p.x))
                     .unwrap_or(self.volume);
                 return (event::Status::Captured, Some((self.on_change)(v, false)));
+            }
+            canvas::Event::Touch(touch::Event::FingerPressed { position, .. }) => {
+                if bounds.contains(position) {
+                    state.hovered = true;
+                    return (
+                        event::Status::Captured,
+                        Some((self.on_change)(vol_from_x(position.x), true)),
+                    );
+                }
+            }
+            canvas::Event::Touch(touch::Event::FingerMoved { position, .. }) if self.dragging => {
+                return (
+                    event::Status::Captured,
+                    Some((self.on_change)(vol_from_x(position.x), true)),
+                );
+            }
+            canvas::Event::Touch(
+                touch::Event::FingerLifted { position, .. }
+                | touch::Event::FingerLost { position, .. },
+            ) if self.dragging => {
+                state.hovered = false;
+                return (
+                    event::Status::Captured,
+                    Some((self.on_change)(vol_from_x(position.x), false)),
+                );
             }
             _ => {}
         }

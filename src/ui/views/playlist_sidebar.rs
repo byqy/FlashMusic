@@ -10,6 +10,7 @@ use crate::ui::icons::{icon_svg, IconKind};
 use crate::ui::theme::{with_alpha, UiPalette};
 use crate::ui::widgets::{
     app_tooltip, auto_hide_scroll, inline_confirm, marquee_text, nav_item_button, playing_bars,
+    touch_scroll,
 };
 use crate::utils::playback::is_playback_source_view;
 use crate::utils::playlist::FAVORITES_VIEW_ID;
@@ -161,8 +162,11 @@ pub fn view<'a, M: Clone + 'a>(
     }
 
     let on_scroll_msg = cb.on_scroll.clone();
-    let pl_scroll = auto_hide_scroll(p, pl_col, props.scrollbar_visible, 8.0)
-        .on_scroll(move |_| on_scroll_msg.clone());
+    let pl_scroll = touch_scroll(
+        auto_hide_scroll(p, pl_col, props.scrollbar_visible, 8.0)
+            .on_scroll(move |_| on_scroll_msg.clone()),
+        true,
+    );
 
     // 5. 底部区：删除 6 秒撤销浮条 + 新建歌单入口
     let mut footer_col = column![].spacing(6).width(Length::Fill);

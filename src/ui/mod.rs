@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use iced::event;
 use iced::keyboard::{self, key::Named, Key, Modifiers};
 use iced::mouse;
+use iced::touch;
 use iced::widget::{column, container, mouse_area, row, scrollable, stack, text_input, Space};
 use iced::{window, Alignment, Background, Element, Length, Size, Subscription, Task, Theme};
 
@@ -407,6 +408,12 @@ pub enum Message {
     GlobalMousePressed(window::Id),
     /// 全局鼠标左键释放（提交拖拽排序）
     GlobalMouseReleased,
+    /// 全局触摸按下（用于边缘横滑切换面板、关闭搜索框与拖拽排序）
+    GlobalTouchPressed(window::Id, touch::Finger, iced::Point),
+    /// 全局触摸移动（用于触摸拖拽排序与边缘横滑手势）
+    GlobalTouchMoved(touch::Finger, iced::Point),
+    /// 全局触摸抬起/中断（用于提交拖拽排序与收尾手势）
+    GlobalTouchEnded(touch::Finger, iced::Point),
     /// 窗口失焦（取消拖拽、收起浮条；迷你窗失焦启动 320ms 自动关闭）
     WindowUnfocused(window::Id),
     /// 窗口重新获焦（停留在默认程序分组时自动刷新 5 种格式状态；迷你窗获焦取消自动关闭）
@@ -620,6 +627,7 @@ pub struct App {
     pub last_song_click: Option<(String, Instant)>,
     pub dragging_track_id: Option<String>,
     pub drop_target_slot: Option<usize>,
+    pub touch_swipe: Option<(touch::Finger, iced::Point, bool)>,
     pub renaming_track_id: Option<String>,
     pub renaming_track_text: String,
     pub renaming_track_error: Option<&'static str>,
@@ -749,6 +757,7 @@ impl App {
             last_song_click: None,
             dragging_track_id: None,
             drop_target_slot: None,
+            touch_swipe: None,
             renaming_track_id: None,
             renaming_track_text: String::new(),
             renaming_track_error: None,
@@ -1511,6 +1520,15 @@ impl App {
                             && now.duration_since(*prev_t) < Duration::from_millis(350)
                     })
                     .unwrap_or(false);
+                if let Some(ref vid) = view_id {
+                    if vid != crate::utils::playlist::FAVORITES_VIEW_ID {
+                        self.hovered_playlist_id = Some(vid.clone());
+                    } else {
+                        self.hovered_playlist_id = None;
+                    }
+                } else {
+                    self.hovered_playlist_id = None;
+                }
                 if is_double {
                     self.last_sidebar_click = None;
                     if let Some(idx) = self.state.prepare_play_view(view_id.as_deref()) {
@@ -1678,7 +1696,7 @@ impl App {
                     .as_ref()
                     .map(|(prev_id, prev_t)| {
                         *prev_id == track_id
-                            && now.duration_since(*prev_t) < Duration::from_millis(350)
+                            && now.duration_since(*prev_t) < Duration::from_millis(450)
                     })
                     .unwrap_or(false);
                 if is_double {
@@ -1687,6 +1705,15 @@ impl App {
                         self.play_track_at(idx, true, false);
                     }
                 } else {
+                    // 单击/触摸轻点同时展开该行操作区（触摸屏无 Hover 态，单击即显操作条与拖拽把手）
+                    if let Some(row_idx) = self
+                        .cached_filtered_tracks
+                        .iter()
+                        .position(|t| t.id == track_id)
+                    {
+                        self.hovered_track = Some((track_id.clone(), row_idx));
+                        self.marquee_started_at = Some(now);
+                    }
                     self.last_song_click = Some((track_id, now));
                 }
                 Task::none()
@@ -1801,6 +1828,79 @@ impl App {
                 } else {
                     self.dragging_track_id = None;
                     self.drop_target_slot = None;
+                }
+                Task::none()
+            }
+            Message::GlobalTouchPressed(win_id, finger, pt) => {
+                if Some(win_id) != self.main_window {
+                    return Task::none();
+                }
+                if !self.show_settings && self.state.search_visible() && self.search_box_hovered {
+                    self.search_expanded = true;
+                    self.search_focused = true;
+                    self.sync_search_target(true);
+                }
+                // 仅在主体区边缘或已展开侧栏区域起始触摸时跟踪横滑手势
+                let in_body_y = pt.y >= 40.0 && pt.y <= self.window_size.height - 76.0;
+                if !self.show_settings
+                    && in_body_y
+                    && self.dragging_track_id.is_none()
+                    && (pt.x <= 32.0
+                        || pt.x >= self.window_size.width - 32.0
+                        || (self.state.side_content != SideContent::None && pt.x <= 260.0))
+                {
+                    self.touch_swipe = Some((finger, pt, false));
+                } else {
+                    self.touch_swipe = None;
+                }
+                Task::none()
+            }
+            Message::GlobalTouchMoved(finger, pt) => {
+                if self.dragging_track_id.is_some() {
+                    let rel_y = (pt.y - 36.0 - 6.0 + self.song_scroll_y).max(0.0);
+                    let total = self.cached_filtered_tracks.len();
+                    let slot = ((rel_y / ROW_HEIGHT).round() as usize).min(total);
+                    self.drop_target_slot = Some(slot);
+                    return Task::none();
+                }
+                if let Some((f, start, triggered)) = self.touch_swipe {
+                    if f == finger && !triggered {
+                        let dx = pt.x - start.x;
+                        let dy = pt.y - start.y;
+                        if dx.abs() >= 52.0 && dx.abs() > dy.abs() * 1.5 {
+                            self.touch_swipe = Some((f, start, true));
+                            if dx > 0.0 && start.x <= 32.0 {
+                                if self.state.side_content == SideContent::None {
+                                    return self.update(Message::ToggleMainSidebar);
+                                } else if self.state.main_is_lyrics
+                                    && self.state.side_content == SideContent::Songs
+                                {
+                                    return self.update(Message::ExpandPlaylistsOverSongs);
+                                }
+                            } else if dx < 0.0 {
+                                if start.x >= self.window_size.width - 32.0 {
+                                    if !self.state.main_is_lyrics {
+                                        return self.update(Message::EnterLyrics);
+                                    } else if self.state.side_content != SideContent::None {
+                                        return self.update(Message::CollapseSidebar);
+                                    }
+                                } else if self.state.side_content != SideContent::None
+                                    && start.x <= 260.0
+                                {
+                                    return self.update(Message::CollapseSidebar);
+                                }
+                            }
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::GlobalTouchEnded(finger, _pt) => {
+                if self.touch_swipe.is_some_and(|(f, _, _)| f == finger) {
+                    self.touch_swipe = None;
+                }
+                if self.dragging_track_id.is_some() {
+                    return self.update(Message::GlobalMouseReleased);
                 }
                 Task::none()
             }
@@ -3366,6 +3466,20 @@ impl App {
                 iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                     Some(Message::GlobalMouseReleased)
                 }
+                iced::Event::Touch(touch::Event::FingerPressed {
+                    id: finger,
+                    position,
+                }) => Some(Message::GlobalTouchPressed(id, finger, position)),
+                iced::Event::Touch(
+                    touch::Event::FingerLifted {
+                        id: finger,
+                        position,
+                    }
+                    | touch::Event::FingerLost {
+                        id: finger,
+                        position,
+                    },
+                ) => Some(Message::GlobalTouchEnded(finger, position)),
                 iced::Event::Window(window::Event::Unfocused) => Some(Message::WindowUnfocused(id)),
                 iced::Event::Window(window::Event::Focused) => Some(Message::WindowFocused(id)),
                 _ => None,
@@ -3373,12 +3487,22 @@ impl App {
             iced::time::every(Duration::from_millis(120)).map(Message::BackgroundEventsTick),
             iced::time::every(Duration::from_secs(2)).map(Message::SystemPollTick),
         ];
-        // 仅在真正按住拖拽歌曲排序时才订阅全局 CursorMoved，避免平时每像素移动触发全树重绘！
+        // 仅在拖拽歌曲排序时订阅全局鼠标移动，避免平时每像素移动触发全树重绘！
         if self.dragging_track_id.is_some() {
             subs.push(event::listen_with(|ev, _status, _id| match ev {
                 iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
                     Some(Message::GlobalCursorMoved(position))
                 }
+                _ => None,
+            }));
+        }
+        // 仅在触摸拖拽排序或边缘横滑手势期间订阅全局触摸移动
+        if self.dragging_track_id.is_some() || self.touch_swipe.is_some() {
+            subs.push(event::listen_with(|ev, _status, _id| match ev {
+                iced::Event::Touch(touch::Event::FingerMoved {
+                    id: finger,
+                    position,
+                }) => Some(Message::GlobalTouchMoved(finger, position)),
                 _ => None,
             }));
         }

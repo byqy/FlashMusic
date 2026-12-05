@@ -158,13 +158,16 @@ mod imp {
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-        GetWindowRect, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor,
-        SetTimer, SetWindowLongPtrW, ShowWindow, SystemParametersInfoW, TranslateMessage,
-        UpdateLayeredWindow, GWL_EXSTYLE, HTCAPTION, IDC_ARROW, IDC_SIZEALL, MSG, SPI_GETWORKAREA,
-        SW_HIDE, SW_SHOWNA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ULW_ALPHA, WM_APP, WM_CLOSE,
-        WM_CONTEXTMENU, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_NCLBUTTONDOWN, WM_NCRBUTTONUP,
-        WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        GetSystemMetrics, GetWindowRect, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
+        RegisterClassW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        SystemParametersInfoW, TranslateMessage, UpdateLayeredWindow, GWL_EXSTYLE, HTCAPTION,
+        HWND_TOPMOST, IDC_ARROW, IDC_SIZEALL, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA,
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ULW_ALPHA, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
+        WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_NCLBUTTONDOWN, WM_NCRBUTTONUP, WM_SETCURSOR, WM_TIMER,
+        WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     pub const WM_APP_CMD: u32 = WM_APP + 101;
@@ -611,46 +614,53 @@ mod imp {
             let origin = windows_numerics::Vector2 { X: 12.0, Y: top };
             let text_left = 12.0 + metrics.left;
             let text_w = metrics.widthIncludingTrailingWhitespace.max(0.0);
-            let split_x = text_left + text_w * fill_progress.clamp(0.0, 1.0);
+            let fp = fill_progress.clamp(0.0, 1.0);
+            let split_x = text_left + text_w * fp;
 
-            if let Ok(sung_brush) = self.rt.CreateSolidColorBrush(&sung_color, None) {
-                if split_x > text_left + 0.5 {
-                    self.rt.PushAxisAlignedClip(
-                        &D2D_RECT_F {
-                            left: 0.0,
-                            top,
-                            right: split_x,
-                            bottom: top + height,
-                        },
-                        D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                    );
-                    self.rt.DrawTextLayout(
-                        origin,
-                        &layout,
-                        &sung_brush,
-                        windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
-                    );
-                    self.rt.PopAxisAlignedClip();
+            if fp > 0.0 {
+                if let Ok(sung_brush) = self.rt.CreateSolidColorBrush(&sung_color, None) {
+                    let clip_right = if fp >= 1.0 { width } else { split_x };
+                    if clip_right > 0.5 {
+                        self.rt.PushAxisAlignedClip(
+                            &D2D_RECT_F {
+                                left: 0.0,
+                                top,
+                                right: clip_right,
+                                bottom: top + height,
+                            },
+                            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        );
+                        self.rt.DrawTextLayout(
+                            origin,
+                            &layout,
+                            &sung_brush,
+                            windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        );
+                        self.rt.PopAxisAlignedClip();
+                    }
                 }
             }
-            if let Ok(pending_brush) = self.rt.CreateSolidColorBrush(&pending_color, None) {
-                if split_x < width {
-                    self.rt.PushAxisAlignedClip(
-                        &D2D_RECT_F {
-                            left: split_x,
-                            top,
-                            right: width,
-                            bottom: top + height,
-                        },
-                        D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                    );
-                    self.rt.DrawTextLayout(
-                        origin,
-                        &layout,
-                        &pending_brush,
-                        windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
-                    );
-                    self.rt.PopAxisAlignedClip();
+            if fp < 1.0 {
+                if let Ok(pending_brush) = self.rt.CreateSolidColorBrush(&pending_color, None) {
+                    let clip_left = if fp <= 0.0 { 0.0 } else { split_x };
+                    if clip_left < width {
+                        self.rt.PushAxisAlignedClip(
+                            &D2D_RECT_F {
+                                left: clip_left,
+                                top,
+                                right: width,
+                                bottom: top + height,
+                            },
+                            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        );
+                        self.rt.DrawTextLayout(
+                            origin,
+                            &layout,
+                            &pending_brush,
+                            windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        );
+                        self.rt.PopAxisAlignedClip();
+                    }
                 }
             }
         }
@@ -662,7 +672,19 @@ mod imp {
                     DesktopLyricsCmd::SetVisible(vis) => {
                         self.visible = vis;
                         unsafe {
-                            let _ = ShowWindow(self.hwnd, if vis { SW_SHOWNA } else { SW_HIDE });
+                            if vis {
+                                let _ = SetWindowPos(
+                                    self.hwnd,
+                                    Some(HWND_TOPMOST),
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                                );
+                            } else {
+                                let _ = ShowWindow(self.hwnd, SW_HIDE);
+                            }
                         }
                         if vis {
                             dirty = true;
@@ -680,6 +702,19 @@ mod imp {
                                     base | WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0
                                 };
                                 SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, next_ex as isize);
+                                let _ = SetWindowPos(
+                                    self.hwnd,
+                                    None,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    SWP_NOMOVE
+                                        | SWP_NOSIZE
+                                        | SWP_NOZORDER
+                                        | SWP_NOACTIVATE
+                                        | SWP_FRAMECHANGED,
+                                );
                                 if !unlocked {
                                     let mut rc = RECT::default();
                                     if GetWindowRect(self.hwnd, &mut rc).is_ok() {
@@ -820,6 +855,32 @@ mod imp {
         }
     }
 
+    /// 计算初始窗口物理坐标：
+    /// - 未保存坐标时按物理宽高与 DPI 缩放底部居中于主屏工作区；
+    /// - 已保存坐标若落出当前虚拟桌面（如外接屏断开或分辨率变化），自动回退到主屏底部居中并返回 `repaired = true`。
+    pub(super) fn resolve_initial_pos(
+        initial_pos: Option<(i32, i32)>,
+        phys_w: i32,
+        phys_h: i32,
+        dpi_scale: f32,
+        work: RECT,
+        vscreen: RECT,
+    ) -> ((i32, i32), bool) {
+        let margin_bottom = (80.0 * dpi_scale).round() as i32;
+        let def_x = work.left + ((work.right - work.left) - phys_w) / 2;
+        let def_y = (work.bottom - phys_h - margin_bottom).max(work.top);
+
+        if let Some((sx, sy)) = initial_pos {
+            let overlap_w = (sx + phys_w).min(vscreen.right) - sx.max(vscreen.left);
+            let overlap_h = (sy + phys_h).min(vscreen.bottom) - sy.max(vscreen.top);
+            if overlap_w >= (phys_w / 4).max(1) && overlap_h >= (phys_h / 2).max(1) {
+                return ((sx, sy), false);
+            }
+            return ((def_x, def_y), true);
+        }
+        ((def_x, def_y), false)
+    }
+
     pub fn run_window_thread(
         initial_pos: Option<(i32, i32)>,
         initial_visible: bool,
@@ -852,14 +913,23 @@ mod imp {
                 Some(&mut work as *mut RECT as *mut core::ffi::c_void),
                 SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
             );
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            let vscreen = if vw > 0 && vh > 0 {
+                RECT {
+                    left: vx,
+                    top: vy,
+                    right: vx + vw,
+                    bottom: vy + vh,
+                }
+            } else {
+                work
+            };
 
             let init_w = LOGICAL_W as i32;
             let init_h = LOGICAL_H as i32;
-            let (x, y) = initial_pos.unwrap_or_else(|| {
-                let cx = work.left + ((work.right - work.left) - init_w) / 2;
-                let cy = work.bottom - init_h - 80;
-                (cx, cy)
-            });
 
             let ex_style = WS_EX_LAYERED
                 | WS_EX_TOPMOST
@@ -872,8 +942,8 @@ mod imp {
                 class_name,
                 w!("FlashMusic Lyrics"),
                 WS_POPUP,
-                x,
-                y,
+                work.left,
+                work.top,
                 init_w,
                 init_h,
                 None,
@@ -889,17 +959,19 @@ mod imp {
             let dpi_scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
             let phys_w = (LOGICAL_W * dpi_scale).round() as i32;
             let phys_h = (LOGICAL_H * dpi_scale).round() as i32;
-            if phys_w != init_w || phys_h != init_h {
-                let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
-                    hwnd,
-                    None,
-                    x,
-                    y,
-                    phys_w,
-                    phys_h,
-                    windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
-                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
-                );
+            let ((x, y), repaired) =
+                resolve_initial_pos(initial_pos, phys_w, phys_h, dpi_scale, work, vscreen);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                phys_w,
+                phys_h,
+                SWP_NOACTIVATE,
+            );
+            if repaired {
+                let _ = ev_tx.send(DesktopLyricsEvent::PositionChanged { x, y });
             }
 
             let Ok(d2d_factory) =
@@ -980,14 +1052,16 @@ mod imp {
             };
 
             if initial_visible {
-                let _ = ShowWindow(hwnd, SW_SHOWNA);
                 ctx.render();
+                let _ = ShowWindow(hwnd, SW_SHOWNA);
             }
 
             CTX.with(|cell| {
                 *cell.borrow_mut() = Some(ctx);
             });
             hwnd_out.store(hwnd.0 as isize, Ordering::Release);
+            // 立即唤醒处理线程初始化期间已入队的早期指令（避免首帧快照丢失）
+            let _ = PostMessageW(Some(hwnd), WM_APP_CMD, WPARAM(0), LPARAM(0));
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -1000,5 +1074,202 @@ mod imp {
             });
             CoUninitialize();
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn probe_render_non_empty_pixels() -> Result<usize, String> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let class_name = w!("FlashMusicDesktopLyricsProbeClass");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(wnd_proc),
+                hInstance: hinst.into(),
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            let ex_style = WS_EX_LAYERED
+                | WS_EX_TOPMOST
+                | WS_EX_TOOLWINDOW
+                | WS_EX_NOACTIVATE
+                | WS_EX_TRANSPARENT;
+            let hwnd = CreateWindowExW(
+                ex_style,
+                class_name,
+                w!("Probe"),
+                WS_POPUP,
+                100,
+                100,
+                720,
+                132,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .map_err(|e| format!("CreateWindowExW: {e:?}"))?;
+            let phys_w = 720;
+            let phys_h = 132;
+            let d2d_factory =
+                D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
+                    .map_err(|e| format!("D2D1CreateFactory: {e:?}"))?;
+            let dwrite_factory = DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED)
+                .map_err(|e| format!("DWriteCreateFactory: {e:?}"))?;
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            let rt = d2d_factory
+                .CreateDCRenderTarget(&rt_props)
+                .map_err(|e| format!("CreateDCRenderTarget: {e:?}"))?;
+            let dc = CreateCompatibleDC(None);
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: phys_w,
+                    biHeight: -phys_h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let dib = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+                .map_err(|e| format!("CreateDIBSection: {e:?}"))?;
+            let old = SelectObject(dc, dib.into());
+            let rect = RECT {
+                left: 0,
+                top: 0,
+                right: phys_w,
+                bottom: phys_h,
+            };
+            rt.BindDC(dc, &rect).map_err(|e| format!("BindDC: {e:?}"))?;
+            rt.BeginDraw();
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            rt.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+            let fmt = make_text_format(&dwrite_factory, 24.0, true)
+                .ok_or_else(|| "make_text_format".to_string())?;
+            let brush = rt
+                .CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: 0.55,
+                        g: 0.36,
+                        b: 0.96,
+                        a: 1.0,
+                    },
+                    None,
+                )
+                .map_err(|e| format!("CreateSolidColorBrush: {e:?}"))?;
+            let wide = to_wide("东风夜放花千树");
+            rt.DrawText(
+                &wide[..wide.len() - 1],
+                &fmt,
+                &D2D_RECT_F {
+                    left: 12.0,
+                    top: 0.0,
+                    right: phys_w as f32 - 12.0,
+                    bottom: phys_h as f32,
+                },
+                &brush,
+                windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
+                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            );
+            rt.EndDraw(None, None)
+                .map_err(|e| format!("EndDraw: {e:?}"))?;
+
+            let slice =
+                std::slice::from_raw_parts(bits as *const u8, (phys_w * phys_h * 4) as usize);
+            let non_zero_alpha = slice.chunks_exact(4).filter(|px| px[3] > 0).count();
+
+            let pt_src = POINT { x: 0, y: 0 };
+            let size = SIZE {
+                cx: phys_w,
+                cy: phys_h,
+            };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            UpdateLayeredWindow(
+                hwnd,
+                None,
+                None,
+                Some(&size),
+                Some(dc),
+                Some(&pt_src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )
+            .map_err(|e| format!("UpdateLayeredWindow: {e:?}"))?;
+            SelectObject(dc, old);
+            let _ = DeleteObject(dib.into());
+            let _ = DeleteDC(dc);
+            let _ = DestroyWindow(hwnd);
+            CoUninitialize();
+            Ok(non_zero_alpha)
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn resolve_initial_pos_repairs_offscreen_and_centers_with_dpi() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1504,
+        };
+        let vscreen = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1600,
+        };
+        // 默认位置（200% DPI: 1440x264）：水平居中 (2560-1440)/2 = 560，距底 160px => 1504-264-160 = 1080
+        let (pos, repaired) = super::imp::resolve_initial_pos(None, 1440, 264, 2.0, work, vscreen);
+        assert_eq!(pos, (560, 1080));
+        assert!(!repaired);
+
+        // 合法已保存坐标原样保留
+        let (pos, repaired) =
+            super::imp::resolve_initial_pos(Some((300, 900)), 1440, 264, 2.0, work, vscreen);
+        assert_eq!(pos, (300, 900));
+        assert!(!repaired);
+
+        // 越界坐标（如 y=1865 超出 1600 屏底）自动回退到底部居中并标记修复
+        let (pos, repaired) =
+            super::imp::resolve_initial_pos(Some((276, 1865)), 1440, 264, 2.0, work, vscreen);
+        assert_eq!(pos, (560, 1080));
+        assert!(repaired);
+    }
+
+    #[test]
+    fn desktop_lyrics_d2d_renders_visible_pixels() {
+        let non_zero = super::imp::probe_render_non_empty_pixels().expect("D2D 渲染初始化应成功");
+        assert!(
+            non_zero > 50,
+            "桌面歌词 DIB 应包含可见抗锯齿像素，实际 non_zero={non_zero}"
+        );
     }
 }

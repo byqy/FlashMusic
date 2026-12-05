@@ -689,7 +689,7 @@ impl App {
         let cached_filtered_tracks = state.filtered_tracks();
         let cached_fav_set: HashSet<String> = state.favorite_track_ids.iter().cloned().collect();
 
-        let app = Self {
+        let mut app = Self {
             state,
             audio,
             palette,
@@ -774,6 +774,12 @@ impl App {
             anim_started_at: Instant::now(),
             anim_elapsed_secs: 0.0,
         };
+
+        // 启动时恢复当前曲歌词并同步初始桌面歌词快照（避免暂停态启动时桌面歌词长期停在 "FlashMusic"）
+        if let Some(path) = app.state.current_path.clone() {
+            app.load_lyrics_for_path(&path);
+        }
+        app.push_desktop_lyrics_snapshot();
 
         let init_task = open_task.map(Message::MainWindowOpened);
         (app, init_task)
@@ -981,8 +987,18 @@ impl App {
         if let Some(p) = lrc_path {
             if let Ok(content) = file_ops::read_lyric_file_sync(std::path::Path::new(&p)) {
                 self.state.current_lyrics = parse_lrc(&content);
+                if let Some(idx) =
+                    find_active_line_index(&self.state.current_lyrics, self.state.position)
+                {
+                    self.lyric_active_index = idx as isize;
+                    let target = (idx as f32) * 50.0;
+                    self.lyric_scroll_from = target;
+                    self.lyric_scroll_target = target;
+                    self.lyric_scroll_y = target;
+                }
             }
         }
+        self.push_desktop_lyrics_snapshot();
     }
 
     /// 统一音频起播方法（更新状态机、调用原生音频引擎、加载歌词并落盘）
@@ -2161,6 +2177,9 @@ impl App {
                 if !self.state.desktop_lyrics_enabled {
                     self.state.desktop_lyrics_unlocked = false;
                     self.desktop_lyrics.set_unlocked(false);
+                } else {
+                    // 重新开启时清空快照去重缓存，确保立即推送最新歌词与配色
+                    self.last_desktop_lyrics_snapshot = None;
                 }
                 self.desktop_lyrics
                     .set_visible(self.state.desktop_lyrics_enabled);

@@ -622,12 +622,25 @@ fn view_general<'a, M: Clone + 'a>(
         }
         let dot_color = hex_to_color(hex);
         let dot_inner: Element<'a, M> = if selected {
-            icon_svg(IconKind::Check, 14.0, Color::WHITE).into()
+            icon_svg(IconKind::Check, 13.0, Color::WHITE).into()
         } else {
             Space::with_width(0.0).into()
         };
+        let inner_dot = container(dot_inner)
+            .width(if selected { 20.0 } else { 24.0 })
+            .height(if selected { 20.0 } else { 24.0 })
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(move |_theme: &Theme| container::Style {
+                background: Some(Background::Color(dot_color)),
+                border: Border {
+                    radius: (if selected { 10.0 } else { 12.0 }).into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
         let dot_btn = button(
-            container(dot_inner)
+            container(inner_dot)
                 .width(26.0)
                 .height(26.0)
                 .align_x(Alignment::Center)
@@ -636,15 +649,15 @@ fn view_general<'a, M: Clone + 'a>(
         .padding(0)
         .style(
             move |_theme: &Theme, _status: button::Status| button::Style {
-                background: Some(Background::Color(dot_color)),
+                background: None,
                 text_color: Color::WHITE,
                 border: Border {
                     color: if selected {
-                        p.text_primary
+                        with_alpha(dot_color, 0.55)
                     } else {
                         Color::TRANSPARENT
                     },
-                    width: if selected { 2.0 } else { 0.0 },
+                    width: if selected { 1.5 } else { 0.0 },
                     radius: 13.0.into(),
                 },
                 shadow: Shadow::default(),

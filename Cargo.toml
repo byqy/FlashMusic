@@ -78,6 +78,7 @@ codegen-units = 1
 strip = "symbols"
 panic = "abort"
 
-# 修复 iced_tiny_skia 0.13.0 在 Windows 高 DPI（如 125%/150%/200%）下的 SVG 双重缩放与 Canvas 矩阵乘法顺序 Bug
+# 修复 iced_tiny_skia 0.13.0 高 DPI SVG/Canvas Bug 与 rodio 0.20.1 解码 M4A 时 byte_len=None 及 SeekError panic Bug
 [patch.crates-io]
 iced_tiny_skia = { path = "patches/iced_tiny_skia" }
+rodio = { path = "patches/rodio" }

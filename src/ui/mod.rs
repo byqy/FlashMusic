@@ -619,7 +619,7 @@ pub struct App {
     pub marquee_started_at: Option<Instant>,
     pub last_song_click: Option<(String, Instant)>,
     pub dragging_track_id: Option<String>,
-    pub drop_target_id: Option<String>,
+    pub drop_target_slot: Option<usize>,
     pub renaming_track_id: Option<String>,
     pub renaming_track_text: String,
     pub renaming_track_error: Option<&'static str>,
@@ -748,7 +748,7 @@ impl App {
             marquee_started_at: None,
             last_song_click: None,
             dragging_track_id: None,
-            drop_target_id: None,
+            drop_target_slot: None,
             renaming_track_id: None,
             renaming_track_text: String::new(),
             renaming_track_error: None,
@@ -1678,20 +1678,22 @@ impl App {
             }
             Message::SongDragStart(track_id) => {
                 if self.renaming_track_id.is_none() {
-                    self.dragging_track_id = Some(track_id.clone());
-                    self.drop_target_id = Some(track_id);
+                    let from_idx = self
+                        .cached_filtered_tracks
+                        .iter()
+                        .position(|t| t.id == track_id);
+                    self.dragging_track_id = Some(track_id);
+                    self.drop_target_slot = from_idx;
                 }
                 Task::none()
             }
             Message::GlobalCursorMoved(pt) => {
                 if self.dragging_track_id.is_some() {
-                    // 标题栏高 36px，列表顶内边距 6px
+                    // 标题栏高 36px，列表顶内边距 6px；按四舍五入定位到最近的两个条目缝隙（0..=total）
                     let rel_y = (pt.y - 36.0 - 6.0 + self.song_scroll_y).max(0.0);
-                    let hit_idx = (rel_y / ROW_HEIGHT).floor() as usize;
-                    self.drop_target_id = self
-                        .cached_filtered_tracks
-                        .get(hit_idx)
-                        .map(|t| t.id.clone());
+                    let total = self.cached_filtered_tracks.len();
+                    let slot = ((rel_y / ROW_HEIGHT).round() as usize).min(total);
+                    self.drop_target_slot = Some(slot);
                 }
                 Task::none()
             }
@@ -1709,15 +1711,34 @@ impl App {
                 Task::none()
             }
             Message::GlobalMouseReleased => {
-                if let (Some(from_id), Some(to_id)) =
-                    (self.dragging_track_id.take(), self.drop_target_id.take())
+                if let (Some(from_id), Some(slot)) =
+                    (self.dragging_track_id.take(), self.drop_target_slot.take())
                 {
-                    if from_id != to_id && self.state.move_track_to_id(&from_id, &to_id) {
-                        let _ = storage::save_state(&self.state.to_persisted());
+                    let from_idx = self
+                        .cached_filtered_tracks
+                        .iter()
+                        .position(|t| t.id == from_id);
+                    if let Some(from_i) = from_idx {
+                        let target_id = if slot < from_i {
+                            // 向上拖：插到 tracks[slot] 之前
+                            self.cached_filtered_tracks.get(slot).map(|t| t.id.clone())
+                        } else if slot > from_i + 1 {
+                            // 向下拖：插到 tracks[slot - 1] 之后（支持 slot == total 拖到列表末尾）
+                            self.cached_filtered_tracks
+                                .get(slot - 1)
+                                .map(|t| t.id.clone())
+                        } else {
+                            None
+                        };
+                        if let Some(to_id) = target_id {
+                            if from_id != to_id && self.state.move_track_to_id(&from_id, &to_id) {
+                                let _ = storage::save_state(&self.state.to_persisted());
+                            }
+                        }
                     }
                 } else {
                     self.dragging_track_id = None;
-                    self.drop_target_id = None;
+                    self.drop_target_slot = None;
                 }
                 Task::none()
             }
@@ -1734,7 +1755,7 @@ impl App {
                     );
                 }
                 self.dragging_track_id = None;
-                self.drop_target_id = None;
+                self.drop_target_slot = None;
                 self.clear_compact_float();
                 Task::none()
             }
@@ -3060,7 +3081,7 @@ impl App {
                     favorite_ids: &self.cached_fav_set,
                     hovered_track_id: self.hovered_track.as_ref().map(|(id, _)| id.as_str()),
                     dragging_track_id: self.dragging_track_id.as_deref(),
-                    drop_target_id: self.drop_target_id.as_deref(),
+                    drop_target_slot: self.drop_target_slot,
                     renaming_track_id: self.renaming_track_id.as_deref(),
                     renaming_text: &self.renaming_track_text,
                     renaming_error: self.renaming_track_error,

@@ -140,7 +140,7 @@ pub struct SongListProps<'a, 'b> {
     pub favorite_ids: &'b HashSet<String>,
     pub hovered_track_id: Option<&'a str>,
     pub dragging_track_id: Option<&'a str>,
-    pub drop_target_id: Option<&'a str>,
+    pub drop_target_slot: Option<usize>,
     pub renaming_track_id: Option<&'a str>,
     pub renaming_text: &'a str,
     pub renaming_error: Option<&'a str>,
@@ -199,6 +199,17 @@ pub fn view<'a, 'b, M: Clone + 'a>(
         rows = rows.push(Space::with_height(slice.top_spacer));
     }
 
+    let total_rows = props.filtered_tracks.len();
+    let dragging_from_idx = props
+        .dragging_track_id
+        .and_then(|did| props.filtered_tracks.iter().position(|t| t.id == did));
+    let effective_drop_slot = props.drop_target_slot.filter(|&slot| {
+        props.dragging_track_id.is_some()
+            && dragging_from_idx
+                .map(|from| slot != from && slot != from + 1)
+                .unwrap_or(true)
+    });
+
     for (offset, track) in props.filtered_tracks[slice.start..slice.end]
         .iter()
         .enumerate()
@@ -222,9 +233,15 @@ pub fn view<'a, 'b, M: Clone + 'a>(
         let is_current_here = is_source_here && props.current_track_id == Some(track.id.as_str());
         let is_hovered = props.hovered_track_id == Some(track.id.as_str());
         let is_dragging_this = props.dragging_track_id == Some(track.id.as_str());
-        let is_drop_target = props.drop_target_id == Some(track.id.as_str())
-            && props.dragging_track_id.is_some()
-            && !is_dragging_this;
+        let drop_edge = effective_drop_slot.and_then(|slot| {
+            if slot == row_idx {
+                Some(DropEdge::Top)
+            } else if slot == total_rows && row_idx + 1 == total_rows {
+                Some(DropEdge::Bottom)
+            } else {
+                None
+            }
+        });
         let is_fav = props.favorite_ids.contains(&track.id);
         let next_anim_progress = if props.next_confirm_track_id == Some(track.id.as_str()) {
             Some(props.next_confirm_progress)
@@ -240,7 +257,7 @@ pub fn view<'a, 'b, M: Clone + 'a>(
             is_current_here,
             is_hovered,
             is_dragging_this,
-            is_drop_target,
+            drop_edge,
             is_fav,
             next_anim_progress,
         ));
@@ -278,6 +295,12 @@ pub fn view<'a, 'b, M: Clone + 'a>(
     .into()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropEdge {
+    Top,
+    Bottom,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn song_row<'a, 'b, M: Clone + 'a>(
     props: &SongListProps<'a, 'b>,
@@ -287,7 +310,7 @@ fn song_row<'a, 'b, M: Clone + 'a>(
     is_current_here: bool,
     is_hovered: bool,
     is_dragging_this: bool,
-    is_drop_target: bool,
+    drop_edge: Option<DropEdge>,
     is_fav: bool,
     next_anim_progress: Option<f32>,
 ) -> Element<'a, M> {
@@ -442,7 +465,7 @@ fn song_row<'a, 'b, M: Clone + 'a>(
             ..Default::default()
         });
 
-    let wrapped: Element<'a, M> = if is_drop_target {
+    let wrapped: Element<'a, M> = if let Some(edge) = drop_edge {
         let drop_line = container(Space::with_width(Length::Fill))
             .width(Length::Fill)
             .height(2.0)
@@ -458,8 +481,12 @@ fn song_row<'a, 'b, M: Clone + 'a>(
             row_box,
             container(drop_line)
                 .width(Length::Fill)
+                .height(Length::Fill)
                 .padding([0, 8])
-                .align_y(Alignment::Start)
+                .align_y(match edge {
+                    DropEdge::Top => Alignment::Start,
+                    DropEdge::Bottom => Alignment::End,
+                })
         ]
         .into()
     } else {

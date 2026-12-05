@@ -1,0 +1,393 @@
+# FlashMusic 低耦合插件系统架构设计（PLUGIN_ARCHITECTURE.md）
+
+> **设计目标**：为纯原生 Rust（`iced 0.13.1` + `tiny-skia`）音乐播放器 FlashMusic 建立一套**宿主零业务硬编码**的开放插件系统。
+> **核心铁律**：软件主体只提供通用扩展点（Slots / Hooks）、通用 UI 渲染原语（Generic UI）与受控底层能力（Host Effects），**完全不知道也不假设插件会实现什么功能**。未安装或未启用插件时，软件主体保持 100% 纯净本地播放器形态。
+> **工程约束**：严格遵守 [AGENTS.md](../AGENTS.md) 的全部红线（零 WebView、低常驻内存、文件名作标题、原子持久化、`xyz.byqy.flashmusic` 路径规范）。
+
+---
+
+## 一、设计原则
+
+1. **一切扩展皆插件（无特权内建功能）**
+   - 不设独立的 `themes/` 目录，不在设置页「常规」内置「主题皮肤」入口，不在宿主中硬编码「在线搜歌」「在线歌词」等任何具体业务状态或专用弹窗。
+   - 主题皮肤、在线音源、歌词匹配、听歌统计、定时停播、自定义工具等，全部以平等的**插件**形态存在于 `%APPDATA%\xyz.byqy.flashmusic\plugins\`。
+2. **零插件零痕迹**
+   - 当没有已启用的插件时，主界面（标题栏、侧栏、歌曲列表、歌词面板、控制栏）与原版 `main` 像素级一致。
+   - 宿主仅在设置页提供一个统一的「插件」管理入口，用于扫描、启停、配置插件与打开插件目录。
+3. **声明与进程分离，按需最小开销**
+   - 纯声明式插件（例如仅修改外观的皮肤插件）不需要 `command` 可执行程序，**零子进程开销**。
+   - 逻辑/交互类插件采用跨语言短生命周期子进程（`stdin/stdout` JSON / NDJSON 协议），按需启动、超时强杀、Windows 下强制 `CREATE_NO_WINDOW`，崩溃或报错绝不影响主程序播放。
+4. **显式权限与最小信任**
+   - 所有可能影响宿主状态或本地文件的指令（`effects`）必须在 `plugin.json` 的 `permissions` 中显式声明，宿主逐条校验权限与路径边界，拒绝越权调用。
+
+---
+
+## 二、统一插件包规范
+
+### 2.1 目录结构
+
+- 唯一扫描根目录：`%APPDATA%\xyz.byqy.flashmusic\plugins\`
+- 每个插件占据一个独立子目录，目录名作为默认插件 ID（仅允许 ASCII `a-zA-Z0-9-_`，长度 `1..=64`）：
+
+```text
+%APPDATA%\xyz.byqy.flashmusic\plugins\
+├── aurora-night\                # 示例 A：纯声明式外观插件（无需代码/进程）
+│   ├── plugin.json
+│   └── bg.jpg
+└── sample-tool\                 # 示例 B：跨语言交互插件（Python / Node / Go / Rust 皆可）
+    ├── plugin.json
+    └── main.py
+```
+
+- 扫描规则：单个插件的 `plugin.json` 缺失或解析失败时静默跳过并记录日志，不影响其他插件与主程序启动。
+
+### 2.2 `plugin.json` 清单规范
+
+```json
+{
+  "api_version": 1,
+  "id": "example-plugin",
+  "name": "示例插件",
+  "version": "1.0.0",
+  "author": "community",
+  "description": "一句话说明插件用途",
+  "permissions": [
+    "ui.modal",
+    "library.import",
+    "lyrics.write"
+  ],
+  "command": ["python", "main.py"],
+  "timeout_ms": 30000,
+  "slots": [
+    {
+      "id": "open_panel",
+      "mount": "titlebar.action",
+      "label": "扩展工具",
+      "tooltip": "打开扩展工具",
+      "icon": "sparkles"
+    },
+    {
+      "id": "match_current",
+      "mount": "lyrics.empty",
+      "label": "查找歌词"
+    }
+  ],
+  "hooks": [
+    "on_track_change"
+  ],
+  "settings": [
+    {
+      "key": "save_dir",
+      "label": "保存目录",
+      "type": "dir",
+      "default": ""
+    },
+    {
+      "key": "mode",
+      "label": "工作模式",
+      "type": "select",
+      "options": ["fast", "accurate"],
+      "default": "fast"
+    },
+    {
+      "key": "token",
+      "label": "访问令牌（可选）",
+      "type": "password",
+      "default": ""
+    },
+    {
+      "key": "auto_run",
+      "label": "自动执行",
+      "type": "toggle",
+      "default": "false"
+    }
+  ],
+  "appearance": null
+}
+```
+
+#### 关键字段说明
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `api_version` | 否（默认 `1`） | 协议主版本号，不兼容版本跳过加载 |
+| `id` | 否（默认目录名） | 插件唯一标识，需符合 `is_valid_plugin_id` |
+| `name` | 是 | 显示名称（非空） |
+| `version` / `author` / `description` | 否 | 元信息，在设置页「插件」列表展示 |
+| `permissions` | 否（默认 `[]`） | 显式权限列表（见 2.3） |
+| `command` | 否 | 可执行入口数组（如 `["python", "main.py"]` 或 `["./tool.exe"]`）。省略时表示**纯声明式插件** |
+| `timeout_ms` | 否（默认 `30000`） | 单次调用超时上限（范围钳制 `1_000..=300_000`） |
+| `slots` | 否（默认 `[]`） | 声明挂载到宿主匿名槽位的入口按钮 |
+| `hooks` | 否（默认 `[]`） | 声明订阅的宿主事件钩子（需同时具备 `command`） |
+| `settings` | 否（默认 `[]`） | 通用配置项声明，支持 `text` / `password` / `select` / `toggle` / `dir` |
+| `appearance` | 否 | 可选静态外观覆写声明（需具备 `appearance` 权限），启用插件即生效、禁用即撤销，**零子进程启动** |
+
+### 2.3 显式权限模型（`permissions`）
+
+| 权限名 | 允许调用的能力 |
+| --- | --- |
+| `appearance` | 静态 `appearance` 声明，以及运行时 `appearance.apply` / `appearance.reset` 指令 |
+| `ui.modal` | `ui.open_modal` / `ui.update_modal` / `ui.close_modal` |
+| `ui.toast` | `ui.toast` 轻提示 |
+| `library.import` | `library.import_file`（将本地音频文件安全导入曲库） |
+| `lyrics.write` | `lyrics.save`（为指定曲目写入 `.lrc` 并刷新歌词） |
+| `player.control` | `player.play_track` / `player.pause` / `player.toggle` / `player.next` / `player.prev` |
+| `events.playback` | 订阅 `on_track_change` / `on_play_state_change` 钩子 |
+
+> 设置页「插件」卡片直接将每个插件的 `permissions` 渲染为语义化徽章，用户在启用前可直观看到该插件申请的能力边界。
+> 隐私与日志约束：宿主**严禁**在任何错误提示或日志中输出插件 `config`（尤其 `password` 类型字段）。
+
+---
+
+## 三、宿主扩展点（Slots & Hooks）
+
+### 3.1 UI 匿名挂载点（Slots）
+
+宿主只在固定位置保留扩展槽位，**按插件启用顺序渲染**；无插件注册该槽位时不渲染任何元素，不占用布局像素：
+
+| `mount` 值 | 宿主位置 | 触发时自动附带的 `context` | 图标支持 |
+| --- | --- | --- | --- |
+| `titlebar.action` | 标题栏右侧（设置齿轮按钮左侧） | 全局播放上下文 | 宿主内置通用图标名（如 `plug`/`sparkles`/`search`/`palette`/`clock`/`sliders`），缺省 `plug` |
+| `sidebar.footer` | 歌单侧栏底部操作区 | 全局播放上下文 + 当前视图 ID | 同上 |
+| `track.action` | 歌曲行 hover 操作区统一扩展图标按钮（仅当至少 1 个插件注册时显示；点击弹出紧凑菜单列出所有注册项，避免挤爆行宽） | 全局上下文 + **被点击的 `target_track`** | 文本菜单项 |
+| `lyrics.empty` | 歌词面板「暂无歌词」提示下方按钮组 | 全局上下文 + 当前播放曲目 | 文本按钮 |
+
+> 注：如果同一个 `slot` 被多个插件注册，宿主按插件启用顺序并列展示（`track.action` 收纳在统一的扩展菜单中），点击某按钮只触发对应插件的 `slot_click` 事件。
+
+### 3.2 生命周期与播放钩子（Hooks）
+
+当插件声明了 `command` 与对应 `hooks` 时，宿主在下列时机异步触发（不阻塞 UI 线程）：
+
+- `on_startup`：软件启动完成且曲库/状态加载完毕后，对已启用且声明该钩子的插件触发一次（用于恢复动态 `appearance` 或初始化状态）
+- `on_enable`：用户在设置页启用该插件时触发一次
+- `on_disable`：用户在设置页禁用该插件时触发一次
+- `on_track_change`：当前播放曲目切换时触发（需 `events.playback` 权限）
+- `on_play_state_change`：播放/暂停状态变更时触发（需 `events.playback` 权限）
+
+#### 防进程风暴与并发限制
+- **300ms 尾随防抖**：`on_track_change` 与 `on_play_state_change` 经过 300ms 防抖后再派发，避免用户连续快切歌曲时瞬间拉起大量子进程。
+- **单插件 Hook 互斥**：同一插件的钩子调用同时最多运行 1 个实例（前一次未结束时跳过新触发，并强制收紧超时上限至 `5_000ms`），全局后台钩子并发上限 `<= 4`。
+
+### 3.3 多插件外观覆写冲突策略
+
+当多个已启用插件同时提供 `appearance`（静态声明或动态 `appearance.apply`）时：
+- **确定性栈覆盖语义**：启动时先按 `enabled_ids` 顺序加载所有静态 `appearance` 插件（后启用者优先级更高，位于栈顶）；运行时插件启用或调用 `appearance.apply` 时将其压入栈顶。
+- **干净撤销**：当某个插件被禁用、卸载或调用 `appearance.reset` 时，从栈中移除该 `plugin_id` 对应的层，自动回退到下一层；若栈空，100% 还原宿主内置主题并立即释放背景图片内存句柄。
+- **与内置深浅色 / 强调色协同**：`AppearancePatch.base` 省略时跟随宿主当前深浅色；`accent` 仅在用户未手动覆写自定义主题色（仍为默认紫）时作为默认强调色生效，用户手动选色始终优先。
+
+---
+
+## 四、跨语言通信协议（stdin/stdout JSON & NDJSON）
+
+### 4.1 进程调用约束
+
+- 启动器解析 `command[0]`：若为相对路径且在插件目录内存在同名文件，则解析为插件目录内绝对路径；否则交由系统 `PATH` 查找（如 `python`、`node`）。
+- 工作目录固定为该插件目录 `plugin.dir`。
+- Windows 下统一附带 `CREATE_NO_WINDOW (0x0800_0000)`，严禁弹出黑色控制台窗口。
+- 宿主写入单行 JSON 请求至 `stdin` 并立即关闭 `stdin`；从 `stdout` 按行流式读取 NDJSON（**单次调用累计 stdout 读取上限 `4 MB`**，超限立即终止子进程并返回错误，防止死循环或恶意输出撑爆内存）：
+  - 中间行（可选）：`{ "progress": 0.45, "message": "处理中 45%" }`；
+  - 最终行（必填）：`{ "ok": true, "effects": [...] }` 或 `{ "ok": false, "error": "错误原因" }`。
+- **实时进度流与任务取消机制**：前台交互调用（`slot_click` / `ui_action`）通过 `tokio::sync::mpsc` 通道向 UI 实时推送 `Progress` 与 `Finished` 事件（无需引入额外异步流 crate），并持有可取消句柄（`AbortHandle` + `kill_on_drop(true)`）。
+- **防重入与防乱序（`request_id` 令牌）**：每次前台交互递增 `request_id: u64`；弹窗进入 `busy` 态时禁用重复提交并允许点击「取消」或关闭弹窗以立即终止子进程；任何 `request_id` 不匹配的过期事件一律丢弃。
+- 超过 `timeout_ms` 由宿主立即终止子进程（`kill_on_drop(true)`）并返回超时错误提示。
+
+### 4.2 宿主 → 插件：统一请求信封
+
+```json
+{
+  "api_version": 1,
+  "event": "slot_click",
+  "payload": {
+    "slot_id": "open_panel"
+  },
+  "config": {
+    "save_dir": "D:\\Music",
+    "mode": "fast"
+  },
+  "context": {
+    "language": "zh",
+    "is_dark": true,
+    "accent_color": "#8b5cf6",
+    "is_playing": true,
+    "position_secs": 42.5,
+    "current_track": {
+      "id": "a1b2c3d4e5f60708",
+      "title": "云の泣 - 青玉案",
+      "path": "D:\\Music\\云の泣 - 青玉案.flac",
+      "duration": 248
+    },
+    "target_track": null,
+    "watched_folders": ["D:\\Music"],
+    "lyric_folders": [],
+    "plugin_dir": "C:\\Users\\byqy\\AppData\\Roaming\\xyz.byqy.flashmusic\\plugins\\sample-tool"
+  }
+}
+```
+
+#### 标准 `event` 类型
+
+| `event` | `payload` 结构 |
+| --- | --- |
+| `slot_click` | `{ "slot_id": "<slot.id>" }` |
+| `ui_action` | `{ "modal_id": "<id>", "action_id": "<btn/submit id>", "item_id": "<可选列表项 id>", "form": { "<field_key>": "<value>" }, "state": <插件透传的任意 JSON 状态> }` |
+| `hook` | `{ "name": "on_startup" \| "on_enable" \| "on_disable" \| "on_track_change" \| "on_play_state_change" }` |
+
+> 注意 `state` 字段：宿主不保存插件的业务数据结构，但允许插件在 `modal` 中附带一个不透明的 `state: serde_json::Value`，宿主在下次 `ui_action` 时原样回传给插件。这样短生命周期子进程也能轻松实现翻页、选中源切换、多步向导等有状态交互！
+
+### 4.3 插件 → 宿主：统一响应与受控指令（`effects`）
+
+```json
+{
+  "ok": true,
+  "effects": [
+    {
+      "type": "ui.open_modal",
+      "modal": { ... }
+    },
+    {
+      "type": "ui.toast",
+      "message": "操作成功",
+      "level": "info"
+    }
+  ]
+}
+```
+
+#### 完整 `effects` 指令集
+
+| `type` | 所需权限 | 参数说明 | 宿主安全校验与行为 |
+| --- | --- | --- | --- |
+| `ui.open_modal` | `ui.modal` | `modal: PluginModalSchema` | 打开或替换通用原生模态弹窗 |
+| `ui.update_modal` | `ui.modal` | `modal: PluginModalSchema` | 仅当当前弹窗属于该插件时更新内容 |
+| `ui.close_modal` | `ui.modal` | 无 | 关闭当前由该插件打开的弹窗 |
+| `ui.toast` | `ui.toast` | `message: String`, `level?: "info" \| "success" \| "error"` | 在主窗口底部展示轻量自动消失提示条（3.5s） |
+| `appearance.apply` | `appearance` | `patch: AppearancePatch` | 校验图片路径在插件目录内且 `<= 10 MB`，压入外观覆写栈并立即重绘 |
+| `appearance.reset` | `appearance` | 无 | 移除该插件的外观覆写层并释放图片句柄 |
+| `library.import_file` | `library.import` | `file_path: String`, `auto_play?: bool` | `canonicalize` 校验文件存在、扩展名为 `mp3/flac/wav/m4a/ogg`，且位于该插件 `dir`、插件 `dir` 类型配置项或宿主 `watched_folders` 之一内；读取 `lofty` 时长、生成 FNV-1a ID、文件名去扩展名作标题，按现有去重合并规则（不破坏原序、补填时长）入库并原子落盘 |
+| `lyrics.save` | `lyrics.write` | `track_id?: String`（默认当前曲）, `lrc: String` | 校验 `lrc.len() <= 2 MB` 且曲目存在，UTF-8 写入音频同目录同名 `.lrc`（若不可写回退首个 `lyric_folders`），若为当前播放曲则立即刷新主歌词与桌面歌词 |
+| `player.play_track` | `player.control` | `track_id: String` | 若曲目存在于曲库，显式起播该曲 |
+| `player.pause` | `player.control` | 无 | 暂停播放 |
+| `player.toggle` | `player.control` | 无 | 切换播放/暂停 |
+| `player.next` | `player.control` | 无 | 下一首 |
+| `player.prev` | `player.control` | 无 | 上一首 |
+
+---
+
+## 五、通用声明式 UI 渲染器（Generic UI Schema）
+
+宿主只编写**一个**通用原生弹窗渲染器 `src/ui/views/plugin_modal.rs`（以及对应通用表单状态），彻底消灭业务专属弹窗。
+
+### 5.1 弹窗顶层结构（`PluginModalSchema`）
+
+```json
+{
+  "id": "main",
+  "title": "窗口标题",
+  "subtitle": "可选副标题",
+  "width": 500,
+  "height": 420,
+  "state": { "selected_tab": "a" },
+  "body": [ ... ],
+  "footer": {
+    "status": "可选底部状态文案",
+    "status_level": "info",
+    "actions": [
+      { "id": "close", "label": "关闭", "style": "secondary" }
+    ]
+  }
+}
+```
+
+### 5.2 通用组件原语（`UiNode`）
+
+所有组件自动继承当前 `UiPalette`、用户字体、圆角与触摸滚动适配：
+
+| `type` | 关键字段 | 交互行为 |
+| --- | --- | --- |
+| `text` | `content`, `variant?: "title" \| "body" \| "muted"` | 纯文本展示 |
+| `alert` | `content`, `level?: "info" \| "success" \| "error"` | 带语义色背景的提示框 |
+| `divider` | 无 | 1px 分隔线 |
+| `chips` | `key`, `options: [{ value, label }]`, `value` | 横向标签选择器，切换时写入 `form[key]`，若设置 `action_id` 则立刻触发 `ui_action` |
+| `search_bar` | `key`, `placeholder`, `value`, `button_label`, `action_id` | 输入框 + 提交按钮，回车或点击按钮触发 `ui_action(action_id)` |
+| `input` | `key`, `label`, `placeholder`, `value`, `secret?: bool` | 通用单行文本/密码输入 |
+| `select` | `key`, `label`, `options: [String]`, `value` | 通用选项切换 |
+| `button_row` | `buttons: [{ id, label, style?: "primary" \| "secondary" \| "danger", disabled?: bool }]` | 横向按钮组，点击触发 `ui_action(id)` |
+| `progress` | `value?: 0.0..1.0`, `label?: String` | 进度条（`value` 缺省时显示文本态加载提示） |
+| `list` | `empty_text`, `items: [{ id, title, subtitle?, badge?, action_label?, action_id?, disabled? }]` | 通用滚动列表；点击整行或右侧按钮触发 `ui_action(action_id, item_id)` |
+
+> **极简且完备**：仅用这 10 个纯通用 UI 积木，就能无障碍表达在线搜索下载、歌词候选匹配、多主题切换器、定时停止设置、听歌统计排行榜等几乎所有桌面工具界面，而宿主代码里**连一个“歌曲搜索”或“主题卡片”的字段都不存在**。
+> **键盘与输入法兼容**：当通用插件弹窗打开时，宿主暂停响应全局单键播放快捷键（如 `Space` / 方向键），防止输入框打字误触；支持 `Esc` 关闭弹窗并取消进行中的任务；弹窗内输入框与现有 Win32 IME 中文上屏逻辑完全兼容。
+
+---
+
+## 六、静态与动态外观覆写协议（`AppearancePatch`）
+
+宿主在渲染层仅保留一个极薄的通用样式覆盖通道（`Option<AppearancePatch>`），不附带任何皮肤管理 UI：
+
+```json
+{
+  "base": "dark",
+  "accent": "#22d3ee",
+  "background": {
+    "type": "image",
+    "image": "bg.jpg",
+    "fit": "cover",
+    "opacity": 0.92,
+    "scrim": "#0d0f18a8"
+  },
+  "surface": {
+    "panel_opacity": 0.72,
+    "controls_opacity": 0.82,
+    "titlebar_opacity": 0.78
+  },
+  "colors": {
+    "bg_primary": "#0e1118",
+    "bg_secondary": "#151924",
+    "bg_elevated": "#1e2433",
+    "text_primary": "#f3f4f8",
+    "text_secondary": "#a9b1c6",
+    "text_tertiary": "#6f778c",
+    "border": "#ffffff18",
+    "hover": "#ffffff14"
+  }
+}
+```
+
+- `background.type` 支持 `solid` / `gradient` / `image`。
+- 只有当存在有效 `AppearancePatch` 且包含 `image` 时，宿主才按需加载唯一一张解码图句柄；无外观插件或禁用插件时句柄为 `None`，面板透明度保持 `1.0`，零额外内存与渲染开销。
+- 最小化到托盘关闭主窗口时释放窗口渲染缓冲，维持 `10~15 MB` 后台驻留指标。
+
+---
+
+## 七、持久化与状态边界
+
+`PersistedState`（[src/models.rs](../src/models.rs)）仅新增**一个**完全业务无关的字段（带 `#[serde(default)]` 向后兼容）：
+
+```rust
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginsState {
+    /// 已启用的插件 ID 列表（顺序即优先级与槽位顺序）
+    #[serde(default)]
+    pub enabled_ids: Vec<String>,
+    /// 各插件的通用配置键值：plugin_id -> (key -> value)
+    #[serde(default)]
+    pub configs: HashMap<String, HashMap<String, String>>,
+}
+```
+
+- 严格禁止在 `PersistedState` 中写入任何 `active_theme_pack`、`download_dir` 等具体业务字段。
+- 所有保存继续走现有的 `storage::save_state` 临时文件原子替换与备份机制。
+
+---
+
+## 八、模块拆分与分阶段实施计划
+
+为严格遵守 [AGENTS.md](../AGENTS.md) 的单步验证与提交规范，分 4 个独立阶段实施（每阶段均需通过 `cargo fmt --check`、`cargo clippy -- -D warnings`、`cargo test` 并独立 commit）：
+
+| 阶段 | 目标与范围 | 涉及核心文件 | 验收标准 |
+| --- | --- | --- | --- |
+| **Phase 1：插件核心协议、扫描器与安全执行器** | 定义 `PluginManifest`、`Permission`、`SlotMount`、`AppearancePatch`、`PluginModalSchema`、`HostEffect`；实现插件扫描、权限校验、路径校验、隐藏窗口子进程 NDJSON 执行器与全套单元测试 | `src/models.rs`、`src/services/plugins.rs`、`src/services/mod.rs` | 单元测试覆盖清单解析、路径防穿越、权限拦截、NDJSON 解析、配置合并 |
+| **Phase 2：设置页「插件」管理与外观覆写通道** | 在设置页新增第 6 分组「插件」（发现、启停、权限展示、动态配置表单、打开插件目录、刷新）；在 `UiPalette` 与主窗底层接入纯通用的 `AppearancePatch` 渲染通道（支持 `solid`/`gradient`/`image`，仅需启用 `iced` 的 `image` feature） | `Cargo.toml`、`src/i18n.rs`、`src/ui/theme.rs`、`src/ui/views/settings_view.rs`、`src/ui/mod.rs` | 零插件时 UI 与内存 0 回归；放入纯静态主题插件并启用后实时换肤，关闭后彻底还原 |
+| **Phase 3：匿名挂载点、事件钩子与通用 UI 渲染器** | 实现 `titlebar.action`、`sidebar.footer`、`track.action`、`lyrics.empty` 匿名槽位；实现通用原生 `plugin_modal.rs` 渲染器、底部 Toast 提示与全部 `HostEffect` 调度器；接入 `on_enable`/`on_disable`/`on_track_change`/`on_play_state_change` | `src/ui/views/plugin_modal.rs`、`src/ui/views/title_bar.rs`、`src/ui/views/playlist_sidebar.rs`、`src/ui/views/song_list.rs`、`src/ui/views/lyrics_panel.rs`、`src/ui/mod.rs` | 宿主不含任何具体业务弹窗，任意插件可通过通用 UI 原语与 Effects 完成完整交互 |
+| **Phase 4：解耦验证示例插件与开发文档** | 提供 2 个不同类型示例插件验证低耦合：<br>1. `docs/examples/plugin-aurora-theme/`（纯声明式静态皮肤插件，0 行代码）<br>2. `docs/examples/plugin-sample-python/`（演示多挂载点 + 通用弹窗搜索/列表 + `library.import_file` / `lyrics.save` / `ui.toast`） | `docs/examples/...`、`README.md` | 实测两个完全不同类型的插件在同一套通用协议下无缝运行，禁用后软件完全干净 |

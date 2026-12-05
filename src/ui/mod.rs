@@ -2033,7 +2033,7 @@ impl App {
                 Task::none()
             }
             Message::PlayNextTrack => {
-                if let Some(idx) = self.state.resolve_next_track() {
+                if let Some(idx) = self.state.resolve_next_track_manual() {
                     self.play_track_at(idx, true, true);
                 }
                 Task::none()

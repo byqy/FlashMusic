@@ -346,8 +346,17 @@ impl PlayerState {
         self.next_up_view_id = self.active_playlist_id.clone();
     }
 
-    /// 计算并消费下一曲目标索引（含延迟 next_up 优先判定，不重排任何序列）
+    /// 自动播完时计算并消费下一曲目标索引（含延迟 next_up 优先判定，单曲循环重播当前曲）
     pub fn resolve_next_track(&mut self) -> Option<usize> {
+        self.resolve_next_track_inner(false)
+    }
+
+    /// 手动点击「下一首」时计算并消费目标索引（含延迟 next_up 优先判定，单曲循环下也切到下一首）
+    pub fn resolve_next_track_manual(&mut self) -> Option<usize> {
+        self.resolve_next_track_inner(true)
+    }
+
+    fn resolve_next_track_inner(&mut self, manual: bool) -> Option<usize> {
         if let Some(pending_id) = self.next_up_id.take() {
             let pending_view = self.next_up_view_id.take();
             if let Some(pending_idx) = self.tracks.iter().position(|t| t.id == pending_id) {
@@ -373,7 +382,12 @@ impl PlayerState {
             .and_then(|cur| queue.iter().position(|t| t.id == cur.id))
             .map(|i| i as isize)
             .unwrap_or(-1);
-        let pos = get_next_index(self.mode, current_pos, queue.len())?;
+        let effective_mode = if manual && self.mode == PlayMode::LoopOne {
+            PlayMode::LoopAll
+        } else {
+            self.mode
+        };
+        let pos = get_next_index(effective_mode, current_pos, queue.len())?;
         let target_id = &queue[pos].id;
         self.tracks.iter().position(|t| &t.id == target_id)
     }

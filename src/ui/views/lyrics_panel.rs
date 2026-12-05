@@ -6,13 +6,16 @@ use iced::event;
 use iced::mouse;
 use iced::touch;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Text as CanvasText};
-use iced::widget::{button, column, container, text, Space};
+use iced::widget::text::Wrapping;
+use iced::widget::{button, column, container, Space};
 use iced::{
-    Alignment, Background, Border, Element, Font, Length, Point, Rectangle, Renderer, Shadow, Theme,
+    Alignment, Background, Border, Element, Length, Point, Rectangle, Renderer, Shadow, Theme,
 };
 
 use crate::i18n::Texts;
-use crate::ui::theme::{font_semibold, scale_alpha, with_alpha, UiPalette};
+use crate::ui::theme::{
+    font_regular, font_semibold, scale_alpha, ui_text as text, with_alpha, UiPalette,
+};
 use crate::utils::lyrics::{lyric_fill_progress, LyricLine};
 
 /// 歌词行固定槽高（像素）
@@ -242,7 +245,7 @@ impl<M: Clone> canvas::Program<M> for LyricsCanvas<'_, M> {
             let font = if is_active {
                 font_semibold()
             } else {
-                Font::with_name("Microsoft YaHei")
+                font_regular()
             };
 
             if is_active {
@@ -363,7 +366,7 @@ pub fn view<'a, M: Clone + 'a>(
             .size(13)
             .font(font_semibold())
             .color(p.text_secondary)
-            .wrapping(text::Wrapping::None),
+            .wrapping(Wrapping::None),
     )
     .width(Length::Fill)
     .height(40.0)

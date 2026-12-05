@@ -62,6 +62,7 @@ pub struct PlayerState {
     pub theme: String,
     pub close_behavior: String,
     pub accent_color: String,
+    pub font_family: Option<String>,
     pub playlists: Vec<Playlist>,
     pub favorite_track_ids: Vec<String>,
     pub active_playlist_id: Option<String>,
@@ -176,6 +177,7 @@ impl PlayerState {
                 "tray".to_string()
             },
             accent_color: normalize_accent(&p.accent_color),
+            font_family: p.font_family,
             playlists,
             favorite_track_ids,
             active_playlist_id,
@@ -225,6 +227,7 @@ impl PlayerState {
             theme: self.theme.clone(),
             close_behavior: self.close_behavior.clone(),
             accent_color: self.accent_color.clone(),
+            font_family: self.font_family.clone(),
             playlists: self.playlists.clone(),
             favorite_track_ids: self.favorite_track_ids.clone(),
             active_playlist_id: self.active_playlist_id.clone(),

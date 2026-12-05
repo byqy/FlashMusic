@@ -162,6 +162,12 @@ pub struct Texts {
     pub eq_rock: &'static str,
     pub eq_jazz: &'static str,
     pub eq_vocal: &'static str,
+    pub font_family: &'static str,
+    pub font_default: &'static str,
+    pub font_choose: &'static str,
+    pub font_modal_title: &'static str,
+    pub font_search_placeholder: &'static str,
+    pub font_hint: &'static str,
 }
 
 impl Texts {
@@ -336,6 +342,12 @@ pub const ZH: Texts = Texts {
     eq_rock: "摇滚",
     eq_jazz: "爵士",
     eq_vocal: "人声",
+    font_family: "字体",
+    font_default: "默认（微软雅黑）",
+    font_choose: "选择字体",
+    font_modal_title: "选择系统字体",
+    font_search_placeholder: "搜索字体（支持拼音/首字母）...",
+    font_hint: "选择 Windows 已安装字体，实时作用于全软件界面与桌面歌词",
 };
 
 pub const EN: Texts = Texts {
@@ -466,6 +478,12 @@ pub const EN: Texts = Texts {
     eq_rock: "Rock",
     eq_jazz: "Jazz",
     eq_vocal: "Vocal",
+    font_family: "Font",
+    font_default: "Default (Microsoft YaHei)",
+    font_choose: "Choose",
+    font_modal_title: "Choose System Font",
+    font_search_placeholder: "Search fonts (pinyin/initials)...",
+    font_hint: "Applies immediately to the entire UI and desktop lyrics",
 };
 
 pub const RU: Texts = Texts {
@@ -596,6 +614,12 @@ pub const RU: Texts = Texts {
     eq_rock: "Рок",
     eq_jazz: "Джаз",
     eq_vocal: "Вокал",
+    font_family: "Шрифт",
+    font_default: "По умолчанию (Microsoft YaHei)",
+    font_choose: "Выбрать",
+    font_modal_title: "Выбор системного шрифта",
+    font_search_placeholder: "Поиск шрифтов...",
+    font_hint: "Сразу применяется ко всему интерфейсу и тексту на рабочем столе",
 };
 
 pub fn texts(lang: ResolvedLang) -> &'static Texts {

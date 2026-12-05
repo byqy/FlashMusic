@@ -6,7 +6,8 @@ use iced::event;
 use iced::mouse;
 use iced::touch;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Gradient, Path};
-use iced::widget::{button, column, container, mouse_area, row, text, tooltip, Space};
+use iced::widget::text::Wrapping;
+use iced::widget::{button, column, container, mouse_area, row, tooltip, Space};
 use iced::{
     Alignment, Background, Border, Color, Element, Font, Length, Padding, Point, Rectangle,
     Renderer, Shadow, Size, Theme,
@@ -14,7 +15,7 @@ use iced::{
 
 use crate::i18n::Texts;
 use crate::ui::icons::{icon_svg, IconKind};
-use crate::ui::theme::{font_semibold, with_alpha, UiPalette};
+use crate::ui::theme::{font_semibold, ui_text as text, with_alpha, UiPalette};
 use crate::ui::widgets::app_tooltip;
 use crate::utils::playback::{format_time, PlayMode};
 
@@ -324,7 +325,7 @@ pub fn view<'a, M: Clone + 'a>(
             } else {
                 p.text_tertiary
             })
-            .wrapping(text::Wrapping::None),
+            .wrapping(Wrapping::None),
     )
     .width(Length::Fill)
     .padding(Padding {

@@ -105,6 +105,117 @@ pub fn system_taskbar_is_dark() -> bool {
     }
 }
 
+#[cfg(target_os = "windows")]
+mod ime_hook {
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    use tokio::sync::mpsc::UnboundedSender;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::Input::Ime::{
+        ImmAssociateContextEx, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext,
+        GCS_RESULTSTR, HIMC, IACE_DEFAULT,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, GetWindowLongPtrW, SetWindowLongPtrW, GWLP_WNDPROC, WM_IME_COMPOSITION,
+        WNDPROC,
+    };
+
+    static HOOKED_HWND: AtomicIsize = AtomicIsize::new(0);
+    static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+    static IME_TX: OnceLock<Mutex<Option<UnboundedSender<String>>>> = OnceLock::new();
+
+    pub fn set_sender(tx: UnboundedSender<String>) {
+        let cell = IME_TX.get_or_init(|| Mutex::new(None));
+        if let Ok(mut g) = cell.lock() {
+            *g = Some(tx);
+        }
+    }
+
+    pub fn install(hwnd_raw: isize) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        unsafe {
+            let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+            let _ = ImmAssociateContextEx(hwnd, HIMC::default(), IACE_DEFAULT);
+
+            if HOOKED_HWND.load(Ordering::SeqCst) == hwnd_raw {
+                return;
+            }
+            let prev = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+            if prev != 0 && prev != ime_wndproc as *const () as isize {
+                ORIG_WNDPROC.store(prev, Ordering::SeqCst);
+                HOOKED_HWND.store(hwnd_raw, Ordering::SeqCst);
+                SetWindowLongPtrW(hwnd, GWLP_WNDPROC, ime_wndproc as *const () as isize);
+            }
+        }
+    }
+
+    unsafe extern "system" fn ime_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_IME_COMPOSITION && (lparam.0 as u32 & GCS_RESULTSTR.0) != 0 {
+            let himc = ImmGetContext(hwnd);
+            if !himc.is_invalid() {
+                let byte_len = ImmGetCompositionStringW(himc, GCS_RESULTSTR, None, 0);
+                if byte_len > 0 {
+                    let u16_len = (byte_len as usize) / 2;
+                    let mut buf = vec![0u16; u16_len];
+                    let copied = ImmGetCompositionStringW(
+                        himc,
+                        GCS_RESULTSTR,
+                        Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                        byte_len as u32,
+                    );
+                    if copied > 0 {
+                        let actual_u16 = (copied as usize / 2).min(buf.len());
+                        let text = String::from_utf16_lossy(&buf[..actual_u16]);
+                        if !text.is_empty() {
+                            if let Some(cell) = IME_TX.get() {
+                                if let Ok(g) = cell.lock() {
+                                    if let Some(tx) = g.as_ref() {
+                                        let _ = tx.send(text);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = ImmReleaseContext(hwnd, himc);
+            }
+        }
+        let orig = ORIG_WNDPROC.load(Ordering::SeqCst);
+        if orig != 0 {
+            let proc_fn: WNDPROC = Some(std::mem::transmute::<
+                isize,
+                unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+            >(orig));
+            CallWindowProcW(proc_fn, hwnd, msg, wparam, lparam)
+        } else {
+            LRESULT(0)
+        }
+    }
+}
+
+/// 注册 IME 上屏文本接收通道（供 Iced 实时接收中文/日文/韩文输入法上屏结果）
+pub fn register_ime_sender(tx: tokio::sync::mpsc::UnboundedSender<String>) {
+    #[cfg(target_os = "windows")]
+    ime_hook::set_sender(tx);
+    #[cfg(not(target_os = "windows"))]
+    let _ = tx;
+}
+
+/// 为主窗口恢复 Windows 默认输入法上下文并挂接 WM_IME_COMPOSITION 上屏捕获
+pub fn enable_window_ime(hwnd_raw: isize) {
+    #[cfg(target_os = "windows")]
+    ime_hook::install(hwnd_raw);
+    #[cfg(not(target_os = "windows"))]
+    let _ = hwnd_raw;
+}
+
 /// 为无边框窗口启用 Windows 11 系统圆角（Win10 上自动静默忽略）
 pub fn apply_win11_rounded_corners(hwnd_raw: isize) {
     #[cfg(target_os = "windows")]

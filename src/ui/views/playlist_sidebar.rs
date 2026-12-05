@@ -1,13 +1,14 @@
 //! 歌单侧栏视图（全部歌曲、收藏虚拟视图、用户歌单、内联新建/重命名、删除 6 秒撤销）
 
-use iced::widget::{button, column, container, mouse_area, row, text, text_input, tooltip, Space};
-use iced::{Alignment, Background, Border, Element, Font, Length, Padding, Shadow, Theme};
+use iced::widget::text::Wrapping;
+use iced::widget::{button, column, container, mouse_area, row, text_input, tooltip, Space};
+use iced::{Alignment, Background, Border, Element, Length, Padding, Shadow, Theme};
 
 use crate::i18n::Texts;
 use crate::models::Playlist;
 use crate::state::DeletedPlaylistRecord;
 use crate::ui::icons::{icon_svg, IconKind};
-use crate::ui::theme::{with_alpha, UiPalette};
+use crate::ui::theme::{font_regular, ui_text as text, with_alpha, UiPalette};
 use crate::ui::widgets::{
     app_tooltip, auto_hide_scroll, gradient_text, inline_confirm, marquee_text_styled,
     nav_item_button, playing_bars, touch_scroll,
@@ -203,7 +204,7 @@ pub fn view<'a, M: Clone + 'a>(
                 text(undo_msg)
                     .size(11)
                     .color(p.text_secondary)
-                    .wrapping(text::Wrapping::None)
+                    .wrapping(Wrapping::None)
                     .width(Length::Fill),
                 undo_btn,
             ]
@@ -327,7 +328,7 @@ fn fixed_side_item<'a, M: Clone + 'a>(
             12.0,
             p.brand_from,
             p.brand_to,
-            Font::with_name("Microsoft YaHei"),
+            font_regular(),
         ))
         .width(Length::Fill)
         .align_y(Alignment::Center)
@@ -335,8 +336,9 @@ fn fixed_side_item<'a, M: Clone + 'a>(
     } else {
         text(label)
             .size(12)
+            .font(font_regular())
             .color(fg)
-            .wrapping(text::Wrapping::None)
+            .wrapping(Wrapping::None)
             .width(Length::Fill)
             .into()
     };

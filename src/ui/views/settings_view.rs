@@ -6,8 +6,9 @@ use iced::touch;
 use iced::widget::canvas::{
     self, Canvas, Frame, Geometry, Gradient, Path, Stroke, Text as CanvasText,
 };
+use iced::widget::text::Wrapping;
 use iced::widget::{
-    button, column, container, mouse_area, row, slider, stack, text, text_input, tooltip, Space,
+    button, column, container, mouse_area, row, slider, stack, text_input, tooltip, Space,
 };
 use iced::{
     Alignment, Background, Border, Color, Element, Font, Length, Padding, Point, Rectangle,
@@ -17,8 +18,11 @@ use iced::{
 use crate::i18n::Texts;
 use crate::models::EqSettings;
 use crate::services::default_apps::DefaultAppStatus;
+use crate::services::fonts::SystemFontItem;
 use crate::ui::icons::{icon_svg, IconKind};
-use crate::ui::theme::{font_semibold, hex_to_color, scale_alpha, with_alpha, UiPalette};
+use crate::ui::theme::{
+    font_regular, font_semibold, hex_to_color, scale_alpha, ui_text as text, with_alpha, UiPalette,
+};
 use crate::ui::widgets::{
     app_tooltip, auto_hide_scroll, gradient_text, inline_confirm, nav_item_button, touch_scroll,
 };
@@ -26,6 +30,7 @@ use crate::utils::accent::ACCENT_PRESETS;
 use crate::utils::equalizer::{
     gain_to_percent, percent_to_gain, BAND_FREQUENCIES, BUILTIN_PRESETS, MAX_CUSTOM_PRESETS,
 };
+use crate::utils::search::matches_title;
 
 fn format_band_label(freq: u32) -> String {
     if freq >= 1000 {
@@ -59,12 +64,20 @@ pub fn eq_preset_input_id() -> text_input::Id {
     text_input::Id::new("settings-eq-preset-input")
 }
 
+pub fn font_search_input_id() -> text_input::Id {
+    text_input::Id::new("settings-font-search-input")
+}
+
 /// 设置页视图参数
 pub struct SettingsViewProps<'a> {
     pub palette: UiPalette,
     pub texts: &'a Texts,
     pub active_tab: SettingsTab,
     pub theme: &'a str,
+    pub system_fonts: &'a [SystemFontItem],
+    pub font_family: Option<&'a str>,
+    pub font_picker_open: bool,
+    pub font_search: &'a str,
     pub accent_color: &'a str,
     pub color_picker_open: bool,
     pub color_picker_hsv: (f32, f32, f32),
@@ -95,6 +108,10 @@ pub struct SettingsViewCallbacks<M> {
     pub on_back: M,
     pub on_select_tab: fn(SettingsTab) -> M,
     pub on_set_theme: fn(&'static str) -> M,
+    pub on_select_font: fn(Option<String>) -> M,
+    pub on_open_font_picker: M,
+    pub on_close_font_picker: M,
+    pub on_font_search_input: fn(String) -> M,
     pub on_set_accent: fn(String) -> M,
     pub on_pick_custom_accent: M,
     pub on_color_sv_change: fn(f32, f32, bool) -> M,
@@ -842,13 +859,7 @@ pub fn view<'a, M: Clone + 'a>(
     for (tab, label) in nav_items {
         let active = props.active_tab == tab;
         let tab_label: Element<'a, M> = if active {
-            gradient_text(
-                label,
-                12.0,
-                p.brand_from,
-                p.brand_to,
-                Font::with_name("Microsoft YaHei"),
-            )
+            gradient_text(label, 12.0, p.brand_from, p.brand_to, font_regular())
         } else {
             text(label).size(12).color(p.text_secondary).into()
         };
@@ -901,7 +912,8 @@ pub fn view<'a, M: Clone + 'a>(
         .on_scroll(move |_| on_scroll_msg.clone()),
         props.eq_dragging_band.is_none()
             && !props.color_picker_dragging_sv
-            && !props.color_picker_dragging_hue,
+            && !props.color_picker_dragging_hue
+            && !props.font_picker_open,
     );
 
     let body = row![left_nav, nav_divider, right_scroll]
@@ -1080,8 +1092,167 @@ pub fn view<'a, M: Clone + 'a>(
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
+    } else if props.font_picker_open {
+        let close_btn = button(
+            container(icon_svg(IconKind::Cross, 14.0, p.text_secondary))
+                .width(24.0)
+                .height(24.0)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .padding(0)
+        .style(move |_theme: &Theme, status: button::Status| {
+            let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: if h {
+                    Some(Background::Color(p.hover))
+                } else {
+                    None
+                },
+                text_color: if h { p.text_primary } else { p.text_secondary },
+                border: Border {
+                    radius: 5.0.into(),
+                    ..Default::default()
+                },
+                shadow: Shadow::default(),
+            }
+        })
+        .on_press(cb.on_close_font_picker.clone());
+
+        let modal_header = row![
+            text(t.font_modal_title)
+                .size(13)
+                .font(font_semibold())
+                .color(p.text_primary)
+                .width(Length::Fill),
+            close_btn,
+        ]
+        .align_y(Alignment::Center);
+
+        let search_input = text_input(t.font_search_placeholder, props.font_search)
+            .id(font_search_input_id())
+            .on_input(cb.on_font_search_input)
+            .size(12)
+            .padding([7, 10])
+            .width(Length::Fill)
+            .style(move |_theme: &Theme, status: text_input::Status| {
+                let focused = matches!(status, text_input::Status::Focused);
+                text_input::Style {
+                    background: Background::Color(p.bg_primary),
+                    border: Border {
+                        color: if focused { p.accent } else { p.border },
+                        width: 1.0,
+                        radius: 6.0.into(),
+                    },
+                    icon: p.text_tertiary,
+                    placeholder: p.text_tertiary,
+                    value: p.text_primary,
+                    selection: p.accent_soft,
+                }
+            });
+
+        let fq = props.font_search.trim();
+        let mut font_list = column![].spacing(3).width(Length::Fill);
+        if fq.is_empty()
+            || matches_title(t.font_default, fq)
+            || matches_title("微软雅黑 Microsoft YaHei", fq)
+        {
+            let is_default = props.font_family.is_none();
+            font_list = font_list.push(font_option_row(
+                p,
+                t.font_default.to_string(),
+                is_default,
+                (cb.on_select_font)(None),
+            ));
+        }
+        for item in props.system_fonts {
+            let label = item.label();
+            if !fq.is_empty()
+                && !matches_title(&label, fq)
+                && !matches_title(&item.display, fq)
+                && !matches_title(&item.family, fq)
+            {
+                continue;
+            }
+            let selected = props
+                .font_family
+                .is_some_and(|cur| cur.eq_ignore_ascii_case(&item.family));
+            font_list = font_list.push(font_option_row(
+                p,
+                label,
+                selected,
+                (cb.on_select_font)(Some(item.family.clone())),
+            ));
+        }
+
+        let font_scroll = container(
+            auto_hide_scroll(
+                p,
+                container(font_list).padding(4).width(Length::Fill),
+                true,
+                4.0,
+            )
+            .height(Length::Fixed(280.0)),
+        )
+        .width(Length::Fill)
+        .style(move |_theme: &Theme| container::Style {
+            background: Some(Background::Color(p.bg_primary)),
+            border: Border {
+                color: p.border,
+                width: 1.0,
+                radius: 7.0.into(),
+            },
+            ..Default::default()
+        });
+
+        let font_card = container(
+            column![
+                modal_header,
+                search_input,
+                font_scroll,
+                text(t.font_hint).size(11).color(p.text_tertiary),
+            ]
+            .spacing(10),
+        )
+        .width(Length::Fixed(400.0))
+        .padding(14)
+        .style(move |_theme: &Theme| container::Style {
+            background: Some(Background::Color(p.bg_elevated)),
+            border: Border {
+                color: p.border,
+                width: 1.0,
+                radius: 12.0.into(),
+            },
+            ..Default::default()
+        });
+
+        let backdrop = mouse_area(
+            container(Space::new(Length::Fill, Length::Fill))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(|_theme: &Theme| container::Style {
+                    background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.28))),
+                    ..Default::default()
+                }),
+        )
+        .on_press(cb.on_close_font_picker);
+
+        let centered_modal = container(font_card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center);
+
+        stack![base_page, backdrop, centered_modal]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     } else {
-        base_page
+        // 始终保持顶层为 stack!，避免打开/关闭弹窗时切换根组件类型导致设置页滚动位置重置到顶部
+        stack![base_page]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     }
 }
 
@@ -1254,6 +1425,49 @@ fn view_general<'a, M: Clone + 'a>(
         .on_press((cb.on_set_accent)("default".to_string()));
     color_row = color_row.push(reset_btn);
 
+    // 3.5 当前字体紧凑卡片（点击弹出系统字体选择弹窗）
+    let current_font_label = props
+        .font_family
+        .map(|cur| {
+            props
+                .system_fonts
+                .iter()
+                .find(|f| f.family.eq_ignore_ascii_case(cur))
+                .map(|f| f.label())
+                .unwrap_or_else(|| cur.to_string())
+        })
+        .unwrap_or_else(|| t.font_default.to_string());
+
+    let font_card = button(
+        row![
+            text(current_font_label)
+                .size(12)
+                .font(font_regular())
+                .color(p.text_primary)
+                .wrapping(Wrapping::None)
+                .width(Length::Fill),
+            text(t.font_choose).size(11).color(p.accent),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fixed(320.0))
+    .padding([10, 12])
+    .style(move |_theme: &Theme, status: button::Status| {
+        let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: Some(Background::Color(if h { p.hover } else { p.bg_secondary })),
+            text_color: p.text_primary,
+            border: Border {
+                color: if h { p.accent } else { p.border },
+                width: 1.0,
+                radius: 7.0.into(),
+            },
+            shadow: Shadow::default(),
+        }
+    })
+    .on_press(cb.on_open_font_picker.clone());
+
     // 4. 关闭窗口行为（最小化到托盘在前，直接退出在后）
     let close_cards = column![
         radio_card(
@@ -1332,6 +1546,8 @@ fn view_general<'a, M: Clone + 'a>(
         section_title(p, t.accent_color),
         color_row,
         text(t.accent_hint).size(11).color(p.text_tertiary),
+        section_title(p, t.font_family),
+        font_card,
         section_title(p, t.close_behavior),
         close_cards,
         section_title(p, t.desktop_lyrics),
@@ -1865,6 +2081,47 @@ fn section_title<'a, M: 'a>(p: UiPalette, label: &'a str) -> Element<'a, M> {
         .into()
 }
 
+fn font_option_row<'a, M: Clone + 'a>(
+    p: UiPalette,
+    label: String,
+    selected: bool,
+    on_press: M,
+) -> Element<'a, M> {
+    let mut r = row![text(label)
+        .size(12)
+        .font(font_regular())
+        .color(if selected { p.accent } else { p.text_primary })
+        .wrapping(Wrapping::None)
+        .width(Length::Fill),]
+    .align_y(Alignment::Center);
+    if selected {
+        r = r.push(icon_svg(IconKind::Check, 13.0, p.accent));
+    }
+    button(r)
+        .width(Length::Fill)
+        .padding([6, 10])
+        .style(move |_theme: &Theme, status: button::Status| {
+            let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: if selected {
+                    Some(Background::Color(p.accent_soft))
+                } else if h {
+                    Some(Background::Color(p.hover))
+                } else {
+                    None
+                },
+                text_color: if selected { p.accent } else { p.text_primary },
+                border: Border {
+                    radius: 5.0.into(),
+                    ..Default::default()
+                },
+                shadow: Shadow::default(),
+            }
+        })
+        .on_press(on_press)
+        .into()
+}
+
 fn radio_card<'a, M: Clone + 'a>(
     p: UiPalette,
     label: &'a str,
@@ -1877,7 +2134,7 @@ fn radio_card<'a, M: Clone + 'a>(
             12.0,
             p.brand_from,
             p.brand_to,
-            Font::with_name("Microsoft YaHei"),
+            font_regular(),
         ))
         .width(Length::Fill)
         .align_y(Alignment::Center)
@@ -2008,7 +2265,7 @@ fn folder_row<'a, M: Clone + 'a>(
             text(folder.to_string())
                 .size(12)
                 .color(p.text_primary)
-                .wrapping(text::Wrapping::None)
+                .wrapping(Wrapping::None)
                 .width(Length::Fill),
             del_btn,
         ]

@@ -19,6 +19,7 @@ use crate::audio::AudioEngine;
 use crate::i18n::{resolve_language, texts, Texts};
 use crate::services::default_apps::{self, DefaultAppStatus};
 use crate::services::file_ops::{self, RenameError};
+use crate::services::fonts::{self, SystemFontItem};
 use crate::services::scanner;
 use crate::state::{PlayerState, SideContent};
 use crate::storage;
@@ -29,7 +30,9 @@ use crate::ui::views::player_controls;
 use crate::ui::views::playlist_sidebar::{
     self, create_playlist_input_id, rename_playlist_input_id,
 };
-use crate::ui::views::settings_view::{self, eq_preset_input_id, SettingsTab};
+use crate::ui::views::settings_view::{
+    self, eq_preset_input_id, font_search_input_id, SettingsTab,
+};
 use crate::ui::views::song_list::{
     self, menu_create_playlist_input_id, rename_track_input_id, song_list_scroll_id, ROW_HEIGHT,
 };
@@ -494,6 +497,14 @@ pub enum Message {
     SettingsSetTheme(&'static str),
     /// 设置页：设置主题色
     SettingsSetAccent(String),
+    /// 设置页：选择系统已安装字体（None 恢复默认微软雅黑）
+    SettingsSelectFont(Option<String>),
+    /// 设置页：打开系统字体选择弹窗
+    SettingsOpenFontPicker,
+    /// 设置页：关闭系统字体选择弹窗
+    SettingsCloseFontPicker,
+    /// 设置页：系统字体搜索输入
+    SettingsFontSearchInput(String),
     /// 设置页：展开/收起应用内现代 HSV 取色板
     SettingsPickCustomAccent,
     /// 设置页：HSV 取色板饱和度/明度变化（s, v, dragging）
@@ -564,6 +575,8 @@ pub enum Message {
     SettingsScrolled,
     /// 全局键盘按键事件
     KeyPressed(Key, Modifiers),
+    /// Windows 输入法上屏文本（补偿 iced 0.13 未处理 winit WindowEvent::Ime::Commit）
+    ImeCommit(String),
     /// 动画帧心跳（仅在播放中或面板/搜索框动画期运行）
     AnimationTick(Instant),
     /// 系统主题/状态低频同步心跳
@@ -597,6 +610,12 @@ pub struct App {
     pub last_titlebar_press: Option<Instant>,
     pub show_settings: bool,
     pub settings_tab: SettingsTab,
+    /// 已枚举的系统已安装字体列表
+    pub system_fonts: Vec<SystemFontItem>,
+    /// 字体选择弹窗是否打开
+    pub font_picker_open: bool,
+    /// 设置页字体搜索关键词
+    pub font_search: String,
     pub color_picker_open: bool,
     pub color_picker_original_accent: Option<String>,
     pub color_picker_hsv: (f32, f32, f32),
@@ -683,6 +702,8 @@ impl App {
 
         let system_dark = win::system_uses_dark_theme();
         let taskbar_is_dark = win::system_taskbar_is_dark();
+        let system_fonts = fonts::list_system_fonts();
+        crate::ui::theme::set_active_font(state.font_family.as_deref());
         let palette = UiPalette::resolve(&state.theme, system_dark, &state.accent_color);
         let app_texts = texts(resolve_language(&state.language));
 
@@ -736,6 +757,9 @@ impl App {
             last_titlebar_press: None,
             show_settings: false,
             settings_tab: SettingsTab::General,
+            system_fonts,
+            font_picker_open: false,
+            font_search: String::new(),
             color_picker_open: false,
             color_picker_original_accent: None,
             color_picker_hsv: (258.0, 0.62, 0.96),
@@ -907,6 +931,7 @@ impl App {
             line_duration_ms,
             is_playing: is_playing_now,
             font_size: self.state.desktop_lyrics_font_size,
+            font_family: crate::ui::theme::active_font_name().to_string(),
             is_dark: self.palette.is_dark,
             brand_from_rgb: (
                 (cf.r * 255.0).round() as u8,
@@ -933,6 +958,7 @@ impl App {
                         && prev.next_text == snap.next_text
                         && prev.line_duration_ms == snap.line_duration_ms
                         && prev.font_size == snap.font_size
+                        && prev.font_family == snap.font_family
                         && prev.is_dark == snap.is_dark
                         && prev.brand_from_rgb == snap.brand_from_rgb
                         && prev.brand_to_rgb == snap.brand_to_rgb
@@ -1263,6 +1289,7 @@ impl App {
                         RawWindowHandle::Win32(win32) => {
                             let hwnd = win32.hwnd.get();
                             win::apply_win11_rounded_corners(hwnd);
+                            win::enable_window_ime(hwnd);
                             Some(hwnd)
                         }
                         _ => None,
@@ -1297,6 +1324,7 @@ impl App {
                             let hwnd = win32.hwnd.get();
                             tray::apply_tool_window_style(hwnd);
                             win::apply_win11_rounded_corners(hwnd);
+                            win::enable_window_ime(hwnd);
                         }
                     })
                     .discard(),
@@ -2299,6 +2327,29 @@ impl App {
                 let _ = storage::save_state(&self.state.to_persisted());
                 Task::none()
             }
+            Message::SettingsSelectFont(family) => {
+                let normalized = family.map(|s| s.trim().to_string()).filter(|s| {
+                    !s.is_empty() && !s.eq_ignore_ascii_case(crate::ui::theme::DEFAULT_FONT_FAMILY)
+                });
+                self.state.font_family = normalized;
+                crate::ui::theme::set_active_font(self.state.font_family.as_deref());
+                self.push_desktop_lyrics_snapshot();
+                let _ = storage::save_state(&self.state.to_persisted());
+                Task::none()
+            }
+            Message::SettingsOpenFontPicker => {
+                self.font_picker_open = true;
+                self.font_search.clear();
+                text_input::focus(font_search_input_id())
+            }
+            Message::SettingsCloseFontPicker => {
+                self.font_picker_open = false;
+                Task::none()
+            }
+            Message::SettingsFontSearchInput(q) => {
+                self.font_search = q;
+                Task::none()
+            }
             Message::SettingsSetAccent(hex) => {
                 self.color_picker_open = false;
                 self.color_picker_original_accent = None;
@@ -2720,6 +2771,39 @@ impl App {
                 self.settings_last_scroll = Some(Instant::now());
                 Task::none()
             }
+            Message::ImeCommit(committed) => {
+                if committed.is_empty() {
+                    return Task::none();
+                }
+                if self.font_picker_open {
+                    self.font_search.push_str(&committed);
+                    return text_input::move_cursor_to_end(font_search_input_id());
+                } else if self.eq_saving_preset {
+                    self.eq_preset_name.push_str(&committed);
+                    self.eq_preset_error = None;
+                    return text_input::move_cursor_to_end(eq_preset_input_id());
+                } else if self.renaming_track_id.is_some() {
+                    self.renaming_track_text.push_str(&committed);
+                    self.renaming_track_error = None;
+                    return text_input::move_cursor_to_end(rename_track_input_id());
+                } else if self.creating_playlist {
+                    self.creating_playlist_name.push_str(&committed);
+                    self.creating_playlist_error = None;
+                    return text_input::move_cursor_to_end(create_playlist_input_id());
+                } else if self.editing_playlist_id.is_some() {
+                    self.editing_playlist_name.push_str(&committed);
+                    self.editing_playlist_error = None;
+                    return text_input::move_cursor_to_end(rename_playlist_input_id());
+                } else if self.menu_creating {
+                    self.menu_create_name.push_str(&committed);
+                    self.menu_create_error = None;
+                    return text_input::move_cursor_to_end(menu_create_playlist_input_id());
+                } else if self.search_focused && !self.show_settings {
+                    self.state.search_query.push_str(&committed);
+                    return text_input::move_cursor_to_end(search_input_id());
+                }
+                Task::none()
+            }
             Message::KeyPressed(key, modifiers) => {
                 // 屏蔽系统上下文菜单键与 Shift+F10
                 if key == Key::Named(Named::ContextMenu)
@@ -2754,6 +2838,8 @@ impl App {
                         return self.update(Message::SidebarCancelCreate);
                     } else if self.color_picker_open {
                         return self.update(Message::SettingsColorPickerCancel);
+                    } else if self.font_picker_open {
+                        return self.update(Message::SettingsCloseFontPicker);
                     } else if self.show_settings {
                         self.show_settings = false;
                     } else if self.search_focused || self.search_expanded {
@@ -3585,6 +3671,10 @@ impl App {
                 texts: self.texts,
                 active_tab: self.settings_tab,
                 theme: &self.state.theme,
+                system_fonts: &self.system_fonts,
+                font_family: self.state.font_family.as_deref(),
+                font_picker_open: self.font_picker_open,
+                font_search: &self.font_search,
                 accent_color: &self.state.accent_color,
                 color_picker_open: self.color_picker_open,
                 color_picker_hsv: self.color_picker_hsv,
@@ -3613,6 +3703,10 @@ impl App {
                 on_back: Message::SettingsBack,
                 on_select_tab: Message::SettingsSelectTab,
                 on_set_theme: Message::SettingsSetTheme,
+                on_select_font: Message::SettingsSelectFont,
+                on_open_font_picker: Message::SettingsOpenFontPicker,
+                on_close_font_picker: Message::SettingsCloseFontPicker,
+                on_font_search_input: Message::SettingsFontSearchInput,
                 on_set_accent: Message::SettingsSetAccent,
                 on_pick_custom_accent: Message::SettingsPickCustomAccent,
                 on_color_sv_change: Message::SettingsColorSvChanged,
@@ -3690,6 +3784,7 @@ impl App {
             }),
             iced::time::every(Duration::from_millis(160)).map(Message::BackgroundEventsTick),
             iced::time::every(Duration::from_secs(2)).map(Message::SystemPollTick),
+            Subscription::run(ime_commit_stream),
         ];
         // 仅在拖拽歌曲排序时订阅全局鼠标移动，避免平时每像素移动触发全树重绘！
         if self.dragging_track_id.is_some() {
@@ -3751,6 +3846,16 @@ fn drag_autoscroll_delta(pointer_y: f32, list_top: f32, list_bottom: f32) -> f32
     } else {
         0.0
     }
+}
+
+fn ime_commit_stream() -> impl iced::futures::Stream<Item = Message> {
+    iced::stream::channel(32, |mut output| async move {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        win::register_ime_sender(tx);
+        while let Some(text) = rx.recv().await {
+            let _ = iced::futures::SinkExt::send(&mut output, Message::ImeCommit(text)).await;
+        }
+    })
 }
 
 #[cfg(test)]

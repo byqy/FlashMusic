@@ -2,7 +2,7 @@
 
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Gradient, Path};
-use iced::widget::{button, container, mouse_area, row, text, text_input, tooltip, Space};
+use iced::widget::{button, container, mouse_area, row, text_input, tooltip, Space};
 use iced::{
     Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Renderer, Shadow,
     Size, Theme,
@@ -10,7 +10,7 @@ use iced::{
 
 use crate::i18n::Texts;
 use crate::ui::icons::{icon_svg, IconKind};
-use crate::ui::theme::{font_semibold, with_alpha, UiPalette};
+use crate::ui::theme::{font_semibold, ui_text as text, with_alpha, UiPalette};
 use crate::ui::widgets::app_tooltip;
 
 /// 搜索输入框全局唯一 ID（用于 Ctrl+F 与清空后重新聚焦）

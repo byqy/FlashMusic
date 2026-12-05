@@ -3,6 +3,8 @@
 //! FlashMusic 主程序入口（Iced 0.13.1 守护进程模式）
 
 use flash_music::services::single_instance::{self, InstanceAcquireResult};
+use flash_music::storage;
+use flash_music::ui::theme;
 use flash_music::ui::App;
 use flash_music::win;
 
@@ -17,11 +19,14 @@ pub fn main() -> iced::Result {
     // 2. 主线程初始化 COM STA（供 ITaskbarList3 与 rfd 原生对话框复用）
     win::init_com_sta();
 
-    // 3. 加载 Windows 系统内置字体并启动 Iced 守护进程
+    // 3. 读取持久化自定义字体并启动 Iced 守护进程
+    let initial_font = storage::load_state().font_family;
+    theme::set_active_font(initial_font.as_deref());
+
     let mut daemon = iced::daemon("FlashMusic", App::update, App::view)
         .subscription(App::subscription)
         .theme(App::theme)
-        .default_font(iced::Font::with_name("Microsoft YaHei"));
+        .default_font(theme::font_regular());
 
     for font_bytes in win::load_windows_system_fonts() {
         daemon = daemon.font(font_bytes);

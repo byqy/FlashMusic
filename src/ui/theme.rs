@@ -158,12 +158,79 @@ pub fn scale_alpha(color: Color, factor: f32) -> Color {
     }
 }
 
-/// 全局中英俄粗体字（msyhbd.ttc 为 Bold，避免请求 Semibold 回退至无中文的 Segoe UI）
-pub fn font_semibold() -> iced::Font {
-    iced::Font {
-        weight: iced::font::Weight::Bold,
-        ..iced::Font::with_name("Microsoft YaHei")
+/// 默认主界面与桌面歌词字体族名
+pub const DEFAULT_FONT_FAMILY: &str = "Microsoft YaHei";
+
+fn active_font_lock() -> &'static std::sync::RwLock<(&'static str, bool)> {
+    static ACTIVE: std::sync::OnceLock<std::sync::RwLock<(&'static str, bool)>> =
+        std::sync::OnceLock::new();
+    ACTIVE.get_or_init(|| std::sync::RwLock::new((DEFAULT_FONT_FAMILY, true)))
+}
+
+fn intern_font_name(name: &str) -> &'static str {
+    static INTERN: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, &'static str>>,
+    > = std::sync::OnceLock::new();
+    let map = INTERN.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock().unwrap();
+    if let Some(&existing) = guard.get(name) {
+        return existing;
     }
+    let leaked: &'static str = Box::leak(name.to_string().into_boxed_str());
+    guard.insert(name.to_string(), leaked);
+    leaked
+}
+
+/// 更新全局活动字体族名（`None` 或空串恢复默认微软雅黑，并自动探测是否具备原生粗体字重）
+pub fn set_active_font(family: Option<&str>) {
+    let target = family
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(DEFAULT_FONT_FAMILY))
+        .map(intern_font_name)
+        .unwrap_or(DEFAULT_FONT_FAMILY);
+    let has_bold = if target == DEFAULT_FONT_FAMILY {
+        true
+    } else {
+        crate::services::fonts::font_has_native_bold(target)
+    };
+    if let Ok(mut w) = active_font_lock().write() {
+        *w = (target, has_bold);
+    }
+}
+
+/// 获取当前活动字体族名
+pub fn active_font_name() -> &'static str {
+    active_font_lock()
+        .read()
+        .map(|g| g.0)
+        .unwrap_or(DEFAULT_FONT_FAMILY)
+}
+
+/// 当前活动字体是否具备原生粗体字重
+pub fn active_font_has_bold() -> bool {
+    active_font_lock().read().map(|g| g.1).unwrap_or(true)
+}
+
+/// 全局常规字体（跟随用户选择的系统字体）
+pub fn font_regular() -> iced::Font {
+    iced::Font::with_name(active_font_name())
+}
+
+/// 全局中英俄粗体字（仅当所选字体自带原生 Bold 字重时使用 Bold，否则安全回退 Normal，防止单字重中文字体回退到无中文的 Segoe UI Bold 出现方框）
+pub fn font_semibold() -> iced::Font {
+    if active_font_has_bold() {
+        iced::Font {
+            weight: iced::font::Weight::Bold,
+            ..font_regular()
+        }
+    } else {
+        font_regular()
+    }
+}
+
+/// 带全局实时字体的文本构造器（保证切换系统字体后设置页、标题栏、控制栏等所有文本即刻刷新）
+pub fn ui_text<'a>(content: impl iced::widget::text::IntoFragment<'a>) -> iced::widget::Text<'a> {
+    iced::widget::text(content).font(font_regular())
 }
 
 /// 构造「平时透明、滚动后显示 2000ms」的滚动条样式闭包

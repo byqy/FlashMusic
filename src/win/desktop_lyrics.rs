@@ -18,6 +18,7 @@ pub struct DesktopLyricsSnapshot {
     /// 当前是否正在播放（暂停时停用本地扫词定时器，零 CPU）
     pub is_playing: bool,
     pub font_size: u32,
+    pub font_family: String,
     pub is_dark: bool,
     pub brand_from_rgb: (u8, u8, u8),
     pub brand_to_rgb: (u8, u8, u8),
@@ -203,6 +204,7 @@ mod imp {
         rt: ID2D1DCRenderTarget,
         dash_style: Option<ID2D1StrokeStyle>,
         cached_font_size: u32,
+        cached_font_family: String,
         fmt_cur: Option<IDWriteTextFormat>,
         fmt_next: Option<IDWriteTextFormat>,
         fmt_idle: Option<IDWriteTextFormat>,
@@ -246,6 +248,7 @@ mod imp {
 
     fn make_text_format(
         dwrite: &IDWriteFactory,
+        font_family: &str,
         size_px: f32,
         semibold: bool,
     ) -> Option<IDWriteTextFormat> {
@@ -255,9 +258,15 @@ mod imp {
             } else {
                 DWRITE_FONT_WEIGHT_NORMAL
             };
+            let family = if font_family.trim().is_empty() {
+                "Microsoft YaHei"
+            } else {
+                font_family.trim()
+            };
+            let family_w = to_wide(family);
             let fmt = dwrite
                 .CreateTextFormat(
-                    w!("Microsoft YaHei"),
+                    windows::core::PCWSTR(family_w.as_ptr()),
                     None,
                     weight,
                     DWRITE_FONT_STYLE_NORMAL,
@@ -276,7 +285,15 @@ mod imp {
     impl WindowCtx {
         fn ensure_text_formats(&mut self) {
             let fs_u32 = self.snapshot.font_size;
-            if self.cached_font_size == fs_u32 && self.fmt_cur.is_some() {
+            let fam = if self.snapshot.font_family.trim().is_empty() {
+                "Microsoft YaHei".to_string()
+            } else {
+                self.snapshot.font_family.trim().to_string()
+            };
+            if self.cached_font_size == fs_u32
+                && self.cached_font_family == fam
+                && self.fmt_cur.is_some()
+            {
                 return;
             }
             let dpi = self.dpi_scale;
@@ -284,10 +301,11 @@ mod imp {
             let font_px = (fs * dpi).round();
             let next_px = (fs * 0.62 * dpi).round();
             let idle_px = (fs * 0.75 * dpi).round();
-            self.fmt_cur = make_text_format(&self.dwrite_factory, font_px, true);
-            self.fmt_next = make_text_format(&self.dwrite_factory, next_px, false);
-            self.fmt_idle = make_text_format(&self.dwrite_factory, idle_px, false);
+            self.fmt_cur = make_text_format(&self.dwrite_factory, &fam, font_px, true);
+            self.fmt_next = make_text_format(&self.dwrite_factory, &fam, next_px, false);
+            self.fmt_idle = make_text_format(&self.dwrite_factory, &fam, idle_px, false);
             self.cached_font_size = fs_u32;
+            self.cached_font_family = fam;
         }
 
         fn sync_sweep_timer(&mut self) {
@@ -392,9 +410,12 @@ mod imp {
                             1.0,
                             self.dash_style.as_ref(),
                         );
-                        if let Some(badge_fmt) =
-                            make_text_format(&self.dwrite_factory, (14.0 * dpi).round(), false)
-                        {
+                        if let Some(badge_fmt) = make_text_format(
+                            &self.dwrite_factory,
+                            "Microsoft YaHei",
+                            (14.0 * dpi).round(),
+                            false,
+                        ) {
                             let badge = to_wide("↔");
                             self.rt.DrawText(
                                 &badge[..badge.len().saturating_sub(1)],
@@ -1171,6 +1192,7 @@ mod imp {
                     line_duration_ms: 5000,
                     is_playing: false,
                     font_size: 24,
+                    font_family: "Microsoft YaHei".to_string(),
                     is_dark: true,
                     brand_from_rgb: (99, 102, 241),
                     brand_to_rgb: (139, 92, 246),
@@ -1185,6 +1207,7 @@ mod imp {
                 rt,
                 dash_style,
                 cached_font_size: 0,
+                cached_font_family: String::new(),
                 fmt_cur: None,
                 fmt_next: None,
                 fmt_idle: None,
@@ -1303,7 +1326,7 @@ mod imp {
                 b: 0.0,
                 a: 0.0,
             }));
-            let fmt = make_text_format(&dwrite_factory, 24.0, true)
+            let fmt = make_text_format(&dwrite_factory, "Microsoft YaHei", 24.0, true)
                 .ok_or_else(|| "make_text_format".to_string())?;
             let brush = rt
                 .CreateSolidColorBrush(

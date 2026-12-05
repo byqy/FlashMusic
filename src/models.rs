@@ -149,6 +149,8 @@ pub struct PersistedState {
     #[serde(default = "default_accent_color")]
     pub accent_color: String,
     #[serde(default)]
+    pub font_family: Option<String>,
+    #[serde(default)]
     pub playlists: Vec<Playlist>,
     #[serde(default)]
     pub favorite_track_ids: Vec<String>,
@@ -186,6 +188,7 @@ impl Default for PersistedState {
             theme: default_theme(),
             close_behavior: default_close_behavior(),
             accent_color: default_accent_color(),
+            font_family: None,
             playlists: Vec::new(),
             favorite_track_ids: Vec::new(),
             active_playlist_id: None,

@@ -5,6 +5,7 @@ use iced::widget::canvas::{self, Canvas, Frame, Geometry, Text as CanvasText};
 use iced::widget::text;
 use iced::{Color, Element, Font, Length, Point, Rectangle, Renderer, Theme};
 
+use crate::ui::theme::font_regular;
 use crate::utils::marquee::marquee_metrics;
 
 /// 估算指定字号下中英文混排单行文本的近似像素宽度
@@ -244,7 +245,7 @@ pub fn marquee_text_styled<'a, M: 'a>(
             color,
             gradient,
             font_size,
-            font: Font::with_name("Microsoft YaHei"),
+            font: font_regular(),
             elapsed_secs,
             animate_marquee: needs_marquee,
         })
@@ -259,6 +260,7 @@ pub fn marquee_text_styled<'a, M: 'a>(
         };
         text(display)
             .size(font_size)
+            .font(font_regular())
             .color(color)
             .wrapping(text::Wrapping::None)
             .width(Length::Fill)

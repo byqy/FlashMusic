@@ -7,9 +7,7 @@ use iced::widget::canvas::{
     self, Canvas, Frame, Geometry, Gradient, Path, Stroke, Text as CanvasText,
 };
 use iced::widget::text::Wrapping;
-use iced::widget::{
-    button, column, container, mouse_area, row, slider, stack, text_input, tooltip, Space,
-};
+use iced::widget::{button, column, container, row, slider, stack, text_input, tooltip, Space};
 use iced::{
     Alignment, Background, Border, Color, Element, Font, Length, Padding, Point, Rectangle,
     Renderer, Shadow, Size, Theme,
@@ -909,6 +907,7 @@ pub fn view<'a, M: Clone + 'a>(
             props.scrollbar_visible,
             8.0,
         )
+        .id(iced::widget::scrollable::Id::new("settings-right-scroll"))
         .on_scroll(move |_| on_scroll_msg.clone()),
         props.eq_dragging_band.is_none()
             && !props.color_picker_dragging_sv
@@ -1071,16 +1070,15 @@ pub fn view<'a, M: Clone + 'a>(
             ..Default::default()
         });
 
-        let backdrop = mouse_area(
-            container(Space::new(Length::Fill, Length::Fill))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .style(|_theme: &Theme| container::Style {
-                    background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.28))),
-                    ..Default::default()
-                }),
-        )
-        .on_press(cb.on_color_picker_cancel);
+        let backdrop = button(Space::new(Length::Fill, Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(0)
+            .style(|_theme: &Theme, _status: button::Status| button::Style {
+                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.28))),
+                ..Default::default()
+            })
+            .on_press(cb.on_color_picker_cancel);
 
         let centered_modal = container(picker_card)
             .width(Length::Fill)
@@ -1185,15 +1183,17 @@ pub fn view<'a, M: Clone + 'a>(
             ));
         }
 
-        let font_scroll = container(
+        let font_scroll = container(touch_scroll(
             auto_hide_scroll(
                 p,
                 container(font_list).padding(4).width(Length::Fill),
                 true,
                 4.0,
             )
+            .id(iced::widget::scrollable::Id::new("settings-font-scroll"))
             .height(Length::Fixed(280.0)),
-        )
+            true,
+        ))
         .width(Length::Fill)
         .style(move |_theme: &Theme| container::Style {
             background: Some(Background::Color(p.bg_primary)),
@@ -1226,16 +1226,15 @@ pub fn view<'a, M: Clone + 'a>(
             ..Default::default()
         });
 
-        let backdrop = mouse_area(
-            container(Space::new(Length::Fill, Length::Fill))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .style(|_theme: &Theme| container::Style {
-                    background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.28))),
-                    ..Default::default()
-                }),
-        )
-        .on_press(cb.on_close_font_picker);
+        let backdrop = button(Space::new(Length::Fill, Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(0)
+            .style(|_theme: &Theme, _status: button::Status| button::Style {
+                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.28))),
+                ..Default::default()
+            })
+            .on_press(cb.on_close_font_picker);
 
         let centered_modal = container(font_card)
             .width(Length::Fill)

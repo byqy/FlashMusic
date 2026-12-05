@@ -1373,6 +1373,12 @@ impl App {
                 Task::none()
             }
             Message::DragWindow => {
+                // 点击顶部栏空白区拖动时，若搜索词为空则收起搜索框
+                self.search_focused = false;
+                if self.state.search_query.is_empty() && self.search_expanded {
+                    self.search_expanded = false;
+                    self.sync_search_target(true);
+                }
                 if let Some(id) = self.main_window {
                     let now = Instant::now();
                     if let Some(prev) = self.last_titlebar_press {
@@ -1448,7 +1454,14 @@ impl App {
             }
             Message::ToggleSettings => {
                 self.show_settings = !self.show_settings;
-                if self.show_settings {
+                self.font_picker_open = false;
+                if !self.show_settings {
+                    self.eq_saving_preset = false;
+                    self.eq_preset_error = None;
+                    if self.color_picker_open {
+                        let _ = self.handle_message(Message::SettingsColorPickerCancel);
+                    }
+                } else {
                     self.settings_tab = SettingsTab::General;
                 }
                 Task::none()
@@ -1880,15 +1893,21 @@ impl App {
                 Task::none()
             }
             Message::GlobalMousePressed(win_id) => {
-                if Some(win_id) == self.main_window
-                    && !self.show_settings
-                    && self.state.search_visible()
-                    && self.search_box_hovered
-                    && !self.search_expanded
-                {
-                    self.search_expanded = true;
-                    self.search_focused = true;
-                    self.sync_search_target(true);
+                if Some(win_id) == self.main_window && !self.show_settings {
+                    if self.state.search_visible() && self.search_box_hovered {
+                        if !self.search_expanded {
+                            self.search_expanded = true;
+                            self.search_focused = true;
+                            self.sync_search_target(true);
+                        }
+                    } else if self.search_focused || self.search_expanded {
+                        // 点击搜索框以外任意区域（含顶部栏、歌曲侧栏、歌曲列表、歌词区、控制栏）即失焦并在无词时收起
+                        self.search_focused = false;
+                        if self.state.search_query.is_empty() && self.search_expanded {
+                            self.search_expanded = false;
+                            self.sync_search_target(true);
+                        }
+                    }
                 }
                 Task::none()
             }
@@ -1929,10 +1948,46 @@ impl App {
                 if Some(win_id) != self.main_window {
                     return Task::none();
                 }
-                if !self.show_settings && self.state.search_visible() && self.search_box_hovered {
-                    self.search_expanded = true;
-                    self.search_focused = true;
-                    self.sync_search_target(true);
+                // 设置页弹窗打开时，触摸非弹窗区域（含遮罩、标题栏或控制栏）立即关闭弹窗
+                if self.show_settings && (self.font_picker_open || self.color_picker_open) {
+                    let body_top = 40.0_f32;
+                    let body_h = (self.window_size.height - 116.0).max(200.0);
+                    let cx = self.window_size.width * 0.5;
+                    let cy = body_top + body_h * 0.5;
+                    let (half_w, half_h) = if self.font_picker_open {
+                        (204.0_f32, 220.0_f32)
+                    } else {
+                        (152.0_f32, 162.0_f32)
+                    };
+                    let outside_modal = (pt.x - cx).abs() > half_w || (pt.y - cy).abs() > half_h;
+                    if outside_modal {
+                        if self.font_picker_open {
+                            self.font_picker_open = false;
+                        }
+                        if self.color_picker_open {
+                            let _ = self.handle_message(Message::SettingsColorPickerCancel);
+                        }
+                        return Task::none();
+                    }
+                }
+                let search_visible = !self.show_settings && self.state.search_visible();
+                let search_cx = self.window_size.width * 0.5;
+                let in_search_box = search_visible
+                    && pt.y <= 42.0
+                    && (pt.x - search_cx).abs() <= self.search_anim.current * 0.5 + 8.0;
+                if in_search_box {
+                    if !self.search_expanded {
+                        self.search_expanded = true;
+                        self.search_focused = true;
+                        self.sync_search_target(true);
+                    }
+                } else if !self.show_settings && (self.search_focused || self.search_expanded) {
+                    // 触摸搜索框以外任意区域（含顶部栏、列表、歌词与控制栏）即失焦并在无词时收起
+                    self.search_focused = false;
+                    if self.state.search_query.is_empty() && self.search_expanded {
+                        self.search_expanded = false;
+                        self.sync_search_target(true);
+                    }
                 }
                 // 仅在主体区边缘或已展开侧栏区域起始触摸时跟踪横滑手势
                 let in_body_y = pt.y >= 40.0 && pt.y <= self.window_size.height - 76.0;
@@ -2249,6 +2304,12 @@ impl App {
                 self.clear_compact_float();
                 self.playlist_menu = None;
                 self.show_settings = self.state.toggle_full_lyrics(self.show_settings);
+                if !self.show_settings {
+                    self.font_picker_open = false;
+                    if self.color_picker_open {
+                        let _ = self.handle_message(Message::SettingsColorPickerCancel);
+                    }
+                }
                 self.sync_panel_targets(true);
                 Task::none()
             }
@@ -2310,6 +2371,10 @@ impl App {
             }
             Message::SettingsSelectTab(tab) => {
                 self.settings_tab = tab;
+                self.font_picker_open = false;
+                if self.color_picker_open {
+                    let _ = self.handle_message(Message::SettingsColorPickerCancel);
+                }
                 if tab == SettingsTab::DefaultApps {
                     self.default_apps_status = default_apps::get_default_app_status();
                 }
@@ -2317,8 +2382,12 @@ impl App {
             }
             Message::SettingsBack => {
                 self.show_settings = false;
+                self.font_picker_open = false;
                 self.eq_saving_preset = false;
                 self.eq_preset_error = None;
+                if self.color_picker_open {
+                    let _ = self.handle_message(Message::SettingsColorPickerCancel);
+                }
                 Task::none()
             }
             Message::SettingsSetTheme(mode) => {
@@ -2338,6 +2407,7 @@ impl App {
                 Task::none()
             }
             Message::SettingsOpenFontPicker => {
+                self.color_picker_open = false;
                 self.font_picker_open = true;
                 self.font_search.clear();
                 text_input::focus(font_search_input_id())
@@ -3009,6 +3079,13 @@ impl App {
                 Task::none()
             }
             Message::BackgroundEventsTick(now) => {
+                if win::take_titlebar_pressed() {
+                    self.search_focused = false;
+                    if self.state.search_query.is_empty() && self.search_expanded {
+                        self.search_expanded = false;
+                        self.sync_search_target(true);
+                    }
+                }
                 let mut tasks = Vec::new();
                 // 托盘常驻（主窗已关闭）播放期间：同步进度、自然播完自动切歌并推送桌面歌词
                 if self.main_window.is_none() && self.state.is_playing {
@@ -3189,6 +3266,50 @@ impl App {
             );
         }
 
+        // 同步搜索框与弹窗状态到原生 WM_NCHITTEST 钩子，保证标题栏鼠标/触摸拖动与双击最大化/还原原生跟手
+        win::sync_titlebar_hit_state(
+            !self.show_settings && self.state.search_visible(),
+            self.search_anim.current,
+            self.show_settings && (self.font_picker_open || self.color_picker_open),
+        );
+        // 同步当前活动输入框的光标坐标到 Win32 IME，使输入法候选框精准显示在光标正下方
+        {
+            use crate::ui::widgets::marquee_text::estimate_text_width_px;
+            let win_w = self.window_size.width;
+            let win_h = self.window_size.height;
+            let (caret_x, caret_y) = if self.show_settings && self.font_picker_open {
+                let body_h = (win_h - 116.0).max(200.0);
+                let cy = 40.0 + body_h * 0.5;
+                let text_w = estimate_text_width_px(&self.font_search, 12.0).min(340.0);
+                (win_w * 0.5 - 200.0 + 24.0 + text_w, cy - 126.0)
+            } else if self.show_settings && self.eq_saving_preset {
+                let text_w = estimate_text_width_px(&self.eq_preset_name, 12.0).min(180.0);
+                (170.0 + text_w, 220.0)
+            } else if !self.show_settings && self.search_focused {
+                let sw = self.search_anim.current;
+                let text_w = estimate_text_width_px(&self.state.search_query, 12.0)
+                    .min((sw - 68.0).max(0.0));
+                (win_w * 0.5 - sw * 0.5 + 32.0 + text_w, 36.0)
+            } else if self.creating_playlist {
+                let text_w = estimate_text_width_px(&self.creating_playlist_name, 12.0).min(170.0);
+                (26.0 + text_w, (win_h - 88.0).max(120.0))
+            } else if self.editing_playlist_id.is_some() {
+                let text_w = estimate_text_width_px(&self.editing_playlist_name, 12.0).min(170.0);
+                (32.0 + text_w, 180.0)
+            } else if self.renaming_track_id.is_some() {
+                let text_w = estimate_text_width_px(&self.renaming_track_text, 13.0).min(300.0);
+                let base_x = if self.state.side_content != SideContent::None {
+                    274.0
+                } else {
+                    28.0
+                };
+                (base_x + text_w, 120.0)
+            } else {
+                (win_w * 0.5 - 80.0, 36.0)
+            };
+            win::set_ime_caret_pos(caret_x, caret_y);
+        }
+
         let titlebar = title_bar::view(
             title_bar::TitleBarProps {
                 palette: p,
@@ -3220,13 +3341,13 @@ impl App {
             },
         );
 
-        let body: Element<'_, Message> = if self.show_settings {
+        let body_clickable: Element<'_, Message> = if self.show_settings {
             self.view_settings_placeholder()
         } else {
-            self.view_five_state_track()
+            mouse_area(self.view_five_state_track())
+                .on_press(Message::BodyBackgroundPressed)
+                .into()
         };
-
-        let body_clickable = mouse_area(body).on_press(Message::BodyBackgroundPressed);
 
         let controls = player_controls::view(
             player_controls::PlayerControlsProps {
@@ -3334,10 +3455,11 @@ impl App {
             ));
         }
 
-        stack(root_layers)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        // 顶层注入触摸实时坐标（enabled = false 仅修正 Windows 触摸屏首次轻触时的过期 cursor，不拦截滚动）
+        crate::ui::widgets::touch_scroll(
+            stack(root_layers).width(Length::Fill).height(Length::Fill),
+            false,
+        )
     }
 
     fn song_list_callbacks(&self) -> song_list::SongListCallbacks<Message> {

@@ -1,5 +1,7 @@
 # FlashMusic
 
+**简体中文** | [English](./README.en.md)
+
 小巧精美的 Windows 原生本地音乐播放器。基于纯 Rust（`iced` + `tiny-skia` + `rodio` + `Win32 Direct2D`）构建，零 WebView 与外部运行时依赖，极致轻量与低内存占用，专注简单的核心功能。
 
 ## 界面预览

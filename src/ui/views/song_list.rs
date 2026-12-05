@@ -133,6 +133,7 @@ pub struct SongListProps<'a, 'b> {
     pub current_track_id: Option<&'a str>,
     pub is_playing: bool,
     pub compact: bool,
+    pub panel_width: f32,
     pub scroll_y: f32,
     pub viewport_h: f32,
     pub scrollbar_visible: bool,
@@ -341,13 +342,35 @@ fn song_row<'a, 'b, M: Clone + 'a>(
         );
     }
 
-    // 歌名区：统一严格单行显示，超出宽度平时省略号截断，鼠标悬停时平滑滚动展示全文
+    // 歌名区：未悬停用轻量单行截断文本（零 Canvas 开销），悬停且超长时启用跑马灯滚动
+    let title_budget = if props.compact {
+        let lead_w = if is_hovered || is_dragging_this || is_current_here {
+            22.0
+        } else {
+            0.0
+        };
+        let right_w = if is_hovered { 74.0 } else { 0.0 };
+        (props.panel_width - 32.0 - 24.0 - lead_w - right_w).max(60.0)
+    } else {
+        let lead_w = if is_hovered || is_dragging_this || is_current_here {
+            22.0
+        } else {
+            0.0
+        };
+        let right_w = if is_hovered || next_anim_progress.is_some() {
+            168.0
+        } else {
+            60.0
+        };
+        (props.panel_width - 32.0 - 48.0 - lead_w - right_w).max(80.0)
+    };
     let title_widget: Element<'a, M> = marquee_text(
         &track.title,
         12.0,
         title_color,
         is_hovered,
         props.marquee_elapsed_secs,
+        title_budget,
     );
 
     let title_click = mouse_area(
@@ -708,6 +731,7 @@ pub fn view_playlist_menu<'a, M: Clone + 'a>(
                 if contains { p.accent } else { p.text_primary },
                 false,
                 0.0,
+                124.0,
             )]
             .spacing(6)
             .align_y(Alignment::Center)

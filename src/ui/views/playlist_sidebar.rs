@@ -370,7 +370,14 @@ fn user_playlist_row<'a, M: Clone + 'a>(
                 .height(14.0)
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center),
-            marquee_text(&pl.name, 12.0, fg, hovered, marquee_elapsed_secs),
+            marquee_text(
+                &pl.name,
+                12.0,
+                fg,
+                hovered,
+                marquee_elapsed_secs,
+                if hovered { 118.0 } else { 155.0 },
+            ),
         ]
         .spacing(7)
         .align_y(Alignment::Center)

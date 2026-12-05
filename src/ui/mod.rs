@@ -399,8 +399,10 @@ pub enum Message {
     CompactFloatHovered(bool),
     /// 六点拖拽手柄按下开始拖拽
     SongDragStart(String),
-    /// 全局鼠标移动（用于拖拽命中目标行计算）
+    /// 全局鼠标移动（用于拖拽命中目标行与搜索框点击检测）
     GlobalCursorMoved(iced::Point),
+    /// 全局鼠标左键按下（捕获 text_input 内部点击以立即展开搜索框）
+    GlobalMousePressed(window::Id),
     /// 全局鼠标左键释放（提交拖拽排序）
     GlobalMouseReleased,
     /// 窗口失焦（取消拖拽、收起浮条；迷你窗失焦启动 320ms 自动关闭）
@@ -589,6 +591,7 @@ pub struct App {
     pub settings_last_scroll: Option<Instant>,
     pub search_expanded: bool,
     pub search_focused: bool,
+    pub last_cursor_pos: Option<iced::Point>,
     pub hovered_panel: Option<PanelKind>,
     pub hovered_handle: Option<HandleSlot>,
     pub handle_fade: HandleFadeAnim,
@@ -713,6 +716,7 @@ impl App {
             settings_last_scroll: None,
             search_expanded: false,
             search_focused: false,
+            last_cursor_pos: None,
             hovered_panel: None,
             hovered_handle: None,
             handle_fade: HandleFadeAnim::new(),
@@ -1597,12 +1601,34 @@ impl App {
                 Task::none()
             }
             Message::GlobalCursorMoved(pt) => {
+                self.last_cursor_pos = Some(pt);
                 if self.dragging_track_id.is_some() {
                     // 标题栏高 36px，列表顶内边距 6px
                     let rel_y = (pt.y - 36.0 - 6.0 + self.song_scroll_y).max(0.0);
                     let hit_idx = (rel_y / ROW_HEIGHT).floor() as usize;
                     let filtered = self.state.filtered_tracks();
                     self.drop_target_id = filtered.get(hit_idx).map(|t| t.id.clone());
+                }
+                Task::none()
+            }
+            Message::GlobalMousePressed(win_id) => {
+                if Some(win_id) == self.main_window
+                    && !self.show_settings
+                    && self.state.search_visible()
+                {
+                    if let Some(pt) = self.last_cursor_pos {
+                        let half_w = self.search_anim.current * 0.5;
+                        let cx = self.window_size.width * 0.5;
+                        let in_search_y = pt.y >= 3.0 && pt.y <= 34.0;
+                        // 排除搜索框最右侧 28px 的「定位当前播放」按钮，避免点定位时抢回焦点
+                        let in_search_input_x =
+                            pt.x >= (cx - half_w) && pt.x <= (cx + half_w - 28.0);
+                        if in_search_y && in_search_input_x && !self.search_expanded {
+                            self.search_expanded = true;
+                            self.search_focused = true;
+                            self.sync_search_target(true);
+                        }
+                    }
                 }
                 Task::none()
             }
@@ -2952,6 +2978,7 @@ impl App {
                     current_track_id: self.state.current_track().map(|tr| tr.id.as_str()),
                     is_playing: self.state.is_playing,
                     compact: is_compact,
+                    panel_width: w_songs,
                     scroll_y: self.song_scroll_y,
                     viewport_h: self.song_viewport_h,
                     scrollbar_visible: scroll_vis,
@@ -3173,6 +3200,9 @@ impl App {
             event::listen_with(|ev, _status, id| match ev {
                 iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
                     Some(Message::GlobalCursorMoved(position))
+                }
+                iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                    Some(Message::GlobalMousePressed(id))
                 }
                 iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                     Some(Message::GlobalMouseReleased)

@@ -874,11 +874,13 @@ impl App {
                 let cur = &self.state.current_lyrics[i];
                 let next_line = self.state.current_lyrics.get(i + 1);
                 let fill = lyric_fill_progress(cur_pos, cur.time, next_line.map(|n| n.time));
+                // 按 0.5% 步进量化，视觉完全无感且避免微小浮点抖动触发无谓的 UpdateLayeredWindow 重绘
+                let fill_q = (fill * 200.0).round() / 200.0;
                 (
                     (cur.time * 1000.0).round() as i64,
                     cur.text.clone(),
                     next_line.map(|n| n.text.clone()).unwrap_or_default(),
-                    fill,
+                    fill_q,
                 )
             } else {
                 let first = self.state.current_lyrics[0].text.clone();
@@ -2884,7 +2886,23 @@ impl App {
             }
             Message::BackgroundEventsTick(now) => {
                 let mut tasks = Vec::new();
-                // 迷你窗失焦 320ms 自动关闭
+                // 托盘常驻（主窗已关闭）播放期间：同步进度、自然播完自动切歌并推送桌面歌词
+                if self.main_window.is_none() && self.state.is_playing {
+                    if self.audio.is_finished() {
+                        if let Some(next_idx) = self.state.resolve_next_track() {
+                            self.play_track_at(next_idx, true, true);
+                        } else {
+                            self.state.is_playing = false;
+                            self.sync_tray_and_taskbar(false);
+                        }
+                    } else if !self.seeking {
+                        if let Some(pos) = self.audio.current_position() {
+                            self.state.position = pos;
+                        }
+                    }
+                    self.push_desktop_lyrics_snapshot();
+                }
+                // 迷你窗失焦 80ms 自动关闭
                 if let Some(deadline) = self.mini_unfocus_deadline {
                     if now >= deadline {
                         self.mini_unfocus_deadline = None;
@@ -3632,7 +3650,17 @@ impl App {
                 iced::Event::Window(window::Event::Focused) => Some(Message::WindowFocused(id)),
                 _ => None,
             }),
-            iced::time::every(Duration::from_millis(120)).map(Message::BackgroundEventsTick),
+            iced::time::every(
+                if self.main_window.is_none()
+                    && self.state.is_playing
+                    && self.state.desktop_lyrics_enabled
+                {
+                    Duration::from_millis(60)
+                } else {
+                    Duration::from_millis(150)
+                },
+            )
+            .map(Message::BackgroundEventsTick),
             iced::time::every(Duration::from_secs(2)).map(Message::SystemPollTick),
         ];
         // 仅在拖拽歌曲排序时订阅全局鼠标移动，避免平时每像素移动触发全树重绘！
@@ -3661,8 +3689,16 @@ impl App {
                 || self.dragging_track_id.is_some()
             {
                 Duration::from_millis(16)
+            } else if self.lyric_anim_started.is_some()
+                || self.next_confirm_anim.is_some()
+                || self.compact_float_leave_at.is_some()
+                || self.hovered_needs_marquee()
+                || (self.state.is_playing
+                    && (self.state.main_is_lyrics || self.state.desktop_lyrics_enabled))
+            {
+                Duration::from_millis(50)
             } else {
-                Duration::from_millis(33)
+                Duration::from_millis(100)
             };
             subs.push(iced::time::every(interval).map(Message::AnimationTick));
         }

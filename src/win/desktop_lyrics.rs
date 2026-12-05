@@ -192,6 +192,10 @@ mod imp {
         dwrite_factory: IDWriteFactory,
         rt: ID2D1DCRenderTarget,
         dash_style: Option<ID2D1StrokeStyle>,
+        cached_font_size: u32,
+        fmt_cur: Option<IDWriteTextFormat>,
+        fmt_next: Option<IDWriteTextFormat>,
+        fmt_idle: Option<IDWriteTextFormat>,
         mem_dc: HDC,
         dib: HBITMAP,
         old_obj: HGDIOBJ,
@@ -260,10 +264,27 @@ mod imp {
     }
 
     impl WindowCtx {
+        fn ensure_text_formats(&mut self) {
+            let fs_u32 = self.snapshot.font_size;
+            if self.cached_font_size == fs_u32 && self.fmt_cur.is_some() {
+                return;
+            }
+            let dpi = self.dpi_scale;
+            let fs = fs_u32 as f32;
+            let font_px = (fs * dpi).round();
+            let next_px = (fs * 0.62 * dpi).round();
+            let idle_px = (fs * 0.75 * dpi).round();
+            self.fmt_cur = make_text_format(&self.dwrite_factory, font_px, true);
+            self.fmt_next = make_text_format(&self.dwrite_factory, next_px, false);
+            self.fmt_idle = make_text_format(&self.dwrite_factory, idle_px, false);
+            self.cached_font_size = fs_u32;
+        }
+
         fn render(&mut self) {
             if !self.visible {
                 return;
             }
+            self.ensure_text_formats();
             let rect = RECT {
                 left: 0,
                 top: 0,
@@ -292,7 +313,6 @@ mod imp {
                 // 所有派生字号与位移一律取整数像素，杜绝半像素发糊
                 let font_px = (fs * dpi).round();
                 let next_px = (fs * 0.62 * dpi).round();
-                let idle_px = (fs * 0.75 * dpi).round();
                 let roll_dist = ((fs * 1.3 + 4.0) * dpi).round();
 
                 // 解锁调整态：微透明底 + 虚线边框 + 右上角 "↔" 提示
@@ -403,13 +423,13 @@ mod imp {
                         &self.snapshot.track_title
                     };
                     if let (Some(fmt), Ok(brush)) = (
-                        make_text_format(&self.dwrite_factory, idle_px, false),
+                        self.fmt_idle.as_ref(),
                         self.rt.CreateSolidColorBrush(&idle_col, None),
                     ) {
                         let wide = to_wide(title);
                         self.rt.DrawText(
                             &wide[..wide.len().saturating_sub(1)],
-                            &fmt,
+                            fmt,
                             &D2D_RECT_F {
                                 left: 12.0,
                                 top: 0.0,
@@ -548,7 +568,7 @@ mod imp {
         unsafe fn draw_plain_line(
             &self,
             text: &str,
-            size_px: f32,
+            _size_px: f32,
             semibold: bool,
             top: f32,
             height: f32,
@@ -558,7 +578,12 @@ mod imp {
             if text.is_empty() {
                 return;
             }
-            let Some(fmt) = make_text_format(&self.dwrite_factory, size_px, semibold) else {
+            let fmt = if semibold {
+                self.fmt_cur.as_ref()
+            } else {
+                self.fmt_next.as_ref()
+            };
+            let Some(fmt) = fmt else {
                 return;
             };
             let Ok(brush) = self.rt.CreateSolidColorBrush(&color, None) else {
@@ -567,7 +592,7 @@ mod imp {
             let wide = to_wide(text);
             self.rt.DrawText(
                 &wide[..wide.len().saturating_sub(1)],
-                &fmt,
+                fmt,
                 &D2D_RECT_F {
                     left: 12.0,
                     top,
@@ -584,7 +609,7 @@ mod imp {
         unsafe fn draw_karaoke_line(
             &self,
             text: &str,
-            size_px: f32,
+            _size_px: f32,
             top: f32,
             height: f32,
             width: f32,
@@ -595,7 +620,7 @@ mod imp {
             if text.is_empty() {
                 return;
             }
-            let Some(fmt) = make_text_format(&self.dwrite_factory, size_px, true) else {
+            let Some(fmt) = self.fmt_cur.as_ref() else {
                 return;
             };
             let wide = to_wide(text);
@@ -603,7 +628,7 @@ mod imp {
             let layout_w = (width - 24.0).max(1.0);
             let Ok(layout) = self
                 .dwrite_factory
-                .CreateTextLayout(slice, &fmt, layout_w, height)
+                .CreateTextLayout(slice, fmt, layout_w, height)
             else {
                 return;
             };
@@ -1055,6 +1080,10 @@ mod imp {
                 dwrite_factory,
                 rt,
                 dash_style,
+                cached_font_size: 0,
+                fmt_cur: None,
+                fmt_next: None,
+                fmt_idle: None,
                 mem_dc,
                 dib,
                 old_obj,

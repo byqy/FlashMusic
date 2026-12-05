@@ -74,7 +74,7 @@ fn draw_gradient_text(
     let w = bounds.width.max(1.0);
     let h = bounds.height.max(1.0);
     let text_w = estimate_text_width_px(content, font_size).min(w).max(1.0);
-    const SLICES: usize = 10;
+    const SLICES: usize = 5;
     let slice_w = text_w / SLICES as f32;
     for i in 0..SLICES {
         let x0 = i as f32 * slice_w;

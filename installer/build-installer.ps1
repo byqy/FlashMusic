@@ -17,12 +17,15 @@ try {
     Write-Host "已生成二进制：$ExePath ($ExeSizeMB MB)" -ForegroundColor Green
 
     Write-Host "[3/3] 探测 makensis.exe 并构建安装包..." -ForegroundColor Cyan
+    $TauriNsis = Get-ChildItem -Path "$env:LOCALAPPDATA\tauri" -Filter "NSIS*" -Directory -ErrorAction SilentlyContinue |
+        Sort-Object Name -Descending |
+        ForEach-Object { Join-Path $_.FullName "makensis.exe" }
     $Candidates = @(
         (Get-Command makensis.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
         "C:\Program Files (x86)\NSIS\makensis.exe",
         "C:\Program Files\NSIS\makensis.exe",
         "$env:LOCALAPPDATA\tauri\NSIS\makensis.exe"
-    )
+    ) + $TauriNsis
     $MakeNsis = $Candidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
     if (-not $MakeNsis) {
         throw "未在本机找到 makensis.exe，请安装 NSIS 后重试。"
@@ -33,7 +36,7 @@ try {
         New-Item -ItemType Directory -Path $DistDir | Out-Null
     }
 
-    & $MakeNsis (Join-Path $Root "installer\flash-music.nsi")
+    & $MakeNsis /INPUTCHARSET UTF8 (Join-Path $Root "installer\flash-music.nsi")
     if ($LASTEXITCODE -ne 0) { throw "makensis 打包失败" }
 
     $SetupPath = Join-Path $DistDir "FlashMusic_0.1.0_x64-setup.exe"

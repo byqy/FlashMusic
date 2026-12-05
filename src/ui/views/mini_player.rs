@@ -181,25 +181,32 @@ impl<M: Clone> canvas::Program<M> for MiniPlayCircle<M> {
 
         if self.is_playing {
             let l = Path::rounded_rectangle(
-                Point::new(cx - 4.5, cy - 5.5),
-                Size::new(3.0, 11.0),
+                Point::new(cx - 4.2, cy - 5.0),
+                Size::new(2.8, 10.0),
                 0.8.into(),
             );
             let r_bar = Path::rounded_rectangle(
-                Point::new(cx + 1.5, cy - 5.5),
-                Size::new(3.0, 11.0),
+                Point::new(cx + 1.4, cy - 5.0),
+                Size::new(2.8, 10.0),
                 0.8.into(),
             );
             frame.fill(&l, Color::WHITE);
             frame.fill(&r_bar, Color::WHITE);
         } else {
             let tri = Path::new(|b| {
-                b.move_to(Point::new(cx - 3.5, cy - 6.0));
-                b.line_to(Point::new(cx + 6.0, cy));
-                b.line_to(Point::new(cx - 3.5, cy + 6.0));
+                b.move_to(Point::new(cx - 3.2, cy - 5.0));
+                b.line_to(Point::new(cx + 5.4, cy));
+                b.line_to(Point::new(cx - 3.2, cy + 5.0));
                 b.close();
             });
             frame.fill(&tri, Color::WHITE);
+            frame.stroke(
+                &tri,
+                canvas::Stroke::default()
+                    .with_color(Color::WHITE)
+                    .with_width(1.3)
+                    .with_line_join(canvas::LineJoin::Round),
+            );
         }
 
         vec![frame.into_geometry()]

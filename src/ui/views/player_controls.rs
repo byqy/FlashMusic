@@ -222,14 +222,23 @@ impl<M: Clone> canvas::Program<M> for PlayCircleCanvas<M> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> (event::Status, Option<M>) {
+        let hit_circle = |pos: Point| -> bool {
+            let cx = bounds.x + bounds.width * 0.5;
+            let cy = bounds.y + bounds.height * 0.5 - 1.0;
+            let dx = pos.x - cx;
+            let dy = pos.y - cy;
+            dx * dx + dy * dy <= 25.5 * 25.5
+        };
         match event {
             canvas::Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                state.hovered = bounds.contains(position);
+                state.hovered = hit_circle(position);
             }
-            canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
-                if cursor.is_over(bounds) =>
-            {
-                return (event::Status::Captured, Some(self.on_press.clone()));
+            canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if let Some(pos) = cursor.position() {
+                    if hit_circle(pos) {
+                        return (event::Status::Captured, Some(self.on_press.clone()));
+                    }
+                }
             }
             _ => {}
         }
@@ -259,13 +268,20 @@ impl<M: Clone> canvas::Program<M> for PlayCircleCanvas<M> {
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
         let cx = bounds.width * 0.5;
-        let cy = bounds.height * 0.5;
-        let r = if state.hovered { 25.44_f32 } else { 24.0_f32 };
+        let cy = bounds.height * 0.5 - 1.0;
+        let r = if state.hovered { 25.0_f32 } else { 23.5_f32 };
 
-        // 柔和底部投影光晕
-        let glow_alpha = if state.hovered { 0.36 } else { 0.22 };
-        let glow = Path::circle(Point::new(cx, cy + 2.5), r + 2.5);
-        frame.fill(&glow, with_alpha(self.palette.brand_from, glow_alpha));
+        // 多层同心柔光投影（等效 CSS box-shadow: 0 3px 10px rgba(accent, 0.32)，无生硬硬边）
+        let max_glow = if state.hovered { 0.075_f32 } else { 0.055_f32 };
+        let steps = 6usize;
+        for i in 0..steps {
+            let t = (i + 1) as f32 / steps as f32;
+            let spread = 1.0 + t * 4.5;
+            let y_off = 1.0 + t * 2.2;
+            let a = max_glow * (1.0 - t * 0.72);
+            let glow = Path::circle(Point::new(cx, cy + y_off), r + spread);
+            frame.fill(&glow, with_alpha(self.palette.brand_from, a));
+        }
 
         // 135° 品牌线性渐变实心圆
         let circle = Path::circle(Point::new(cx, cy), r);
@@ -275,28 +291,36 @@ impl<M: Clone> canvas::Program<M> for PlayCircleCanvas<M> {
                 .add_stop(1.0, self.palette.brand_to);
         frame.fill(&circle, Gradient::Linear(grad));
 
-        // 中心 20px 纯白播放三角 / 暂停双竖
+        // 中心纯白圆润播放三角 / 紧凑暂停双竖（与原版视觉重心一致）
         if self.is_playing {
             let left_bar = Path::rounded_rectangle(
-                Point::new(cx - 5.5, cy - 7.0),
-                Size::new(3.8, 14.0),
+                Point::new(cx - 5.2, cy - 6.2),
+                Size::new(3.4, 12.4),
                 1.0.into(),
             );
             let right_bar = Path::rounded_rectangle(
-                Point::new(cx + 1.7, cy - 7.0),
-                Size::new(3.8, 14.0),
+                Point::new(cx + 1.8, cy - 6.2),
+                Size::new(3.4, 12.4),
                 1.0.into(),
             );
             frame.fill(&left_bar, Color::WHITE);
             frame.fill(&right_bar, Color::WHITE);
         } else {
+            // 视觉重心略偏右居中 + 1.6px 圆角描边柔化三顶点
             let tri = Path::new(|b| {
-                b.move_to(Point::new(cx - 4.5, cy - 7.5));
-                b.line_to(Point::new(cx + 7.5, cy));
-                b.line_to(Point::new(cx - 4.5, cy + 7.5));
+                b.move_to(Point::new(cx - 4.0, cy - 6.2));
+                b.line_to(Point::new(cx + 6.6, cy));
+                b.line_to(Point::new(cx - 4.0, cy + 6.2));
                 b.close();
             });
             frame.fill(&tri, Color::WHITE);
+            frame.stroke(
+                &tri,
+                canvas::Stroke::default()
+                    .with_color(Color::WHITE)
+                    .with_width(1.6)
+                    .with_line_join(canvas::LineJoin::Round),
+            );
         }
 
         vec![frame.into_geometry()]
@@ -585,8 +609,8 @@ pub fn view<'a, M: Clone + 'a>(
             is_playing: props.is_playing,
             on_press: cb.on_toggle_play,
         })
-        .width(56.0)
-        .height(56.0),
+        .width(64.0)
+        .height(60.0),
         if props.is_playing { t.pause } else { t.play },
         tooltip::Position::Top,
     );
@@ -596,7 +620,7 @@ pub fn view<'a, M: Clone + 'a>(
         play_circle,
         skip_btn(IconKind::Next, t.next, cb.on_next),
     ]
-    .spacing(12)
+    .spacing(8)
     .align_y(Alignment::Center);
 
     // 3. 右区：单按钮四态模式 + 音量组

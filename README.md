@@ -1,25 +1,81 @@
 # FlashMusic
 
-小巧精美的 Windows 原生本地音乐播放器。基于纯 Rust（`iced` + `tiny-skia` + `rodio` + `Win32 Direct2D`）构建，零 WebView 依赖，极致轻量与低内存占用。
+小巧精美的 Windows 原生本地音乐播放器。基于纯 Rust（`iced` + `tiny-skia` + `rodio` + `Win32 Direct2D`）构建，零 WebView 与外部运行时依赖，极致轻量与低内存占用，专注简单的核心功能。
 
-- **包名标识**：`xyz.byqy.flashmusic`
-- **支持系统**：Windows 10（1809+）及 Windows 11（x64，免外部运行时依赖）
-- **数据存储**：`%APPDATA%\xyz.byqy.flashmusic\state.json`（临时文件原子替换 + 自动备份）
+## 界面预览
 
-## 界面参考
+**主界面与歌单**
 
-- 主界面与歌单：`docs/screenshots/main.png`
-- 歌词界面：`docs/screenshots/lyrics.png`
-- 占满歌词模式：`docs/screenshots/lyrics-full.png`
-- 设置与主题：`docs/screenshots/settings.png`
-- 10 段均衡器：`docs/screenshots/equalizer.png`
+![主界面与歌单](docs/screenshots/main.png)
 
-## 重构与开发指南（面向 AI 编码助手与开发者）
+**歌词界面**
 
-- [AGENTS.md](./AGENTS.md) — 项目工程约束、锁定依赖版本与 20 条业务铁律
-- [REFACTOR_PLAN.md](./REFACTOR_PLAN.md) — 整体重构架构、目录规划、12 步实施路线图与 AI 启动提示词
-- [docs/DESIGN.md](./docs/DESIGN.md) — 1:1 像素级 UI/UX 设计参数、主题色表与全量 SVG 路径字典
-- `docs/tasks/01-*.md ~ 12-*.md` — 按单步验证与独立 Git Commit 拆分的详细编码任务手册
+![歌词界面](docs/screenshots/lyrics.png)
+
+**占满歌词模式**
+
+![占满歌词模式](docs/screenshots/lyrics-full.png)
+
+**设置与主题**
+
+![设置与主题](docs/screenshots/settings.png)
+
+**均衡器**
+
+![均衡器](docs/screenshots/equalizer.png)
+
+## 功能
+
+- 基础播放控制（播放 / 暂停、上一首 / 下一首、进度拖动、音量）
+- 播放列表 / 队列（拖拽排序含上下边缘自动滚动、移除歌曲、下一曲插队）
+- 文件夹扫描导入（支持 `mp3 / flac / wav / m4a / ogg`）
+- 循环 / 随机模式（单按钮循环切换列表循环、单曲循环、随机播放三种模式）
+- 记忆播放位置与音量，重新打开自动续播
+- 歌曲搜索（支持原串、英文单词首字母与拼音简繁匹配）与列表定位
+- 歌单管理（新建、重命名、删除支持 6 秒撤销；点击已加入的歌单可移出）
+- 收藏
+- 10 段参量均衡器（内置与自定义预设，真旁通直通零失真）
+- 应用内歌词与桌面歌词（LRC 文件、双色连续扫描、透明抗锯齿、可调位置与字号）
+- 系统托盘（单击迷你小窗 / 双击主界面 / 右键菜单，退出前安全落盘）与任务栏缩略图三键控制
+- 触摸屏适配（手指滑动列表与歌词、拖动进度/音量/EQ、边缘横滑切换面板、解锁态触摸拖动桌面歌词）
+- 深色 / 浅色 / 跟随系统主题，主题色自定义（仅界面强调色与任务栏缩略图按钮）
+- 注册为默认音乐播放器候选，可在 Windows「设置 → 默认应用」中选择
+- 歌曲行重命名磁盘文件，自动同步歌单、收藏与播放历史引用
+- 多语言界面（中文 / English / Русский，默认跟随系统）
+- 应用内快捷键（空格播放暂停、方向键切歌与音量微调、`Ctrl+F` 搜索、`Ctrl+,` 设置）
+
+所有歌曲直接以文件名（去扩展名）显示，不依赖元数据。
+
+## 安装
+
+从 Releases 下载最新的 NSIS 安装包 `FlashMusic_x.x.x_x64-setup.exe`（约 2.5 MB，支持 Windows 10 1809+ / Windows 11 x64，免外部运行时依赖），双击用户级免提权安装即可。
+
+升级请直接覆盖安装，不会丢失数据；卸载时勾选「同时删除应用数据」会清除歌单、播放进度等全部数据。
+
+## 开发环境
+
+- Rust 1.80+（Windows MSVC 工具链）
+- NSIS 3.x（仅打包安装包时需要）
+
+## 常用命令
+
+```powershell
+cargo run                           # 启动开发版
+cargo test                          # 运行单元测试
+cargo clippy -- -D warnings         # 静态检查
+cargo build --release               # 编译 Release 二进制
+.\installer\build-installer.ps1     # 一键测试、编译并构建 NSIS 安装包
+```
+
+## 数据存储
+
+应用状态保存在 `%APPDATA%\xyz.byqy.flashmusic\state.json`，包含播放列表、歌单、收藏、监控文件夹、播放进度、音量、播放模式、均衡器与语言设置。写入采用临时文件 + 原子替换，并保留备份；卸载时若勾选「同时删除应用数据」会一并清除，升级请直接覆盖安装。
+
+## 设计文档
+
+- `AGENTS.md` — 项目工程约束与开发规范
+- `REFACTOR_PLAN.md` — 纯原生架构设计与实施路线图
+- `docs/DESIGN.md` — 功能与 UI/UX 设计文档
 
 ## 许可
 

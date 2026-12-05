@@ -335,6 +335,8 @@ pub enum Message {
     ToggleSettings,
     /// 搜索框被点击（展开并聚焦）
     FocusSearch,
+    /// 搜索框悬停进入/离开（用于配合 GlobalMousePressed 捕获 text_input 内部点击）
+    SearchBoxHovered(bool),
     /// 搜索框输入变更
     SearchInputChanged(String),
     /// 点击清空搜索（清空并保持展开与聚焦）
@@ -591,7 +593,7 @@ pub struct App {
     pub settings_last_scroll: Option<Instant>,
     pub search_expanded: bool,
     pub search_focused: bool,
-    pub last_cursor_pos: Option<iced::Point>,
+    pub search_box_hovered: bool,
     pub hovered_panel: Option<PanelKind>,
     pub hovered_handle: Option<HandleSlot>,
     pub handle_fade: HandleFadeAnim,
@@ -716,7 +718,7 @@ impl App {
             settings_last_scroll: None,
             search_expanded: false,
             search_focused: false,
-            last_cursor_pos: None,
+            search_box_hovered: false,
             hovered_panel: None,
             hovered_handle: None,
             handle_fade: HandleFadeAnim::new(),
@@ -1054,17 +1056,44 @@ impl App {
             || self.eq_saving_preset
     }
 
+    fn hovered_needs_marquee(&self) -> bool {
+        if self.main_window.is_none() || self.show_settings {
+            return false;
+        }
+        if let Some((ref tid, _)) = self.hovered_track {
+            if let Some(tr) = self.state.tracks.iter().find(|t| &t.id == tid) {
+                let est = crate::ui::widgets::marquee_text::estimate_text_width_px(&tr.title, 12.0);
+                let is_compact =
+                    self.state.main_is_lyrics && self.state.side_content == SideContent::Songs;
+                let budget = if is_compact {
+                    110.0
+                } else {
+                    (self.panel_anim.current[1] - 260.0).max(80.0)
+                };
+                if est > budget {
+                    return true;
+                }
+            }
+        }
+        if let Some(ref pid) = self.hovered_playlist_id {
+            if let Some(pl) = self.state.playlists.iter().find(|p| &p.id == pid) {
+                let est = crate::ui::widgets::marquee_text::estimate_text_width_px(&pl.name, 12.0);
+                if est > 110.0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn needs_animation_tick(&self) -> bool {
-        let hover_marquee = (self.hovered_track.is_some() || self.hovered_playlist_id.is_some())
-            && self.main_window.is_some()
-            && !self.show_settings;
         self.panel_anim.is_animating()
             || self.search_anim.is_animating()
             || self.handle_fade.is_animating()
             || self.lyric_anim_started.is_some()
             || self.next_confirm_anim.is_some()
             || self.compact_float_leave_at.is_some()
-            || hover_marquee
+            || self.hovered_needs_marquee()
             || (self.state.is_playing && self.main_window.is_some())
     }
 
@@ -1272,6 +1301,10 @@ impl App {
                 self.search_focused = true;
                 self.sync_search_target(true);
                 text_input::focus(search_input_id())
+            }
+            Message::SearchBoxHovered(hovered) => {
+                self.search_box_hovered = hovered;
+                Task::none()
             }
             Message::SearchInputChanged(val) => {
                 self.state.search_query = val;
@@ -1601,7 +1634,6 @@ impl App {
                 Task::none()
             }
             Message::GlobalCursorMoved(pt) => {
-                self.last_cursor_pos = Some(pt);
                 if self.dragging_track_id.is_some() {
                     // 标题栏高 36px，列表顶内边距 6px
                     let rel_y = (pt.y - 36.0 - 6.0 + self.song_scroll_y).max(0.0);
@@ -1615,20 +1647,12 @@ impl App {
                 if Some(win_id) == self.main_window
                     && !self.show_settings
                     && self.state.search_visible()
+                    && self.search_box_hovered
+                    && !self.search_expanded
                 {
-                    if let Some(pt) = self.last_cursor_pos {
-                        let half_w = self.search_anim.current * 0.5;
-                        let cx = self.window_size.width * 0.5;
-                        let in_search_y = pt.y >= 3.0 && pt.y <= 34.0;
-                        // 排除搜索框最右侧 28px 的「定位当前播放」按钮，避免点定位时抢回焦点
-                        let in_search_input_x =
-                            pt.x >= (cx - half_w) && pt.x <= (cx + half_w - 28.0);
-                        if in_search_y && in_search_input_x && !self.search_expanded {
-                            self.search_expanded = true;
-                            self.search_focused = true;
-                            self.sync_search_target(true);
-                        }
-                    }
+                    self.search_expanded = true;
+                    self.search_focused = true;
+                    self.sync_search_target(true);
                 }
                 Task::none()
             }
@@ -2671,6 +2695,7 @@ impl App {
                 on_close_hover: Message::CloseButtonHovered,
                 on_toggle_settings: Message::ToggleSettings,
                 on_search_click: Message::FocusSearch,
+                on_search_hover: Message::SearchBoxHovered,
                 on_search_input: Message::SearchInputChanged,
                 on_clear_search: Message::ClearSearch,
                 on_locate_current: Message::LocateCurrent,
@@ -3198,9 +3223,6 @@ impl App {
             window::resize_events().map(|(id, size)| Message::WindowResized(id, size)),
             keyboard::on_key_press(|key, modifiers| Some(Message::KeyPressed(key, modifiers))),
             event::listen_with(|ev, _status, id| match ev {
-                iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                    Some(Message::GlobalCursorMoved(position))
-                }
                 iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                     Some(Message::GlobalMousePressed(id))
                 }
@@ -3214,6 +3236,15 @@ impl App {
             iced::time::every(Duration::from_millis(60)).map(Message::BackgroundEventsTick),
             iced::time::every(Duration::from_secs(2)).map(Message::SystemPollTick),
         ];
+        // 仅在真正按住拖拽歌曲排序时才订阅全局 CursorMoved，避免平时每像素移动触发全树重绘！
+        if self.dragging_track_id.is_some() {
+            subs.push(event::listen_with(|ev, _status, _id| match ev {
+                iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                    Some(Message::GlobalCursorMoved(position))
+                }
+                _ => None,
+            }));
+        }
         if self.needs_animation_tick() {
             let interval = if self.panel_anim.is_animating()
                 || self.search_anim.is_animating()

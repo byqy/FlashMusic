@@ -82,6 +82,7 @@ pub struct TitleBarCallbacks<M> {
     pub on_close_hover: fn(bool) -> M,
     pub on_toggle_settings: M,
     pub on_search_click: M,
+    pub on_search_hover: fn(bool) -> M,
     pub on_search_input: fn(String) -> M,
     pub on_clear_search: M,
     pub on_locate_current: M,
@@ -257,6 +258,8 @@ pub fn view<'a, M: Clone + 'a>(
 
         mouse_area(search_box)
             .on_press(cb.on_search_click.clone())
+            .on_enter((cb.on_search_hover)(true))
+            .on_exit((cb.on_search_hover)(false))
             .into()
     } else {
         Space::with_width(0.0).into()

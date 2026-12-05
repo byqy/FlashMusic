@@ -514,18 +514,10 @@ pub fn view<'a, M: Clone + 'a>(
         let info_btn = button(
             row![
                 container(icon_box)
-                    .width(40.0)
-                    .height(40.0)
+                    .width(22.0)
+                    .height(22.0)
                     .align_x(Alignment::Center)
-                    .align_y(Alignment::Center)
-                    .style(move |_theme: &Theme| container::Style {
-                        background: Some(Background::Color(p.accent_soft)),
-                        border: Border {
-                            radius: 8.0.into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    }),
+                    .align_y(Alignment::Center),
                 text(title)
                     .size(13)
                     .font(font_semibold())

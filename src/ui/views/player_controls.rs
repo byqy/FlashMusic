@@ -11,7 +11,7 @@ use iced::{
 
 use crate::i18n::Texts;
 use crate::ui::icons::{icon_svg, IconKind};
-use crate::ui::theme::{tooltip_container_style, with_alpha, UiPalette};
+use crate::ui::theme::{font_semibold, tooltip_container_style, with_alpha, UiPalette};
 use crate::ui::widgets::playing_bars;
 use crate::utils::playback::{format_time, PlayMode};
 
@@ -148,21 +148,16 @@ impl<M: Clone> canvas::Program<M> for ProgressBarCanvas<M> {
         };
         let fill_w = (w * ratio).clamp(0.0, w);
 
-        // 1. 未播底轨
-        let bg_track = Path::rounded_rectangle(
-            Point::new(0.0, track_y),
-            Size::new(w, track_h),
-            (track_h * 0.5).into(),
-        );
+        // 1. 未播底轨（半径取 track_h * 0.45 避免 radius == height/2 的弧线退化）
+        let r = (track_h * 0.45).into();
+        let bg_track = Path::rounded_rectangle(Point::new(0.0, track_y), Size::new(w, track_h), r);
         frame.fill(&bg_track, self.palette.track_bg);
 
         // 2. 已播渐变填充
         if fill_w > 0.5 {
-            let fg_track = Path::rounded_rectangle(
-                Point::new(0.0, track_y),
-                Size::new(fill_w, track_h),
-                (track_h * 0.5).into(),
-            );
+            let fg_r = (track_h * 0.45).min(fill_w * 0.45).into();
+            let fg_track =
+                Path::rounded_rectangle(Point::new(0.0, track_y), Size::new(fill_w, track_h), fg_r);
             let grad = canvas::gradient::Linear::new(Point::new(0.0, 0.0), Point::new(w, 0.0))
                 .add_stop(0.0, self.palette.brand_from)
                 .add_stop(1.0, self.palette.brand_to);
@@ -395,18 +390,20 @@ impl<M: Clone> canvas::Program<M> for VolumeSliderCanvas<M> {
         let w = bounds.width.max(1.0);
         let fill_w = (w * self.volume.clamp(0.0, 1.0)).clamp(0.0, w);
 
+        let r = (track_h * 0.45).into();
         let bg = Path::rounded_rectangle(
             Point::new(0.0, cy - track_h * 0.5),
             Size::new(w, track_h),
-            (track_h * 0.5).into(),
+            r,
         );
         frame.fill(&bg, self.palette.track_bg);
 
         if fill_w > 0.5 {
+            let fg_r = (track_h * 0.45).min(fill_w * 0.45).into();
             let fg = Path::rounded_rectangle(
                 Point::new(0.0, cy - track_h * 0.5),
                 Size::new(fill_w, track_h),
-                (track_h * 0.5).into(),
+                fg_r,
             );
             frame.fill(&fg, self.palette.accent);
         }
@@ -507,10 +504,7 @@ pub fn view<'a, M: Clone + 'a>(
                     }),
                 text(title)
                     .size(13)
-                    .font(Font {
-                        weight: iced::font::Weight::Semibold,
-                        ..Font::with_name("Microsoft YaHei")
-                    })
+                    .font(font_semibold())
                     .color(p.text_primary)
                     .wrapping(text::Wrapping::None)
                     .width(Length::Fill),

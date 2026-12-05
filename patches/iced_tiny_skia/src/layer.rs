@@ -101,8 +101,11 @@ impl Layer {
         clip_bounds: Rectangle,
         transformation: Transformation,
     ) {
-        self.text
-            .push(Item::Group(text, clip_bounds, transformation));
+        self.text.push(Item::Group(
+            text,
+            clip_bounds * transformation,
+            transformation,
+        ));
     }
 
     pub fn draw_text_cache(
@@ -111,8 +114,11 @@ impl Layer {
         clip_bounds: Rectangle,
         transformation: Transformation,
     ) {
-        self.text
-            .push(Item::Cached(text, clip_bounds, transformation));
+        self.text.push(Item::Cached(
+            text,
+            clip_bounds * transformation,
+            transformation,
+        ));
     }
 
     pub fn draw_image(&mut self, image: Image, transformation: Transformation) {
@@ -156,7 +162,7 @@ impl Layer {
     ) {
         self.primitives.push(Item::Group(
             primitives,
-            clip_bounds,
+            clip_bounds * transformation,
             transformation,
         ));
     }
@@ -169,7 +175,7 @@ impl Layer {
     ) {
         self.primitives.push(Item::Cached(
             primitives,
-            clip_bounds,
+            clip_bounds * transformation,
             transformation,
         ));
     }

@@ -142,11 +142,27 @@ pub fn hex_to_color(hex: &str) -> Color {
     Color::from_rgb8(139, 92, 246)
 }
 
-/// 调整颜色不透明度
+/// 调整颜色不透明度（覆写 alpha）
 pub fn with_alpha(color: Color, alpha: f32) -> Color {
     Color {
         a: alpha.clamp(0.0, 1.0),
         ..color
+    }
+}
+
+/// 按比例缩放颜色原有不透明度（保留 accent_soft / hover 的半透明属性）
+pub fn scale_alpha(color: Color, factor: f32) -> Color {
+    Color {
+        a: (color.a * factor).clamp(0.0, 1.0),
+        ..color
+    }
+}
+
+/// 全局中英俄粗体字（msyhbd.ttc 为 Bold，避免请求 Semibold 回退至无中文的 Segoe UI）
+pub fn font_semibold() -> iced::Font {
+    iced::Font {
+        weight: iced::font::Weight::Bold,
+        ..iced::Font::with_name("Microsoft YaHei")
     }
 }
 

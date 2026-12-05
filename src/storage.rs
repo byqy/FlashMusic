@@ -42,7 +42,8 @@ pub fn load_state_from(path: &Path) -> PersistedState {
         Ok(content) => content,
         Err(_) => return PersistedState::default(),
     };
-    match serde_json::from_str::<PersistedState>(&content) {
+    let clean = content.trim_start_matches('\u{feff}');
+    match serde_json::from_str::<PersistedState>(clean) {
         Ok(state) if state.version == 1 => state,
         Ok(state) => {
             eprintln!(

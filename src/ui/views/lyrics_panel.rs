@@ -2,15 +2,14 @@
 
 use iced::event;
 use iced::mouse;
-use iced::widget::canvas::{self, Canvas, Frame, Geometry, Gradient, Path, Text as CanvasText};
+use iced::widget::canvas::{self, Canvas, Frame, Geometry, Text as CanvasText};
 use iced::widget::{button, column, container, text, Space};
 use iced::{
-    Alignment, Background, Border, Element, Font, Length, Point, Rectangle, Renderer, Shadow, Size,
-    Theme,
+    Alignment, Background, Border, Element, Font, Length, Point, Rectangle, Renderer, Shadow, Theme,
 };
 
 use crate::i18n::Texts;
-use crate::ui::theme::{with_alpha, UiPalette};
+use crate::ui::theme::{font_semibold, scale_alpha, with_alpha, UiPalette};
 use crate::utils::lyrics::{lyric_fill_progress, LyricLine};
 
 /// 歌词行固定槽高（像素）
@@ -141,9 +140,25 @@ impl<M: Clone> canvas::Program<M> for LyricsCanvas<'_, M> {
         let p = self.palette;
         let ease = 1.0 - (1.0 - self.anim_progress.clamp(0.0, 1.0)).powi(3);
 
+        let fade_h = (h * 0.18).max(1.0);
+        let edge_fade = |cy: f32| -> f32 {
+            let d = cy.min(h - cy);
+            if d <= 0.0 {
+                0.0
+            } else if d < fade_h {
+                (d / fade_h).clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
+        };
+
         for (i, line) in self.lyrics.iter().enumerate() {
             let cy = h * 0.5 + (i as f32 * LYRIC_LINE_HEIGHT - self.scroll_y);
-            if cy < -LYRIC_LINE_HEIGHT || cy > h + LYRIC_LINE_HEIGHT {
+            if cy < 0.0 || cy > h {
+                continue;
+            }
+            let fade = edge_fade(cy);
+            if fade <= 0.01 {
                 continue;
             }
             let is_active = i as isize == self.active_index;
@@ -158,13 +173,10 @@ impl<M: Clone> canvas::Program<M> for LyricsCanvas<'_, M> {
             } else {
                 15.0
             };
-            let font = Font {
-                weight: if is_active {
-                    iced::font::Weight::Semibold
-                } else {
-                    iced::font::Weight::Normal
-                },
-                ..Font::with_name("Microsoft YaHei")
+            let font = if is_active {
+                font_semibold()
+            } else {
+                Font::with_name("Microsoft YaHei")
             };
 
             if is_active {
@@ -175,60 +187,56 @@ impl<M: Clone> canvas::Program<M> for LyricsCanvas<'_, M> {
                 let split_w = (text_w * fill).clamp(0.0, text_w);
                 let line_top = cy - LYRIC_LINE_HEIGHT * 0.5;
 
-                // 左半已唱部分（brand_to）
+                // 左半已唱部分（brand_to）：with_clip 子帧原点为 (clip.x, clip.y)
                 if split_w > 0.5 {
-                    frame.with_clip(
-                        Rectangle {
-                            x: x0,
-                            y: line_top,
-                            width: split_w,
-                            height: LYRIC_LINE_HEIGHT,
-                        },
-                        |f| {
-                            f.fill_text(CanvasText {
-                                content: line.text.clone(),
-                                position: Point::new(w * 0.5, cy),
-                                color: p.brand_to,
-                                size: font_size.into(),
-                                font,
-                                horizontal_alignment: iced::alignment::Horizontal::Center,
-                                vertical_alignment: iced::alignment::Vertical::Center,
-                                ..Default::default()
-                            });
-                        },
-                    );
+                    let left_clip = Rectangle {
+                        x: x0,
+                        y: line_top,
+                        width: split_w,
+                        height: LYRIC_LINE_HEIGHT,
+                    };
+                    frame.with_clip(left_clip, |f| {
+                        f.fill_text(CanvasText {
+                            content: line.text.clone(),
+                            position: Point::new(w * 0.5 - left_clip.x, cy - left_clip.y),
+                            color: scale_alpha(p.brand_to, fade),
+                            size: font_size.into(),
+                            font,
+                            horizontal_alignment: iced::alignment::Horizontal::Center,
+                            vertical_alignment: iced::alignment::Vertical::Center,
+                            ..Default::default()
+                        });
+                    });
                 }
                 // 右半未唱部分（text_tertiary）
                 if text_w - split_w > 0.5 {
-                    frame.with_clip(
-                        Rectangle {
-                            x: x0 + split_w,
-                            y: line_top,
-                            width: (w - (x0 + split_w)).max(0.0),
-                            height: LYRIC_LINE_HEIGHT,
-                        },
-                        |f| {
-                            f.fill_text(CanvasText {
-                                content: line.text.clone(),
-                                position: Point::new(w * 0.5, cy),
-                                color: p.text_tertiary,
-                                size: font_size.into(),
-                                font,
-                                horizontal_alignment: iced::alignment::Horizontal::Center,
-                                vertical_alignment: iced::alignment::Vertical::Center,
-                                ..Default::default()
-                            });
-                        },
-                    );
+                    let right_clip = Rectangle {
+                        x: x0 + split_w,
+                        y: line_top,
+                        width: (w - (x0 + split_w)).max(0.0),
+                        height: LYRIC_LINE_HEIGHT,
+                    };
+                    frame.with_clip(right_clip, |f| {
+                        f.fill_text(CanvasText {
+                            content: line.text.clone(),
+                            position: Point::new(w * 0.5 - right_clip.x, cy - right_clip.y),
+                            color: scale_alpha(p.text_tertiary, fade),
+                            size: font_size.into(),
+                            font,
+                            horizontal_alignment: iced::alignment::Horizontal::Center,
+                            vertical_alignment: iced::alignment::Vertical::Center,
+                            ..Default::default()
+                        });
+                    });
                 }
             } else {
                 let dist = (i as isize - self.active_index).abs();
                 let color = if is_hovered {
-                    p.text_secondary
+                    scale_alpha(p.text_secondary, fade)
                 } else if dist == 1 {
-                    with_alpha(p.text_tertiary, 0.55)
+                    with_alpha(p.text_tertiary, 0.55 * fade)
                 } else {
-                    with_alpha(p.text_tertiary, 0.32)
+                    with_alpha(p.text_tertiary, 0.32 * fade)
                 };
                 frame.fill_text(CanvasText {
                     content: line.text.clone(),
@@ -242,21 +250,6 @@ impl<M: Clone> canvas::Program<M> for LyricsCanvas<'_, M> {
                 });
             }
         }
-
-        // 上下 18% 垂直渐隐遮罩（与 CSS mask-image 数学等价）
-        let fade_h = (h * 0.18).max(1.0);
-        let top_mask = Path::rectangle(Point::ORIGIN, Size::new(w, fade_h));
-        let top_grad = canvas::gradient::Linear::new(Point::new(0.0, 0.0), Point::new(0.0, fade_h))
-            .add_stop(0.0, p.bg_primary)
-            .add_stop(1.0, with_alpha(p.bg_primary, 0.0));
-        frame.fill(&top_mask, Gradient::Linear(top_grad));
-
-        let bot_mask = Path::rectangle(Point::new(0.0, h - fade_h), Size::new(w, fade_h));
-        let bot_grad =
-            canvas::gradient::Linear::new(Point::new(0.0, h - fade_h), Point::new(0.0, h))
-                .add_stop(0.0, with_alpha(p.bg_primary, 0.0))
-                .add_stop(1.0, p.bg_primary);
-        frame.fill(&bot_mask, Gradient::Linear(bot_grad));
 
         vec![frame.into_geometry()]
     }
@@ -275,10 +268,7 @@ pub fn view<'a, M: Clone + 'a>(
     let header = container(
         text(props.track_title.unwrap_or(t.lyrics))
             .size(13)
-            .font(Font {
-                weight: iced::font::Weight::Semibold,
-                ..Font::with_name("Microsoft YaHei")
-            })
+            .font(font_semibold())
             .color(p.text_secondary)
             .wrapping(text::Wrapping::None),
     )

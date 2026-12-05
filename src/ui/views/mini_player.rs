@@ -11,7 +11,7 @@ use iced::{
 
 use crate::i18n::Texts;
 use crate::ui::icons::{icon_svg, IconKind};
-use crate::ui::theme::{tooltip_container_style, with_alpha, UiPalette};
+use crate::ui::theme::{font_semibold, tooltip_container_style, with_alpha, UiPalette};
 use crate::utils::playback::{format_time, PlayMode};
 
 /// 迷你播放器视图参数
@@ -102,16 +102,14 @@ impl<M: Clone> canvas::Program<M> for MiniProgressCanvas<M> {
         };
 
         let bg =
-            Path::rounded_rectangle(Point::new(0.0, cy - h * 0.5), Size::new(w, h), 2.0.into());
+            Path::rounded_rectangle(Point::new(0.0, cy - h * 0.5), Size::new(w, h), 1.8.into());
         frame.fill(&bg, self.palette.track_bg);
 
         let fill_w = w * ratio;
         if fill_w > 0.5 {
-            let fg = Path::rounded_rectangle(
-                Point::new(0.0, cy - h * 0.5),
-                Size::new(fill_w, h),
-                2.0.into(),
-            );
+            let fg_r = 1.8_f32.min(fill_w * 0.45).into();
+            let fg =
+                Path::rounded_rectangle(Point::new(0.0, cy - h * 0.5), Size::new(fill_w, h), fg_r);
             let grad = canvas::gradient::Linear::new(Point::new(0.0, 0.0), Point::new(w, 0.0))
                 .add_stop(0.0, self.palette.brand_from)
                 .add_stop(1.0, self.palette.brand_to);
@@ -221,10 +219,7 @@ pub fn view<'a, M: Clone + 'a>(
         container(
             text("FlashMusic")
                 .size(11)
-                .font(Font {
-                    weight: iced::font::Weight::Semibold,
-                    ..Font::with_name("Microsoft YaHei")
-                })
+                .font(font_semibold())
                 .color(p.text_secondary),
         )
         .width(Length::Fill)
@@ -278,10 +273,7 @@ pub fn view<'a, M: Clone + 'a>(
     let title_row = container(
         text(props.track_title.unwrap_or(t.no_songs))
             .size(12)
-            .font(Font {
-                weight: iced::font::Weight::Semibold,
-                ..Font::with_name("Microsoft YaHei")
-            })
+            .font(font_semibold())
             .color(if has_track {
                 p.text_primary
             } else {

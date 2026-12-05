@@ -219,8 +219,6 @@ pub enum Message {
     MaximizedSynced(bool),
     /// 拖动窗口标题栏
     DragWindow,
-    /// 从窗口边缘拖拽缩放
-    DragResize(win::ResizeDirection),
     /// 最小化主窗口
     MinimizeWindow,
     /// 切换最大化/还原
@@ -1086,12 +1084,6 @@ impl App {
                 }
                 Task::none()
             }
-            Message::DragResize(dir) => {
-                if let Some(hwnd) = self.main_hwnd {
-                    win::begin_window_resize(hwnd, dir);
-                }
-                Task::none()
-            }
             Message::MinimizeWindow => {
                 if let Some(id) = self.main_window {
                     return window::minimize(id, true);
@@ -1387,7 +1379,9 @@ impl App {
                 self.song_scroll_y = y;
                 self.song_viewport_h = vp_h.max(200.0);
                 self.song_last_scroll = Some(Instant::now());
-                self.clear_compact_float();
+                if self.state.main_is_lyrics && self.state.side_content == SideContent::Songs {
+                    self.clear_compact_float();
+                }
                 Task::none()
             }
             Message::SongRowClicked(track_id) => {
@@ -2612,10 +2606,6 @@ impl App {
             ));
         }
 
-        if !self.is_maximized {
-            root_layers.push(self.view_resize_borders());
-        }
-
         stack(root_layers)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -3007,83 +2997,6 @@ impl App {
             async move { scanner::scan_folders_async(folders).await },
             Message::SettingsMusicScanFinished,
         )
-    }
-
-    /// 无边框窗口四周 8 方向 5px 透明缩放热区
-    fn view_resize_borders(&self) -> Element<'_, Message> {
-        let edge = 5.0_f32;
-        let corner = 8.0_f32;
-
-        let strip =
-            |w: Length, h: Length, dir: win::ResizeDirection, cursor: mouse::Interaction| {
-                mouse_area(Space::new(w, h))
-                    .interaction(cursor)
-                    .on_press(Message::DragResize(dir))
-            };
-
-        let top_row = row![
-            strip(
-                Length::Fixed(corner),
-                Length::Fixed(edge),
-                win::ResizeDirection::NorthWest,
-                mouse::Interaction::ResizingDiagonallyDown,
-            ),
-            strip(
-                Length::Fill,
-                Length::Fixed(edge),
-                win::ResizeDirection::North,
-                mouse::Interaction::ResizingVertically,
-            ),
-            strip(
-                Length::Fixed(corner),
-                Length::Fixed(edge),
-                win::ResizeDirection::NorthEast,
-                mouse::Interaction::ResizingDiagonallyUp,
-            ),
-        ];
-
-        let mid_row = row![
-            strip(
-                Length::Fixed(edge),
-                Length::Fill,
-                win::ResizeDirection::West,
-                mouse::Interaction::ResizingHorizontally,
-            ),
-            Space::new(Length::Fill, Length::Fill),
-            strip(
-                Length::Fixed(edge),
-                Length::Fill,
-                win::ResizeDirection::East,
-                mouse::Interaction::ResizingHorizontally,
-            ),
-        ]
-        .height(Length::Fill);
-
-        let bot_row = row![
-            strip(
-                Length::Fixed(corner),
-                Length::Fixed(edge),
-                win::ResizeDirection::SouthWest,
-                mouse::Interaction::ResizingDiagonallyUp,
-            ),
-            strip(
-                Length::Fill,
-                Length::Fixed(edge),
-                win::ResizeDirection::South,
-                mouse::Interaction::ResizingVertically,
-            ),
-            strip(
-                Length::Fixed(corner),
-                Length::Fixed(edge),
-                win::ResizeDirection::SouthEast,
-                mouse::Interaction::ResizingDiagonallyDown,
-            ),
-        ];
-
-        column![top_row, mid_row, bot_row]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
     }
 
     /// Iced 订阅（按需驱动动画与窗口/键盘事件，空闲低占用）

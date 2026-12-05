@@ -16,7 +16,8 @@ use crate::models::EqSettings;
 use crate::services::default_apps::DefaultAppStatus;
 use crate::ui::icons::{icon_svg, IconKind};
 use crate::ui::theme::{
-    auto_hide_scrollable_style, hex_to_color, tooltip_container_style, with_alpha, UiPalette,
+    auto_hide_scrollable_style, font_semibold, hex_to_color, scale_alpha, tooltip_container_style,
+    with_alpha, UiPalette,
 };
 use crate::ui::widgets::inline_confirm;
 use crate::utils::accent::ACCENT_PRESETS;
@@ -222,8 +223,8 @@ impl<M: Clone> canvas::Program<M> for EqFadersCanvas<M> {
             |x: f32| -> usize { (((x - bounds.x) / col_w).floor() as isize).clamp(0, 9) as usize };
         let gain_from_y = |y: f32| -> f64 {
             let rel_y = (y - bounds.y - track_top).clamp(0.0, track_h);
-            let pct = 1.0 - (rel_y / track_h); // 顶部 1.0 (+12dB)，底部 0.0 (-12dB)
-            let raw = percent_to_gain(pct as f64);
+            let ratio = rel_y / track_h; // 顶部 0.0 (+12dB)，底部 1.0 (-12dB)
+            let raw = percent_to_gain(ratio as f64);
             (raw * 2.0).round() / 2.0 // 0.5 dB 步进对齐
         };
 
@@ -304,8 +305,8 @@ impl<M: Clone> canvas::Program<M> for EqFadersCanvas<M> {
         for (i, &freq) in BAND_FREQUENCIES.iter().enumerate() {
             let cx = col_w * (i as f32 + 0.5);
             let gain = self.gains[i];
-            let pct = gain_to_percent(gain); // 0.0 (-12) .. 1.0 (+12)
-            let thumb_y = track_top + (1.0 - pct) * track_h;
+            let pct = (gain_to_percent(gain) / 100.0).clamp(0.0, 1.0); // 顶部 0.0 (+12dB) .. 底部 1.0 (-12dB)
+            let thumb_y = track_top + pct * track_h;
             let active = self.enabled
                 && (state.hovered_band == Some(i)
                     || self.dragging_band == Some(i)
@@ -315,7 +316,7 @@ impl<M: Clone> canvas::Program<M> for EqFadersCanvas<M> {
             frame.fill_text(CanvasText {
                 content: format_gain(gain),
                 position: Point::new(cx, 10.0),
-                color: with_alpha(if active { p.accent } else { p.text_secondary }, alpha),
+                color: scale_alpha(if active { p.accent } else { p.text_secondary }, alpha),
                 size: 10.0.into(),
                 font: Font::with_name("Segoe UI"),
                 horizontal_alignment: iced::alignment::Horizontal::Center,
@@ -323,20 +324,20 @@ impl<M: Clone> canvas::Program<M> for EqFadersCanvas<M> {
                 ..Default::default()
             });
 
-            // 6×112 竖向底轨
+            // 6×112 竖向底轨（半径 2.5 避免 radius == track_w/2 退化）
             let rail = Path::rounded_rectangle(
                 Point::new(cx - track_w * 0.5, track_top),
                 Size::new(track_w, track_h),
-                3.0.into(),
+                2.5.into(),
             );
-            frame.fill(&rail, with_alpha(p.track_bg, alpha));
+            frame.fill(&rail, scale_alpha(p.track_bg, alpha));
 
             // 50% 中心基准横线
             let center_line = Path::line(Point::new(cx - 8.0, mid_y), Point::new(cx + 8.0, mid_y));
             frame.stroke(
                 &center_line,
                 Stroke::default()
-                    .with_color(with_alpha(p.border_strong, alpha))
+                    .with_color(scale_alpha(p.border_strong, alpha))
                     .with_width(1.0),
             );
 
@@ -344,12 +345,13 @@ impl<M: Clone> canvas::Program<M> for EqFadersCanvas<M> {
             let fill_top = thumb_y.min(mid_y);
             let fill_h = (thumb_y - mid_y).abs();
             if fill_h > 0.5 {
+                let bar_r = 2.5_f32.min(fill_h * 0.45).into();
                 let bar = Path::rounded_rectangle(
                     Point::new(cx - track_w * 0.5, fill_top),
                     Size::new(track_w, fill_h),
-                    3.0.into(),
+                    bar_r,
                 );
-                frame.fill(&bar, with_alpha(p.accent, alpha));
+                frame.fill(&bar, scale_alpha(p.accent, alpha));
             }
 
             // 拇指横块（常态 16×8，悬停/拖动 19×10）
@@ -363,13 +365,13 @@ impl<M: Clone> canvas::Program<M> for EqFadersCanvas<M> {
                 Size::new(tw, th),
                 3.0.into(),
             );
-            frame.fill(&thumb, with_alpha(p.accent, alpha));
+            frame.fill(&thumb, scale_alpha(p.accent, alpha));
 
             // 底部频点标签
             frame.fill_text(CanvasText {
                 content: format_band_label(freq),
                 position: Point::new(cx, track_top + track_h + 16.0),
-                color: with_alpha(p.text_tertiary, alpha),
+                color: scale_alpha(p.text_tertiary, alpha),
                 size: 10.0.into(),
                 font: Font::with_name("Segoe UI"),
                 horizontal_alignment: iced::alignment::Horizontal::Center,
@@ -423,10 +425,7 @@ pub fn view<'a, M: Clone + 'a>(
                 back_btn,
                 text(t.settings_title)
                     .size(13)
-                    .font(Font {
-                        weight: iced::font::Weight::Semibold,
-                        ..Font::with_name("Microsoft YaHei")
-                    })
+                    .font(font_semibold())
                     .color(p.text_primary),
             ]
             .spacing(8)
@@ -546,10 +545,7 @@ fn view_general<'a, M: Clone + 'a>(
             row![
                 text("FlashMusic")
                     .size(14)
-                    .font(Font {
-                        weight: iced::font::Weight::Semibold,
-                        ..Font::with_name("Microsoft YaHei")
-                    })
+                    .font(font_semibold())
                     .color(p.text_primary),
                 text("v0.1.0").size(11).color(p.text_tertiary),
             ]
@@ -807,10 +803,7 @@ fn view_default_apps<'a, M: Clone + 'a>(
             row![
                 text(st.ext.to_ascii_uppercase())
                     .size(12)
-                    .font(Font {
-                        weight: iced::font::Weight::Semibold,
-                        ..Font::with_name("Segoe UI")
-                    })
+                    .font(font_semibold())
                     .color(p.text_primary)
                     .width(Length::Fill),
                 status_el,
@@ -1015,10 +1008,7 @@ fn view_sound<'a, M: Clone + 'a>(
     let bypass_row = row![
         text(t.eq_bypass)
             .size(13)
-            .font(Font {
-                weight: iced::font::Weight::Semibold,
-                ..Font::with_name("Microsoft YaHei")
-            })
+            .font(font_semibold())
             .color(p.text_primary),
         Space::with_width(Length::Fill),
         capsule_switch(p, bypassed, cb.on_toggle_eq_bypass.clone()),

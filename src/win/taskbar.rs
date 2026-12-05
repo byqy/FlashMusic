@@ -27,7 +27,7 @@ mod imp {
     use super::*;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
         DIB_RGB_COLORS,
@@ -38,7 +38,9 @@ mod imp {
         THBF_ENABLED, THBN_CLICKED, THB_FLAGS, THB_ICON, THB_TOOLTIP, THUMBBUTTON,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateIconIndirect, DestroyIcon, HICON, ICONINFO, WM_COMMAND, WM_NCDESTROY,
+        CreateIconIndirect, DestroyIcon, GetWindowRect, IsZoomed, HICON, HTBOTTOM, HTBOTTOMLEFT,
+        HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICONINFO, WM_COMMAND,
+        WM_NCDESTROY, WM_NCHITTEST,
     };
 
     const BTN_PREV: u32 = 1001;
@@ -163,7 +165,48 @@ mod imp {
         _uid: usize,
         _ref_data: usize,
     ) -> LRESULT {
-        if msg == WM_COMMAND {
+        if msg == WM_NCHITTEST {
+            if !IsZoomed(hwnd).as_bool() {
+                let mut rect = RECT::default();
+                if GetWindowRect(hwnd, &mut rect).is_ok() {
+                    let x = (lparam.0 as i32 & 0xFFFF) as i16 as i32;
+                    let y = ((lparam.0 as i32 >> 16) & 0xFFFF) as i16 as i32;
+                    let edge = 6;
+                    let corner = 10;
+                    let left = x >= rect.left && x < rect.left + edge;
+                    let right = x <= rect.right && x > rect.right - edge;
+                    let top = y >= rect.top && y < rect.top + edge;
+                    let bottom = y <= rect.bottom && y > rect.bottom - edge;
+                    let c_left = x >= rect.left && x < rect.left + corner;
+                    let c_right = x <= rect.right && x > rect.right - corner;
+                    let c_top = y >= rect.top && y < rect.top + corner;
+                    let c_bottom = y <= rect.bottom && y > rect.bottom - corner;
+
+                    let hit = if c_top && c_left {
+                        Some(HTTOPLEFT)
+                    } else if c_top && c_right {
+                        Some(HTTOPRIGHT)
+                    } else if c_bottom && c_left {
+                        Some(HTBOTTOMLEFT)
+                    } else if c_bottom && c_right {
+                        Some(HTBOTTOMRIGHT)
+                    } else if left {
+                        Some(HTLEFT)
+                    } else if right {
+                        Some(HTRIGHT)
+                    } else if top {
+                        Some(HTTOP)
+                    } else if bottom {
+                        Some(HTBOTTOM)
+                    } else {
+                        None
+                    };
+                    if let Some(code) = hit {
+                        return LRESULT(code as isize);
+                    }
+                }
+            }
+        } else if msg == WM_COMMAND {
             let notify = ((wparam.0 >> 16) & 0xFFFF) as u32;
             let btn_id = (wparam.0 & 0xFFFF) as u32;
             if notify == THBN_CLICKED {

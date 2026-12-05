@@ -402,16 +402,24 @@ impl Engine {
                 horizontal_alignment,
                 vertical_alignment,
                 shaping,
-                clip_bounds: text_bounds, // TODO
+                clip_bounds: text_bounds,
             } => {
                 let physical_bounds = *text_bounds * transformation;
 
-                if !clip_bounds.intersects(&physical_bounds) {
+                let Some(effective_clip) =
+                    clip_bounds.intersection(&physical_bounds)
+                else {
                     return;
+                };
+
+                let custom_clip = effective_clip != clip_bounds;
+                if custom_clip {
+                    adjust_clip_mask(clip_mask, effective_clip);
                 }
 
-                let clip_mask = (!physical_bounds.is_within(&clip_bounds))
-                    .then_some(clip_mask as &_);
+                let active_mask = (custom_clip
+                    || !physical_bounds.is_within(&clip_bounds))
+                .then_some(clip_mask as &_);
 
                 self.text_pipeline.draw_cached(
                     content,
@@ -424,9 +432,13 @@ impl Engine {
                     *vertical_alignment,
                     *shaping,
                     pixels,
-                    clip_mask,
+                    active_mask,
                     transformation,
                 );
+
+                if custom_clip {
+                    adjust_clip_mask(clip_mask, clip_bounds);
+                }
             }
             Text::Raw {
                 raw,

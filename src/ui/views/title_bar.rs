@@ -4,13 +4,13 @@ use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Gradient, Path};
 use iced::widget::{button, container, mouse_area, row, text, text_input, tooltip, Space};
 use iced::{
-    Alignment, Background, Border, Color, Element, Font, Length, Point, Rectangle, Renderer,
-    Shadow, Size, Theme,
+    Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Renderer, Shadow,
+    Size, Theme,
 };
 
 use crate::i18n::Texts;
 use crate::ui::icons::{icon_svg, IconKind};
-use crate::ui::theme::{tooltip_container_style, with_alpha, UiPalette};
+use crate::ui::theme::{font_semibold, tooltip_container_style, with_alpha, UiPalette};
 
 /// 搜索输入框全局唯一 ID（用于 Ctrl+F 与清空后重新聚焦）
 pub fn search_input_id() -> text_input::Id {
@@ -107,10 +107,7 @@ pub fn view<'a, M: Clone + 'a>(
         logo,
         text("FlashMusic")
             .size(12)
-            .font(Font {
-                weight: iced::font::Weight::Semibold,
-                ..Font::with_name("Microsoft YaHei")
-            })
+            .font(font_semibold())
             .color(p.text_primary),
     ]
     .spacing(9)

@@ -48,7 +48,8 @@ impl<M> canvas::Program<M> for PlayingBarsProgram {
             let x = start_x + i as f32 * (bar_w + gap);
             let y = bottom_y - h;
 
-            let rect = Path::rounded_rectangle(Point::new(x, y), Size::new(bar_w, h), 1.0.into());
+            // 2px 细条直接用精确矩形绘制，避免 rounded_rectangle 半径 == 宽度/2 的弧线退化
+            let rect = Path::rectangle(Point::new(x, y), Size::new(bar_w, h));
             frame.fill(&rect, self.color);
         }
 

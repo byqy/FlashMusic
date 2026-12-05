@@ -189,6 +189,15 @@ impl Renderer {
                 }
 
                 for group in &layer.text {
+                    let Some(new_clip_bounds) = (group.clip_bounds()
+                        * scale_factor)
+                        .intersection(&clip_bounds)
+                    else {
+                        continue;
+                    };
+
+                    engine::adjust_clip_mask(clip_mask, new_clip_bounds);
+
                     for text in group.as_slice() {
                         self.engine.draw_text(
                             text,
@@ -196,9 +205,11 @@ impl Renderer {
                                 * group.transformation(),
                             pixels,
                             clip_mask,
-                            clip_bounds,
+                            new_clip_bounds,
                         );
                     }
+
+                    engine::adjust_clip_mask(clip_mask, clip_bounds);
                 }
             }
 

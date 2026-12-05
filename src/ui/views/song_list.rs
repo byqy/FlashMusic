@@ -16,7 +16,7 @@ use crate::i18n::Texts;
 use crate::models::{Playlist, Track};
 use crate::ui::icons::{icon_svg, IconKind};
 use crate::ui::theme::{
-    auto_hide_scrollable_style, tooltip_container_style, with_alpha, UiPalette,
+    auto_hide_scrollable_style, scale_alpha, tooltip_container_style, with_alpha, UiPalette,
 };
 use crate::ui::widgets::{inline_confirm, playing_bars};
 use crate::utils::marquee::marquee_metrics;
@@ -484,9 +484,9 @@ fn song_row<'a, 'b, M: Clone + 'a>(
     }
 
     let row_bg = if is_current_here {
-        Some(Background::Color(with_alpha(p.accent_soft, alpha)))
+        Some(Background::Color(scale_alpha(p.accent_soft, alpha)))
     } else if is_hovered {
-        Some(Background::Color(with_alpha(p.hover, alpha)))
+        Some(Background::Color(scale_alpha(p.hover, alpha)))
     } else {
         None
     };
@@ -738,15 +738,11 @@ pub fn view_compact_float_actions<'a, M: Clone + 'a>(
                 .style(move |_theme: &Theme| container::Style {
                     background: Some(Background::Color(p.bg_elevated)),
                     border: Border {
-                        color: p.border,
+                        color: p.border_strong,
                         width: 1.0,
                         radius: 8.0.into(),
                     },
-                    shadow: Shadow {
-                        color: Color::from_rgba(0.0, 0.0, 0.0, 0.30),
-                        offset: iced::Vector::new(0.0, 4.0),
-                        blur_radius: 12.0,
-                    },
+                    shadow: Shadow::default(),
                     ..Default::default()
                 }),
         )
@@ -935,15 +931,11 @@ pub fn view_playlist_menu<'a, M: Clone + 'a>(
     .style(move |_theme: &Theme| container::Style {
         background: Some(Background::Color(p.bg_elevated)),
         border: Border {
-            color: p.border,
+            color: p.border_strong,
             width: 1.0,
             radius: 8.0.into(),
         },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
-            offset: iced::Vector::new(0.0, 6.0),
-            blur_radius: 16.0,
-        },
+        shadow: Shadow::default(),
         ..Default::default()
     });
 

@@ -610,6 +610,9 @@ pub struct App {
     pub song_scroll_y: f32,
     pub song_viewport_h: f32,
     pub song_last_scroll: Option<Instant>,
+    /// 缓存当前视图过滤结果与收藏 ID 集合，避免高频滚轮/悬停/动画帧重复克隆整库与重跑拼音搜索
+    pub cached_filtered_tracks: Vec<crate::models::Track>,
+    pub cached_fav_set: HashSet<String>,
     pub hovered_track: Option<(String, usize)>,
     pub compact_float_hovered: bool,
     pub compact_float_leave_at: Option<Instant>,
@@ -683,6 +686,9 @@ impl App {
             ..Default::default()
         });
 
+        let cached_filtered_tracks = state.filtered_tracks();
+        let cached_fav_set: HashSet<String> = state.favorite_track_ids.iter().cloned().collect();
+
         let app = Self {
             state,
             audio,
@@ -734,6 +740,8 @@ impl App {
             song_scroll_y: 0.0,
             song_viewport_h: 500.0,
             song_last_scroll: None,
+            cached_filtered_tracks,
+            cached_fav_set,
             hovered_track: None,
             compact_float_hovered: false,
             compact_float_leave_at: None,
@@ -1104,12 +1112,20 @@ impl App {
         self.marquee_started_at = None;
     }
 
+    fn rebuild_list_cache(&mut self) {
+        self.cached_filtered_tracks = self.state.filtered_tracks();
+        self.cached_fav_set = self.state.favorite_track_ids.iter().cloned().collect();
+    }
+
     fn scroll_to_current_track_task(&self) -> Task<Message> {
         let Some(cur) = self.state.current_track() else {
             return Task::none();
         };
-        let filtered = self.state.filtered_tracks();
-        let Some(idx) = filtered.iter().position(|t| t.id == cur.id) else {
+        let Some(idx) = self
+            .cached_filtered_tracks
+            .iter()
+            .position(|t| t.id == cur.id)
+        else {
             return Task::none();
         };
         let target_y =
@@ -1123,8 +1139,41 @@ impl App {
         )
     }
 
-    /// Iced 更新函数
+    /// Iced 更新函数（高频交互/动画消息跳过列表缓存重建，确保万首曲库 O(1) 零卡顿）
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let skip_cache_refresh = matches!(
+            message,
+            Message::AnimationTick(_)
+                | Message::BackgroundEventsTick(_)
+                | Message::SystemPollTick(_)
+                | Message::SongListScrolled(_, _)
+                | Message::SongRowEntered(_, _)
+                | Message::SongRowExited(_)
+                | Message::CompactFloatHovered(_)
+                | Message::SidebarPlaylistEntered(_)
+                | Message::SidebarPlaylistExited(_)
+                | Message::SidebarScrolled
+                | Message::PanelEntered(_)
+                | Message::PanelExited(_)
+                | Message::HandleEntered(_)
+                | Message::HandleExited(_)
+                | Message::CloseButtonHovered(_)
+                | Message::SearchBoxHovered(_)
+                | Message::VolumeHovered(_)
+                | Message::GlobalCursorMoved(_)
+                | Message::GlobalMousePressed(_)
+                | Message::SettingsScrolled
+                | Message::WindowResized(_, _)
+                | Message::Noop
+        );
+        let task = self.handle_message(message);
+        if !skip_cache_refresh {
+            self.rebuild_list_cache();
+        }
+        task
+    }
+
+    fn handle_message(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::MainWindowOpened(id) => {
                 self.main_window = Some(id);
@@ -1337,6 +1386,7 @@ impl App {
                     self.show_settings = false;
                     // 释放键盘焦点，但保持搜索框点击前的展开宽度不变（防收窄跳动）
                     self.search_focused = false;
+                    self.rebuild_list_cache();
                     return Task::batch([
                         iced::widget::focus_next(),
                         self.scroll_to_current_track_task(),
@@ -1638,8 +1688,10 @@ impl App {
                     // 标题栏高 36px，列表顶内边距 6px
                     let rel_y = (pt.y - 36.0 - 6.0 + self.song_scroll_y).max(0.0);
                     let hit_idx = (rel_y / ROW_HEIGHT).floor() as usize;
-                    let filtered = self.state.filtered_tracks();
-                    self.drop_target_id = filtered.get(hit_idx).map(|t| t.id.clone());
+                    self.drop_target_id = self
+                        .cached_filtered_tracks
+                        .get(hit_idx)
+                        .map(|t| t.id.clone());
                 }
                 Task::none()
             }
@@ -2972,8 +3024,6 @@ impl App {
                 )
             };
 
-            let filtered = self.state.filtered_tracks();
-            let fav_set: HashSet<String> = self.state.favorite_track_ids.iter().cloned().collect();
             let scroll_vis = self
                 .song_last_scroll
                 .map(|ts| ts.elapsed() < Duration::from_millis(2000))
@@ -2994,7 +3044,7 @@ impl App {
                 song_list::SongListProps {
                     palette: p,
                     texts: t,
-                    filtered_tracks: &filtered,
+                    filtered_tracks: &self.cached_filtered_tracks,
                     total_library_tracks: self.state.tracks.len(),
                     search_query: &self.state.search_query,
                     active_playlist_id: self.state.active_playlist_id.as_deref(),
@@ -3007,7 +3057,7 @@ impl App {
                     scroll_y: self.song_scroll_y,
                     viewport_h: self.song_viewport_h,
                     scrollbar_visible: scroll_vis,
-                    favorite_ids: &fav_set,
+                    favorite_ids: &self.cached_fav_set,
                     hovered_track_id: self.hovered_track.as_ref().map(|(id, _)| id.as_str()),
                     dragging_track_id: self.dragging_track_id.as_deref(),
                     drop_target_id: self.drop_target_id.as_deref(),
@@ -3233,7 +3283,7 @@ impl App {
                 iced::Event::Window(window::Event::Focused) => Some(Message::WindowFocused(id)),
                 _ => None,
             }),
-            iced::time::every(Duration::from_millis(60)).map(Message::BackgroundEventsTick),
+            iced::time::every(Duration::from_millis(120)).map(Message::BackgroundEventsTick),
             iced::time::every(Duration::from_secs(2)).map(Message::SystemPollTick),
         ];
         // 仅在真正按住拖拽歌曲排序时才订阅全局 CursorMoved，避免平时每像素移动触发全树重绘！

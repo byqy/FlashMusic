@@ -502,8 +502,10 @@ pub enum Message {
     SettingsColorHueChanged(f32, bool),
     /// 设置页：取色板 HEX 输入变更
     SettingsColorHexInput(String),
-    /// 设置页：关闭取色板并落盘
-    SettingsColorPickerClose,
+    /// 设置页：点击勾选确认保存取色板颜色
+    SettingsColorPickerConfirm,
+    /// 设置页：直接关闭/取消取色板（恢复打开前的主题色，不落盘）
+    SettingsColorPickerCancel,
     /// 设置页：切换关闭行为
     SettingsSetCloseToTray(bool),
     /// 设置页：开关桌面歌词
@@ -596,6 +598,7 @@ pub struct App {
     pub show_settings: bool,
     pub settings_tab: SettingsTab,
     pub color_picker_open: bool,
+    pub color_picker_original_accent: Option<String>,
     pub color_picker_hsv: (f32, f32, f32),
     pub color_picker_hex: String,
     pub color_picker_dragging_sv: bool,
@@ -734,6 +737,7 @@ impl App {
             show_settings: false,
             settings_tab: SettingsTab::General,
             color_picker_open: false,
+            color_picker_original_accent: None,
             color_picker_hsv: (258.0, 0.62, 0.96),
             color_picker_hex: "#8b5cf6".to_string(),
             color_picker_dragging_sv: false,
@@ -2257,6 +2261,7 @@ impl App {
             }
             Message::SettingsSetAccent(hex) => {
                 self.color_picker_open = false;
+                self.color_picker_original_accent = None;
                 self.color_picker_dragging_sv = false;
                 self.color_picker_dragging_hue = false;
                 self.state.accent_color = crate::utils::accent::normalize_accent(&hex);
@@ -2265,18 +2270,20 @@ impl App {
                 Task::none()
             }
             Message::SettingsPickCustomAccent => {
-                self.color_picker_open = !self.color_picker_open;
+                if self.color_picker_open {
+                    return self.update(Message::SettingsColorPickerCancel);
+                }
+                self.color_picker_open = true;
+                self.color_picker_original_accent = Some(self.state.accent_color.clone());
                 self.color_picker_dragging_sv = false;
                 self.color_picker_dragging_hue = false;
-                if self.color_picker_open {
-                    let init_hex = if self.state.accent_color == "default" {
-                        "#8b5cf6".to_string()
-                    } else {
-                        self.state.accent_color.clone()
-                    };
-                    self.color_picker_hsv = settings_view::hex_to_hsv(&init_hex);
-                    self.color_picker_hex = init_hex;
-                }
+                let init_hex = if self.state.accent_color == "default" {
+                    "#8b5cf6".to_string()
+                } else {
+                    self.state.accent_color.clone()
+                };
+                self.color_picker_hsv = settings_view::hex_to_hsv(&init_hex);
+                self.color_picker_hex = init_hex;
                 Task::none()
             }
             Message::SettingsColorSvChanged(s, v, dragging) => {
@@ -2289,18 +2296,14 @@ impl App {
                     self.color_picker_hsv.2,
                 );
                 self.color_picker_hex = hex.clone();
+                // 仅实时预览，不落盘；需点击勾选确认后才正式保存
                 self.state.accent_color = hex;
                 self.palette = UiPalette::resolve(
                     &self.state.theme,
                     self.system_dark,
                     &self.state.accent_color,
                 );
-                if !dragging {
-                    self.refresh_visuals();
-                    let _ = storage::save_state(&self.state.to_persisted());
-                } else {
-                    self.push_desktop_lyrics_snapshot();
-                }
+                self.push_desktop_lyrics_snapshot();
                 Task::none()
             }
             Message::SettingsColorHueChanged(h, dragging) => {
@@ -2313,18 +2316,14 @@ impl App {
                     self.color_picker_hsv.2,
                 );
                 self.color_picker_hex = hex.clone();
+                // 仅实时预览，不落盘；需点击勾选确认后才正式保存
                 self.state.accent_color = hex;
                 self.palette = UiPalette::resolve(
                     &self.state.theme,
                     self.system_dark,
                     &self.state.accent_color,
                 );
-                if !dragging {
-                    self.refresh_visuals();
-                    let _ = storage::save_state(&self.state.to_persisted());
-                } else {
-                    self.push_desktop_lyrics_snapshot();
-                }
+                self.push_desktop_lyrics_snapshot();
                 Task::none()
             }
             Message::SettingsColorHexInput(raw) => {
@@ -2340,17 +2339,38 @@ impl App {
                     let norm = crate::utils::accent::normalize_accent(&candidate);
                     self.color_picker_hsv = settings_view::hex_to_hsv(&norm);
                     self.state.accent_color = norm;
-                    self.refresh_visuals();
-                    let _ = storage::save_state(&self.state.to_persisted());
+                    self.palette = UiPalette::resolve(
+                        &self.state.theme,
+                        self.system_dark,
+                        &self.state.accent_color,
+                    );
+                    self.push_desktop_lyrics_snapshot();
                 }
                 Task::none()
             }
-            Message::SettingsColorPickerClose => {
+            Message::SettingsColorPickerConfirm => {
+                let hex = settings_view::hsv_to_hex(
+                    self.color_picker_hsv.0,
+                    self.color_picker_hsv.1,
+                    self.color_picker_hsv.2,
+                );
+                self.state.accent_color = crate::utils::accent::normalize_accent(&hex);
                 self.color_picker_open = false;
+                self.color_picker_original_accent = None;
                 self.color_picker_dragging_sv = false;
                 self.color_picker_dragging_hue = false;
                 self.refresh_visuals();
                 let _ = storage::save_state(&self.state.to_persisted());
+                Task::none()
+            }
+            Message::SettingsColorPickerCancel => {
+                if let Some(orig) = self.color_picker_original_accent.take() {
+                    self.state.accent_color = orig;
+                }
+                self.color_picker_open = false;
+                self.color_picker_dragging_sv = false;
+                self.color_picker_dragging_hue = false;
+                self.refresh_visuals();
                 Task::none()
             }
             Message::SettingsSetCloseToTray(val) => {
@@ -2693,7 +2713,7 @@ impl App {
                     } else if self.creating_playlist {
                         return self.update(Message::SidebarCancelCreate);
                     } else if self.color_picker_open {
-                        return self.update(Message::SettingsColorPickerClose);
+                        return self.update(Message::SettingsColorPickerCancel);
                     } else if self.show_settings {
                         self.show_settings = false;
                     } else if self.search_focused || self.search_expanded {
@@ -3542,7 +3562,8 @@ impl App {
                 on_color_sv_change: Message::SettingsColorSvChanged,
                 on_color_hue_change: Message::SettingsColorHueChanged,
                 on_color_hex_input: Message::SettingsColorHexInput,
-                on_color_picker_close: Message::SettingsColorPickerClose,
+                on_color_picker_confirm: Message::SettingsColorPickerConfirm,
+                on_color_picker_cancel: Message::SettingsColorPickerCancel,
                 on_set_close_to_tray: Message::SettingsSetCloseToTray,
                 on_toggle_desktop_lyrics: Message::SettingsToggleDesktopLyrics,
                 on_desktop_lyrics_font_change: Message::SettingsDesktopLyricsFontChanged,

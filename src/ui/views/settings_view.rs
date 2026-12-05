@@ -100,7 +100,8 @@ pub struct SettingsViewCallbacks<M> {
     pub on_color_sv_change: fn(f32, f32, bool) -> M,
     pub on_color_hue_change: fn(f32, bool) -> M,
     pub on_color_hex_input: fn(String) -> M,
-    pub on_color_picker_close: M,
+    pub on_color_picker_confirm: M,
+    pub on_color_picker_cancel: M,
     pub on_set_close_to_tray: fn(bool) -> M,
     pub on_toggle_desktop_lyrics: M,
     pub on_desktop_lyrics_font_change: fn(u32) -> M,
@@ -950,7 +951,7 @@ pub fn view<'a, M: Clone + 'a>(
 
         let hex_input = text_input("#8b5cf6", props.color_picker_hex)
             .on_input(cb.on_color_hex_input)
-            .on_submit(cb.on_color_picker_close.clone())
+            .on_submit(cb.on_color_picker_confirm.clone())
             .size(12)
             .padding([6, 8])
             .width(104.0)
@@ -995,7 +996,7 @@ pub fn view<'a, M: Clone + 'a>(
                 shadow: Shadow::default(),
             }
         })
-        .on_press(cb.on_color_picker_close.clone());
+        .on_press(cb.on_color_picker_confirm);
 
         let picker_header = row![
             text(t.custom_color)
@@ -1027,7 +1028,7 @@ pub fn view<'a, M: Clone + 'a>(
                     shadow: Shadow::default(),
                 }
             })
-            .on_press(cb.on_color_picker_close.clone()),
+            .on_press(cb.on_color_picker_cancel.clone()),
         ]
         .align_y(Alignment::Center)
         .width(264.0);
@@ -1067,7 +1068,7 @@ pub fn view<'a, M: Clone + 'a>(
                     ..Default::default()
                 }),
         )
-        .on_press(cb.on_color_picker_close);
+        .on_press(cb.on_color_picker_cancel);
 
         let centered_modal = container(picker_card)
             .width(Length::Fill)

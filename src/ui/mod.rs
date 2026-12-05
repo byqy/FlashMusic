@@ -1359,15 +1359,26 @@ impl App {
                 self.state.search_query = val;
                 self.search_expanded = true;
                 self.search_focused = true;
+                self.song_scroll_y = 0.0;
                 self.sync_search_target(true);
-                Task::none()
+                scrollable::scroll_to(
+                    song_list_scroll_id(),
+                    scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
+                )
             }
             Message::ClearSearch => {
                 self.state.search_query.clear();
                 self.search_expanded = true;
                 self.search_focused = true;
+                self.song_scroll_y = 0.0;
                 self.sync_search_target(true);
-                text_input::focus(search_input_id())
+                Task::batch([
+                    text_input::focus(search_input_id()),
+                    scrollable::scroll_to(
+                        song_list_scroll_id(),
+                        scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
+                    ),
+                ])
             }
             Message::LocateCurrent => {
                 if self.state.current_track().is_some() {
@@ -1473,6 +1484,7 @@ impl App {
             }
             Message::SidebarViewPressed(view_id) => {
                 // 单击立即切换浏览视图（严格保留搜索词且不改 playing_from_playlist_id）
+                let view_changed = self.state.active_playlist_id != view_id;
                 self.state.active_playlist_id = view_id.clone();
                 let now = Instant::now();
                 let is_double = self
@@ -1490,6 +1502,14 @@ impl App {
                     }
                 } else {
                     self.last_sidebar_click = Some((view_id, now));
+                }
+                if view_changed {
+                    self.song_scroll_y = 0.0;
+                    self.hovered_track = None;
+                    return scrollable::scroll_to(
+                        song_list_scroll_id(),
+                        scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
+                    );
                 }
                 Task::none()
             }

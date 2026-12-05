@@ -45,11 +45,14 @@ pub struct VirtualSlice {
     pub bottom_spacer: f32,
 }
 
-/// 计算视口可见区间（上下各留 6 行缓冲）
+/// 计算视口可见区间（上下各留 6 行缓冲，且自动按列表总高夹紧 scroll_y 防止切换短歌单时出现空白）
 pub fn compute_virtual_slice(total: usize, scroll_y: f32, viewport_h: f32) -> VirtualSlice {
-    let first = (scroll_y.max(0.0) / ROW_HEIGHT).floor() as usize;
+    let vp_h = viewport_h.max(200.0);
+    let max_scroll = (total as f32 * ROW_HEIGHT - vp_h).max(0.0);
+    let clamped_y = scroll_y.clamp(0.0, max_scroll);
+    let first = (clamped_y / ROW_HEIGHT).floor() as usize;
     let start = first.saturating_sub(6).min(total);
-    let count = (viewport_h.max(200.0) / ROW_HEIGHT).ceil() as usize + 12;
+    let count = (vp_h / ROW_HEIGHT).ceil() as usize + 12;
     let end = (start + count).min(total);
     VirtualSlice {
         start,
@@ -1087,5 +1090,12 @@ mod tests {
         assert!(slice.end - slice.start <= 36);
         assert!((slice.top_spacer - 94.0 * ROW_HEIGHT).abs() < 0.01);
         assert!((slice.bottom_spacer - (10_000 - slice.end) as f32 * ROW_HEIGHT).abs() < 0.01);
+
+        // 从大列表深处切到短歌单（总高小于视口）时，应自动夹紧回顶部，绝不出现空白
+        let short = compute_virtual_slice(7, 3400.0, 600.0);
+        assert_eq!(short.start, 0);
+        assert_eq!(short.end, 7);
+        assert_eq!(short.top_spacer, 0.0);
+        assert_eq!(short.bottom_spacer, 0.0);
     }
 }

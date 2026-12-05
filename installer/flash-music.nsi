@@ -7,7 +7,7 @@ Unicode True
 !include "LogicLib.nsh"
 
 !define APP_NAME "FlashMusic"
-!define APP_VERSION "0.1.0"
+!define APP_VERSION "1.0.0"
 !define APP_ID "xyz.byqy.flashmusic"
 !define APP_PROGID "xyz.byqy.flashmusic.audio"
 !define APP_CAP_KEY "Software\Classes\xyz.byqy.flashmusic.Capabilities"

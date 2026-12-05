@@ -39,7 +39,7 @@ try {
     & $MakeNsis /INPUTCHARSET UTF8 (Join-Path $Root "installer\flash-music.nsi")
     if ($LASTEXITCODE -ne 0) { throw "makensis 打包失败" }
 
-    $SetupPath = Join-Path $DistDir "FlashMusic_0.1.0_x64-setup.exe"
+    $SetupPath = Join-Path $DistDir "FlashMusic_1.0.0_x64-setup.exe"
     $SetupSizeMB = [Math]::Round((Get-Item $SetupPath).Length / 1MB, 2)
     Write-Host "打包完成：$SetupPath ($SetupSizeMB MB)" -ForegroundColor Green
 }

@@ -868,29 +868,33 @@ impl App {
         } else {
             self.state.position
         };
-        let (cur_time_ms, cur_text, next_text, fill_progress) = if has_lyrics {
+        let (cur_time_ms, cur_text, next_text, fill_progress, line_duration_ms) = if has_lyrics {
             let idx = find_active_line_index(&self.state.current_lyrics, cur_pos);
             if let Some(i) = idx {
                 let cur = &self.state.current_lyrics[i];
                 let next_line = self.state.current_lyrics.get(i + 1);
                 let fill = lyric_fill_progress(cur_pos, cur.time, next_line.map(|n| n.time));
-                // 按 0.5% 步进量化，视觉完全无感且避免微小浮点抖动触发无谓的 UpdateLayeredWindow 重绘
+                let dur_sec = next_line
+                    .map(|n| (n.time - cur.time).max(0.2))
+                    .unwrap_or(5.0);
                 let fill_q = (fill * 200.0).round() / 200.0;
                 (
                     (cur.time * 1000.0).round() as i64,
                     cur.text.clone(),
                     next_line.map(|n| n.text.clone()).unwrap_or_default(),
                     fill_q,
+                    (dur_sec * 1000.0).round() as u32,
                 )
             } else {
                 let first = self.state.current_lyrics[0].text.clone();
-                (0, first, String::new(), 0.0)
+                (0, first, String::new(), 0.0, 5000)
             }
         } else {
-            (0, String::new(), String::new(), 0.0)
+            (0, String::new(), String::new(), 0.0, 5000)
         };
 
         let c = self.palette.brand_to;
+        let is_playing_now = self.state.is_playing && !self.seeking;
         let snap = DesktopLyricsSnapshot {
             track_id,
             track_title,
@@ -899,6 +903,8 @@ impl App {
             cur_text,
             next_text,
             fill_progress,
+            line_duration_ms,
+            is_playing: is_playing_now,
             font_size: self.state.desktop_lyrics_font_size,
             is_dark: self.palette.is_dark,
             brand_to_rgb: (
@@ -907,7 +913,24 @@ impl App {
                 (c.b * 255.0).round() as u8,
             ),
         };
-        if self.last_desktop_lyrics_snapshot.as_ref() != Some(&snap) {
+        // 播放期间同句内由桌面歌词线程本地 20fps 推演扫词，仅在切行/切歌/起停/字号/配色变化或拖动进度时推送
+        let same_playing_line = is_playing_now
+            && self
+                .last_desktop_lyrics_snapshot
+                .as_ref()
+                .is_some_and(|prev| {
+                    prev.is_playing
+                        && prev.track_id == snap.track_id
+                        && prev.has_lyrics == snap.has_lyrics
+                        && prev.cur_time_ms == snap.cur_time_ms
+                        && prev.cur_text == snap.cur_text
+                        && prev.next_text == snap.next_text
+                        && prev.line_duration_ms == snap.line_duration_ms
+                        && prev.font_size == snap.font_size
+                        && prev.is_dark == snap.is_dark
+                        && prev.brand_to_rgb == snap.brand_to_rgb
+                });
+        if !same_playing_line && self.last_desktop_lyrics_snapshot.as_ref() != Some(&snap) {
             self.desktop_lyrics.update_snapshot(snap.clone());
             self.last_desktop_lyrics_snapshot = Some(snap);
         }
@@ -3650,17 +3673,7 @@ impl App {
                 iced::Event::Window(window::Event::Focused) => Some(Message::WindowFocused(id)),
                 _ => None,
             }),
-            iced::time::every(
-                if self.main_window.is_none()
-                    && self.state.is_playing
-                    && self.state.desktop_lyrics_enabled
-                {
-                    Duration::from_millis(60)
-                } else {
-                    Duration::from_millis(150)
-                },
-            )
-            .map(Message::BackgroundEventsTick),
+            iced::time::every(Duration::from_millis(160)).map(Message::BackgroundEventsTick),
             iced::time::every(Duration::from_secs(2)).map(Message::SystemPollTick),
         ];
         // 仅在拖拽歌曲排序时订阅全局鼠标移动，避免平时每像素移动触发全树重绘！
@@ -3693,12 +3706,11 @@ impl App {
                 || self.next_confirm_anim.is_some()
                 || self.compact_float_leave_at.is_some()
                 || self.hovered_needs_marquee()
-                || (self.state.is_playing
-                    && (self.state.main_is_lyrics || self.state.desktop_lyrics_enabled))
+                || (self.state.is_playing && self.state.main_is_lyrics)
             {
                 Duration::from_millis(50)
             } else {
-                Duration::from_millis(100)
+                Duration::from_millis(120)
             };
             subs.push(iced::time::every(interval).map(Message::AnimationTick));
         }

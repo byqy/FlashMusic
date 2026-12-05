@@ -11,8 +11,12 @@ pub struct DesktopLyricsSnapshot {
     pub cur_time_ms: i64,
     pub cur_text: String,
     pub next_text: String,
-    /// 当前句双色扫描进度（0.0 ~ 1.0）
+    /// 当前句双色扫描初始进度（0.0 ~ 1.0）
     pub fill_progress: f32,
+    /// 当前句持续时长（毫秒，用于桌面歌词线程独立本地推演扫词进度，免主窗口高频心跳）
+    pub line_duration_ms: u32,
+    /// 当前是否正在播放（暂停时停用本地扫词定时器，零 CPU）
+    pub is_playing: bool,
     pub font_size: u32,
     pub is_dark: bool,
     pub brand_to_rgb: (u8, u8, u8),
@@ -172,6 +176,7 @@ mod imp {
 
     pub const WM_APP_CMD: u32 = WM_APP + 101;
     const TIMER_ROLL: usize = 1;
+    const TIMER_SWEEP: usize = 2;
     const LOGICAL_W: f32 = 720.0;
     const LOGICAL_H: f32 = 132.0;
 
@@ -185,6 +190,8 @@ mod imp {
         phys_w: i32,
         phys_h: i32,
         snapshot: DesktopLyricsSnapshot,
+        snap_received_at: Instant,
+        sweep_timer_active: bool,
         last_line_key: String,
         leaving_lines: Option<(String, String)>,
         roll_started_at: Option<Instant>,
@@ -278,6 +285,32 @@ mod imp {
             self.fmt_next = make_text_format(&self.dwrite_factory, next_px, false);
             self.fmt_idle = make_text_format(&self.dwrite_factory, idle_px, false);
             self.cached_font_size = fs_u32;
+        }
+
+        fn sync_sweep_timer(&mut self) {
+            let need = self.visible
+                && self.snapshot.has_lyrics
+                && self.snapshot.is_playing
+                && self.snapshot.line_duration_ms > 0;
+            unsafe {
+                if need && !self.sweep_timer_active {
+                    let _ = SetTimer(Some(self.hwnd), TIMER_SWEEP, 50, None);
+                    self.sweep_timer_active = true;
+                } else if !need && self.sweep_timer_active {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_SWEEP);
+                    self.sweep_timer_active = false;
+                }
+            }
+        }
+
+        fn effective_fill_progress(&self) -> f32 {
+            let base = self.snapshot.fill_progress.clamp(0.0, 1.0);
+            if !self.snapshot.is_playing || self.snapshot.line_duration_ms == 0 {
+                return base;
+            }
+            let elapsed_ms = self.snap_received_at.elapsed().as_secs_f32() * 1000.0;
+            let delta = elapsed_ms / (self.snapshot.line_duration_ms as f32).max(1.0);
+            (base + delta).clamp(0.0, 1.0)
         }
 
         fn render(&mut self) {
@@ -504,13 +537,14 @@ mod imp {
                     };
                     let enter_alpha = anim_p.clamp(0.0, 1.0);
 
+                    let fill_now = self.effective_fill_progress();
                     self.draw_karaoke_line(
                         &self.snapshot.cur_text.clone(),
                         font_px,
                         cur_top_base + enter_dy,
                         cur_slot_h,
                         w,
-                        self.snapshot.fill_progress,
+                        fill_now,
                         D2D1_COLOR_F {
                             a: sung_col.a * enter_alpha,
                             ..sung_col
@@ -714,6 +748,7 @@ mod imp {
                         if vis {
                             dirty = true;
                         }
+                        self.sync_sweep_timer();
                     }
                     DesktopLyricsCmd::SetUnlocked(unlocked) => {
                         if self.unlocked != unlocked {
@@ -775,6 +810,8 @@ mod imp {
                         }
                         self.last_line_key = next_key;
                         self.snapshot = next;
+                        self.snap_received_at = Instant::now();
+                        self.sync_sweep_timer();
                         dirty = true;
                     }
                     DesktopLyricsCmd::Shutdown => {
@@ -797,6 +834,7 @@ mod imp {
         fn drop(&mut self) {
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), TIMER_ROLL);
+                let _ = KillTimer(Some(self.hwnd), TIMER_SWEEP);
                 SelectObject(self.mem_dc, self.old_obj);
                 let _ = DeleteObject(self.dib.into());
                 let _ = DeleteDC(self.mem_dc);
@@ -819,7 +857,7 @@ mod imp {
                 });
                 LRESULT(0)
             }
-            WM_TIMER if wparam.0 == TIMER_ROLL => {
+            WM_TIMER if wparam.0 == TIMER_ROLL || wparam.0 == TIMER_SWEEP => {
                 CTX.with(|cell| {
                     if let Some(ref mut ctx) = *cell.borrow_mut() {
                         ctx.render();
@@ -1069,10 +1107,14 @@ mod imp {
                     cur_text: String::new(),
                     next_text: String::new(),
                     fill_progress: 0.0,
+                    line_duration_ms: 5000,
+                    is_playing: false,
                     font_size: 24,
                     is_dark: true,
                     brand_to_rgb: (139, 92, 246),
                 },
+                snap_received_at: Instant::now(),
+                sweep_timer_active: false,
                 last_line_key: String::new(),
                 leaving_lines: None,
                 roll_started_at: None,

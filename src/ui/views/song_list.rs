@@ -231,8 +231,13 @@ pub fn view<'a, 'b, M: Clone + 'a>(
         }
 
         let is_current_here = is_source_here && props.current_track_id == Some(track.id.as_str());
-        let is_hovered = props.hovered_track_id == Some(track.id.as_str());
         let is_dragging_this = props.dragging_track_id == Some(track.id.as_str());
+        // 拖拽排序期间，仅被拖拽行保持悬浮样式，其他行不显示任何悬浮高亮与操作条
+        let is_hovered = if props.dragging_track_id.is_some() {
+            is_dragging_this
+        } else {
+            props.hovered_track_id == Some(track.id.as_str())
+        };
         let drop_edge = effective_drop_slot.and_then(|slot| {
             if slot == row_idx {
                 Some(DropEdge::Top)
@@ -391,7 +396,7 @@ fn song_row<'a, 'b, M: Clone + 'a>(
         &track.title,
         12.0,
         title_color,
-        is_hovered,
+        is_hovered && props.dragging_track_id.is_none(),
         props.marquee_elapsed_secs,
         title_budget,
     );

@@ -1403,12 +1403,18 @@ impl App {
                 Task::none()
             }
             Message::PanelEntered(panel) => {
+                if self.dragging_track_id.is_some() {
+                    return Task::none();
+                }
                 self.hovered_panel = Some(panel);
                 self.handle_fade
                     .sync_targets(self.hovered_panel, self.hovered_handle);
                 Task::none()
             }
             Message::PanelExited(panel) => {
+                if self.dragging_track_id.is_some() {
+                    return Task::none();
+                }
                 if self.hovered_panel == Some(panel) {
                     self.hovered_panel = None;
                     self.hovered_handle = None;
@@ -1418,12 +1424,18 @@ impl App {
                 Task::none()
             }
             Message::HandleEntered(slot) => {
+                if self.dragging_track_id.is_some() {
+                    return Task::none();
+                }
                 self.hovered_handle = Some(slot);
                 self.handle_fade
                     .sync_targets(self.hovered_panel, self.hovered_handle);
                 Task::none()
             }
             Message::HandleExited(slot) => {
+                if self.dragging_track_id.is_some() {
+                    return Task::none();
+                }
                 if self.hovered_handle == Some(slot) {
                     self.hovered_handle = None;
                     self.handle_fade
@@ -1482,6 +1494,9 @@ impl App {
                 Task::none()
             }
             Message::SidebarPlaylistEntered(id) => {
+                if self.dragging_track_id.is_some() {
+                    return Task::none();
+                }
                 let changed = self.hovered_playlist_id.as_deref() != Some(id.as_str());
                 self.hovered_playlist_id = Some(id);
                 if changed {
@@ -1490,6 +1505,9 @@ impl App {
                 Task::none()
             }
             Message::SidebarPlaylistExited(id) => {
+                if self.dragging_track_id.is_some() {
+                    return Task::none();
+                }
                 if self.hovered_playlist_id.as_deref() == Some(id.as_str()) {
                     self.hovered_playlist_id = None;
                     if self.hovered_track.is_none() {
@@ -1638,6 +1656,9 @@ impl App {
                 Task::none()
             }
             Message::SongRowEntered(tid, idx) => {
+                if self.dragging_track_id.is_some() {
+                    return Task::none();
+                }
                 self.compact_float_leave_at = None;
                 let changed = self
                     .hovered_track
@@ -1651,6 +1672,9 @@ impl App {
                 Task::none()
             }
             Message::SongRowExited(tid) => {
+                if self.dragging_track_id.is_some() {
+                    return Task::none();
+                }
                 // 仅当离开的正是当前悬停行时才处理退出，彻底避免从下往上滑动时的同帧覆盖竞态
                 if self.hovered_track.as_ref().map(|(cur, _)| cur.as_str()) != Some(tid.as_str()) {
                     return Task::none();
@@ -1684,6 +1708,8 @@ impl App {
                         .position(|t| t.id == track_id);
                     self.dragging_track_id = Some(track_id);
                     self.drop_target_slot = from_idx;
+                    self.hovered_playlist_id = None;
+                    self.hovered_handle = None;
                 }
                 Task::none()
             }
@@ -2830,8 +2856,9 @@ impl App {
 
         let mut root_layers: Vec<Element<'_, Message>> = vec![main_layout.into()];
 
-        // 紧凑模式行外纵向悬浮操作条（严格右缘对齐所悬停行右缘）
+        // 紧凑模式行外纵向悬浮操作条（严格右缘对齐所悬停行右缘，拖拽期间隐藏）
         if !self.show_settings
+            && self.dragging_track_id.is_none()
             && self.state.main_is_lyrics
             && self.state.side_content == SideContent::Songs
             && self.renaming_track_id.is_none()

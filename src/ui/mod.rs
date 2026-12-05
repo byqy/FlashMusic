@@ -63,6 +63,110 @@ pub enum HandleSlot {
     LyricsLeft,
 }
 
+impl HandleSlot {
+    const fn index(self) -> usize {
+        match self {
+            HandleSlot::PlaylistsRight => 0,
+            HandleSlot::SongsLeft => 1,
+            HandleSlot::SongsRight => 2,
+            HandleSlot::LyricsLeft => 3,
+        }
+    }
+}
+
+/// 四处边缘梯形把手 1.5 秒平滑淡入淡出插值器
+#[derive(Debug, Clone, Copy)]
+pub struct HandleFadeAnim {
+    opacities: [f32; 4],
+    targets: [f32; 4],
+    last_tick: Option<Instant>,
+}
+
+impl HandleFadeAnim {
+    const FADE_DURATION_SECS: f32 = 1.5;
+
+    fn new() -> Self {
+        Self {
+            opacities: [0.0; 4],
+            targets: [0.0; 4],
+            last_tick: None,
+        }
+    }
+
+    fn sync_targets(
+        &mut self,
+        hovered_panel: Option<PanelKind>,
+        hovered_handle: Option<HandleSlot>,
+    ) {
+        let next = [
+            if hovered_panel == Some(PanelKind::Playlists)
+                || hovered_handle == Some(HandleSlot::PlaylistsRight)
+            {
+                1.0
+            } else {
+                0.0
+            },
+            if hovered_panel == Some(PanelKind::Songs)
+                || hovered_handle == Some(HandleSlot::SongsLeft)
+            {
+                1.0
+            } else {
+                0.0
+            },
+            if hovered_panel == Some(PanelKind::Songs)
+                || hovered_handle == Some(HandleSlot::SongsRight)
+            {
+                1.0
+            } else {
+                0.0
+            },
+            if hovered_panel == Some(PanelKind::Lyrics)
+                || hovered_handle == Some(HandleSlot::LyricsLeft)
+            {
+                1.0
+            } else {
+                0.0
+            },
+        ];
+        if next != self.targets {
+            self.targets = next;
+            if self.last_tick.is_none() {
+                self.last_tick = Some(Instant::now());
+            }
+        }
+    }
+
+    fn tick(&mut self, now: Instant) {
+        let dt = self
+            .last_tick
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+            .unwrap_or(0.016)
+            .clamp(0.0, 0.1);
+        let step = dt / Self::FADE_DURATION_SECS;
+        let mut active = false;
+        for i in 0..4 {
+            let diff = self.targets[i] - self.opacities[i];
+            if diff.abs() <= step {
+                self.opacities[i] = self.targets[i];
+            } else {
+                self.opacities[i] = (self.opacities[i] + diff.signum() * step).clamp(0.0, 1.0);
+                active = true;
+            }
+        }
+        self.last_tick = if active { Some(now) } else { None };
+    }
+
+    fn is_animating(&self) -> bool {
+        (0..4).any(|i| (self.targets[i] - self.opacities[i]).abs() > 0.001)
+    }
+
+    fn opacity(&self, slot: HandleSlot) -> f32 {
+        let t = self.opacities[slot.index()].clamp(0.0, 1.0);
+        // 平滑 S 曲线（smoothstep）让 1.5s 淡入淡出更柔和自然
+        t * t * (3.0 - 2.0 * t)
+    }
+}
+
 /// 三面板宽度 280ms 缓动插值器
 #[derive(Debug, Clone, Copy)]
 struct PanelWidthAnim {
@@ -239,10 +343,14 @@ pub enum Message {
     LocateCurrent,
     /// 点击主体空白区（若搜索词为空则收窄搜索框）
     BodyBackgroundPressed,
-    /// 面板悬停进入/离开
-    PanelHovered(Option<PanelKind>),
-    /// 边缘把手悬停进入/离开
-    HandleHovered(Option<HandleSlot>),
+    /// 面板悬停进入
+    PanelEntered(PanelKind),
+    /// 面板悬停离开（仅当与当前悬停面板一致时才清空，避免相邻面板切换竞态）
+    PanelExited(PanelKind),
+    /// 边缘把手悬停进入
+    HandleEntered(HandleSlot),
+    /// 边缘把手悬停离开
+    HandleExited(HandleSlot),
     /// 5 态面板把手动作：主区左缘切换侧栏
     ToggleMainSidebar,
     /// 5 态面板把手动作：收起侧栏
@@ -479,6 +587,7 @@ pub struct App {
     pub search_focused: bool,
     pub hovered_panel: Option<PanelKind>,
     pub hovered_handle: Option<HandleSlot>,
+    pub handle_fade: HandleFadeAnim,
     pub hovered_playlist_id: Option<String>,
     pub last_sidebar_click: Option<(Option<String>, Instant)>,
     pub editing_playlist_id: Option<String>,
@@ -602,6 +711,7 @@ impl App {
             search_focused: false,
             hovered_panel: None,
             hovered_handle: None,
+            handle_fade: HandleFadeAnim::new(),
             hovered_playlist_id: None,
             last_sidebar_click: None,
             editing_playlist_id: None,
@@ -942,6 +1052,7 @@ impl App {
             && self.hovered_track.is_some();
         self.panel_anim.is_animating()
             || self.search_anim.is_animating()
+            || self.handle_fade.is_animating()
             || self.lyric_anim_started.is_some()
             || self.next_confirm_anim.is_some()
             || self.compact_float_leave_at.is_some()
@@ -1200,15 +1311,33 @@ impl App {
                 }
                 Task::none()
             }
-            Message::PanelHovered(panel) => {
-                self.hovered_panel = panel;
-                if panel.is_none() {
+            Message::PanelEntered(panel) => {
+                self.hovered_panel = Some(panel);
+                self.handle_fade
+                    .sync_targets(self.hovered_panel, self.hovered_handle);
+                Task::none()
+            }
+            Message::PanelExited(panel) => {
+                if self.hovered_panel == Some(panel) {
+                    self.hovered_panel = None;
                     self.hovered_handle = None;
+                    self.handle_fade
+                        .sync_targets(self.hovered_panel, self.hovered_handle);
                 }
                 Task::none()
             }
-            Message::HandleHovered(slot) => {
-                self.hovered_handle = slot;
+            Message::HandleEntered(slot) => {
+                self.hovered_handle = Some(slot);
+                self.handle_fade
+                    .sync_targets(self.hovered_panel, self.hovered_handle);
+                Task::none()
+            }
+            Message::HandleExited(slot) => {
+                if self.hovered_handle == Some(slot) {
+                    self.hovered_handle = None;
+                    self.handle_fade
+                        .sync_targets(self.hovered_panel, self.hovered_handle);
+                }
                 Task::none()
             }
             Message::ToggleMainSidebar => {
@@ -2235,6 +2364,7 @@ impl App {
                     .as_secs_f32();
                 self.panel_anim.tick(now, self.window_size.width);
                 self.search_anim.tick(now);
+                self.handle_fade.tick(now);
 
                 // 同步原生音频实时进度并处理自然播完自动切歌
                 if self.state.is_playing {
@@ -2712,8 +2842,8 @@ impl App {
                     .height(Length::Fill)
                     .clip(true),
             )
-            .on_enter(Message::PanelHovered(Some(PanelKind::Playlists)))
-            .on_exit(Message::PanelHovered(None));
+            .on_enter(Message::PanelEntered(PanelKind::Playlists))
+            .on_exit(Message::PanelExited(PanelKind::Playlists));
 
             track_row = track_row.push(panel);
         }
@@ -2831,8 +2961,8 @@ impl App {
                     .height(Length::Fill)
                     .clip(true),
             )
-            .on_enter(Message::PanelHovered(Some(PanelKind::Songs)))
-            .on_exit(Message::PanelHovered(None));
+            .on_enter(Message::PanelEntered(PanelKind::Songs))
+            .on_exit(Message::PanelExited(PanelKind::Songs));
 
             track_row = track_row.push(panel);
         }
@@ -2879,8 +3009,8 @@ impl App {
                     .height(Length::Fill)
                     .clip(true),
             )
-            .on_enter(Message::PanelHovered(Some(PanelKind::Lyrics)))
-            .on_exit(Message::PanelHovered(None));
+            .on_enter(Message::PanelEntered(PanelKind::Lyrics))
+            .on_exit(Message::PanelExited(PanelKind::Lyrics));
 
             track_row = track_row.push(panel);
         }
@@ -2897,8 +3027,9 @@ impl App {
         on_click: Message,
     ) -> Element<'_, Message> {
         let hovered = self.hovered_handle == Some(slot);
-        let handle_el: Element<'_, Message> = if visible || hovered {
-            let h = sidebar_handle(self.palette, flip, hovered);
+        let opacity = self.handle_fade.opacity(slot);
+        let handle_el: Element<'_, Message> = if visible || hovered || opacity > 0.005 {
+            let h = sidebar_handle(self.palette, flip, hovered, opacity);
             mouse_area(
                 container(h)
                     .width(16.0)
@@ -2911,8 +3042,8 @@ impl App {
                     .align_y(Alignment::Center),
             )
             .interaction(mouse::Interaction::Pointer)
-            .on_enter(Message::HandleHovered(Some(slot)))
-            .on_exit(Message::HandleHovered(None))
+            .on_enter(Message::HandleEntered(slot))
+            .on_exit(Message::HandleExited(slot))
             .on_press(on_click)
             .into()
         } else {
@@ -3026,7 +3157,10 @@ impl App {
             iced::time::every(Duration::from_secs(2)).map(Message::SystemPollTick),
         ];
         if self.needs_animation_tick() {
-            let interval = if self.panel_anim.is_animating() || self.search_anim.is_animating() {
+            let interval = if self.panel_anim.is_animating()
+                || self.search_anim.is_animating()
+                || self.handle_fade.is_animating()
+            {
                 Duration::from_millis(16)
             } else {
                 Duration::from_millis(33)

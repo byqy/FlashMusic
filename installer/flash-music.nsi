@@ -44,12 +44,41 @@ Var DeleteAppDataCheckbox
 Var DeleteAppDataState
 
 Function .onInit
-  ; 检测是否已有正在运行的 flash-music.exe，避免覆盖安装时文件被占用
+  ; 检测是否已有正在运行的 flash-music.exe，询问用户是否自动关闭后继续安装
   nsExec::ExecToStack 'cmd /C tasklist /FI "IMAGENAME eq ${EXE_NAME}" | find /I "${EXE_NAME}"'
   Pop $0
+  Pop $1
   ${If} $0 == 0
-    MessageBox MB_ICONEXCLAMATION|MB_OK "检测到 FlashMusic 正在运行，请先从系统托盘退出后再继续安装。"
+    MessageBox MB_ICONQUESTION|MB_YESNO "检测到 FlashMusic 正在运行，是否关闭当前运行的程序并继续安装？" IDYES close_running
     Abort
+  close_running:
+    nsExec::ExecToStack 'taskkill /F /IM "${EXE_NAME}"'
+    Pop $0
+    Pop $1
+    Sleep 600
+    nsExec::ExecToStack 'cmd /C tasklist /FI "IMAGENAME eq ${EXE_NAME}" | find /I "${EXE_NAME}"'
+    Pop $0
+    Pop $1
+    ${If} $0 == 0
+      MessageBox MB_ICONSTOP|MB_OK "无法自动关闭 FlashMusic，请手动从系统托盘退出后重试。"
+      Abort
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
+Function un.onInit
+  ; 卸载前同样检测运行态并询问是否自动关闭
+  nsExec::ExecToStack 'cmd /C tasklist /FI "IMAGENAME eq ${EXE_NAME}" | find /I "${EXE_NAME}"'
+  Pop $0
+  Pop $1
+  ${If} $0 == 0
+    MessageBox MB_ICONQUESTION|MB_YESNO "检测到 FlashMusic 正在运行，是否关闭当前运行的程序并继续卸载？" IDYES un_close_running
+    Abort
+  un_close_running:
+    nsExec::ExecToStack 'taskkill /F /IM "${EXE_NAME}"'
+    Pop $0
+    Pop $1
+    Sleep 600
   ${EndIf}
 FunctionEnd
 

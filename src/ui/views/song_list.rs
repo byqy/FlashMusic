@@ -17,8 +17,8 @@ use crate::models::{Playlist, Track};
 use crate::ui::icons::{icon_svg, IconKind};
 use crate::ui::theme::{scale_alpha, with_alpha, UiPalette};
 use crate::ui::widgets::{
-    app_tooltip, auto_hide_scroll, inline_confirm, marquee_text, nav_item_button, playing_bars,
-    touch_scroll,
+    app_tooltip, auto_hide_scroll, inline_confirm, marquee_text, marquee_text_styled,
+    nav_item_button, playing_bars, touch_scroll,
 };
 use crate::utils::playback::{format_time, is_playback_source_view};
 
@@ -398,10 +398,19 @@ fn song_row<'a, 'b, M: Clone + 'a>(
         };
         (props.panel_width - 32.0 - 48.0 - lead_w - right_w).max(80.0)
     };
-    let title_widget: Element<'a, M> = marquee_text(
+    let title_gradient = if is_current_here {
+        Some((
+            scale_alpha(p.brand_from, alpha),
+            scale_alpha(p.brand_to, alpha),
+        ))
+    } else {
+        None
+    };
+    let title_widget: Element<'a, M> = marquee_text_styled(
         &track.title,
         12.0,
         title_color,
+        title_gradient,
         is_hovered && props.dragging_track_id.is_none(),
         props.marquee_elapsed_secs,
         title_budget,

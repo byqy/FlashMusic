@@ -15,7 +15,7 @@ pub mod sidebar_handle;
 pub use cursor_tooltip::CursorTooltip;
 pub use inline_confirm::inline_confirm;
 pub use list_ui::{auto_hide_scroll, nav_item_button, touch_scroll};
-pub use marquee_text::marquee_text;
+pub use marquee_text::{gradient_text, marquee_text, marquee_text_styled};
 pub use playing_bars::playing_bars;
 pub use sidebar_handle::sidebar_handle;
 

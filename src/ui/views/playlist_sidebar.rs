@@ -1,7 +1,7 @@
 //! 歌单侧栏视图（全部歌曲、收藏虚拟视图、用户歌单、内联新建/重命名、删除 6 秒撤销）
 
 use iced::widget::{button, column, container, mouse_area, row, text, text_input, tooltip, Space};
-use iced::{Alignment, Background, Border, Element, Length, Padding, Shadow, Theme};
+use iced::{Alignment, Background, Border, Element, Font, Length, Padding, Shadow, Theme};
 
 use crate::i18n::Texts;
 use crate::models::Playlist;
@@ -9,8 +9,8 @@ use crate::state::DeletedPlaylistRecord;
 use crate::ui::icons::{icon_svg, IconKind};
 use crate::ui::theme::{with_alpha, UiPalette};
 use crate::ui::widgets::{
-    app_tooltip, auto_hide_scroll, inline_confirm, marquee_text, nav_item_button, playing_bars,
-    touch_scroll,
+    app_tooltip, auto_hide_scroll, gradient_text, inline_confirm, marquee_text_styled,
+    nav_item_button, playing_bars, touch_scroll,
 };
 use crate::utils::playback::is_playback_source_view;
 use crate::utils::playlist::FAVORITES_VIEW_ID;
@@ -321,17 +321,33 @@ fn fixed_side_item<'a, M: Clone + 'a>(
         icon_svg(icon, 14.0, fg).into()
     };
 
+    let label_el: Element<'a, M> = if active {
+        container(gradient_text(
+            label,
+            12.0,
+            p.brand_from,
+            p.brand_to,
+            Font::with_name("Microsoft YaHei"),
+        ))
+        .width(Length::Fill)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        text(label)
+            .size(12)
+            .color(fg)
+            .wrapping(text::Wrapping::None)
+            .width(Length::Fill)
+            .into()
+    };
+
     let content = row![
         container(lead)
             .width(14.0)
             .height(14.0)
             .align_x(Alignment::Center)
             .align_y(Alignment::Center),
-        text(label)
-            .size(12)
-            .color(fg)
-            .wrapping(text::Wrapping::None)
-            .width(Length::Fill),
+        label_el,
         text(count.to_string()).size(10).color(count_color),
     ]
     .spacing(7)
@@ -374,10 +390,15 @@ fn user_playlist_row<'a, M: Clone + 'a>(
                 .height(14.0)
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center),
-            marquee_text(
+            marquee_text_styled(
                 &pl.name,
                 12.0,
                 fg,
+                if active {
+                    Some((p.brand_from, p.brand_to))
+                } else {
+                    None
+                },
                 hovered,
                 marquee_elapsed_secs,
                 if hovered { 118.0 } else { 155.0 },

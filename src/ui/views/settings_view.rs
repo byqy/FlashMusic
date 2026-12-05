@@ -18,7 +18,7 @@ use crate::services::default_apps::DefaultAppStatus;
 use crate::ui::icons::{icon_svg, IconKind};
 use crate::ui::theme::{font_semibold, hex_to_color, scale_alpha, with_alpha, UiPalette};
 use crate::ui::widgets::{
-    app_tooltip, auto_hide_scroll, inline_confirm, nav_item_button, touch_scroll,
+    app_tooltip, auto_hide_scroll, gradient_text, inline_confirm, nav_item_button, touch_scroll,
 };
 use crate::utils::accent::ACCENT_PRESETS;
 use crate::utils::equalizer::{
@@ -799,11 +799,20 @@ pub fn view<'a, M: Clone + 'a>(
     let mut nav_col = column![].spacing(2).width(Length::Fill);
     for (tab, label) in nav_items {
         let active = props.active_tab == tab;
+        let tab_label: Element<'a, M> = if active {
+            gradient_text(
+                label,
+                12.0,
+                p.brand_from,
+                p.brand_to,
+                Font::with_name("Microsoft YaHei"),
+            )
+        } else {
+            text(label).size(12).color(p.text_secondary).into()
+        };
         let btn = nav_item_button(
             p,
-            text(label)
-                .size(12)
-                .color(if active { p.accent } else { p.text_secondary }),
+            tab_label,
             32.0,
             12.0,
             6.0,
@@ -1765,11 +1774,25 @@ fn radio_card<'a, M: Clone + 'a>(
     selected: bool,
     on_press: M,
 ) -> Element<'a, M> {
-    let mut r = row![text(label)
-        .size(12)
-        .color(if selected { p.accent } else { p.text_primary })
-        .width(Length::Fill),]
-    .align_y(Alignment::Center);
+    let card_label: Element<'a, M> = if selected {
+        container(gradient_text(
+            label,
+            12.0,
+            p.brand_from,
+            p.brand_to,
+            Font::with_name("Microsoft YaHei"),
+        ))
+        .width(Length::Fill)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        text(label)
+            .size(12)
+            .color(p.text_primary)
+            .width(Length::Fill)
+            .into()
+    };
+    let mut r = row![card_label].align_y(Alignment::Center);
     if selected {
         r = r.push(icon_svg(IconKind::Check, 14.0, p.accent));
     }

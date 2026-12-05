@@ -188,12 +188,18 @@ impl<M: Clone> canvas::Program<M> for ProgressBarCanvas<M> {
             frame.fill(&fg_track, Gradient::Linear(grad));
         }
 
-        // 3. 圆形拇指
+        // 3. 圆形拇指（与播放按钮一致的 135° 主题色明度渐变）
         let thumb_r = if active { 7.2_f32 } else { 6.0_f32 };
         let thumb_cx = fill_w.clamp(thumb_r, (w - thumb_r).max(thumb_r));
         let thumb_cy = track_y + track_h * 0.5;
         let thumb = Path::circle(Point::new(thumb_cx, thumb_cy), thumb_r);
-        frame.fill(&thumb, self.palette.accent);
+        let thumb_grad = canvas::gradient::Linear::new(
+            Point::new(thumb_cx - thumb_r, thumb_cy - thumb_r),
+            Point::new(thumb_cx + thumb_r, thumb_cy + thumb_r),
+        )
+        .add_stop(0.0, self.palette.brand_from)
+        .add_stop(1.0, self.palette.brand_to);
+        frame.fill(&thumb, Gradient::Linear(thumb_grad));
 
         // 4. 拖动悬浮时间预览气泡（仅 seeking == true 时显示）
         if self.seeking && self.duration > 0.0 {
@@ -491,14 +497,76 @@ impl<M: Clone> canvas::Program<M> for VolumeSliderCanvas<M> {
                 Size::new(fill_w, track_h),
                 fg_r,
             );
-            frame.fill(&fg, self.palette.accent);
+            let fg_grad = canvas::gradient::Linear::new(Point::new(0.0, 0.0), Point::new(w, 0.0))
+                .add_stop(0.0, self.palette.brand_from)
+                .add_stop(1.0, self.palette.brand_to);
+            frame.fill(&fg, Gradient::Linear(fg_grad));
         }
 
         let thumb_r = if active { 6.5_f32 } else { 5.0_f32 };
         let cx = fill_w.clamp(thumb_r, (w - thumb_r).max(thumb_r));
+        let thumb_grad = canvas::gradient::Linear::new(
+            Point::new(cx - thumb_r, cy - thumb_r),
+            Point::new(cx + thumb_r, cy + thumb_r),
+        )
+        .add_stop(0.0, self.palette.brand_from)
+        .add_stop(1.0, self.palette.brand_to);
         frame.fill(
             &Path::circle(Point::new(cx, cy), thumb_r),
-            self.palette.accent,
+            Gradient::Linear(thumb_grad),
+        );
+
+        vec![frame.into_geometry()]
+    }
+}
+
+/// 控制区左侧 18×18 主题色 135° 明度渐变音符 Canvas
+struct MusicNoteGradientCanvas {
+    brand_from: Color,
+    brand_to: Color,
+}
+
+impl<M> canvas::Program<M> for MusicNoteGradientCanvas {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let s = bounds.width.min(bounds.height) / 24.0;
+        let grad = canvas::gradient::Linear::new(
+            Point::new(0.0, 0.0),
+            Point::new(bounds.width, bounds.height),
+        )
+        .add_stop(0.0, self.brand_from)
+        .add_stop(1.0, self.brand_to);
+        let stroke = canvas::Stroke {
+            style: canvas::Style::Gradient(Gradient::Linear(grad)),
+            width: 1.7 * s,
+            line_cap: canvas::LineCap::Round,
+            line_join: canvas::LineJoin::Round,
+            ..Default::default()
+        };
+
+        let stem = Path::new(|b| {
+            b.move_to(Point::new(9.0 * s, 18.0 * s));
+            b.line_to(Point::new(9.0 * s, 5.0 * s));
+            b.line_to(Point::new(21.0 * s, 3.0 * s));
+            b.line_to(Point::new(21.0 * s, 16.0 * s));
+        });
+        frame.stroke(&stem, stroke);
+        frame.stroke(
+            &Path::circle(Point::new(6.0 * s, 18.0 * s), 3.0 * s),
+            stroke,
+        );
+        frame.stroke(
+            &Path::circle(Point::new(18.0 * s, 16.0 * s), 3.0 * s),
+            stroke,
         );
 
         vec![frame.into_geometry()]
@@ -571,7 +639,13 @@ pub fn view<'a, M: Clone + 'a>(
         let icon_box: Element<'a, M> = if props.is_playing {
             playing_bars(14.0, p.accent, props.anim_elapsed_secs, true)
         } else {
-            icon_svg(IconKind::MusicNote, 18.0, p.accent).into()
+            Canvas::new(MusicNoteGradientCanvas {
+                brand_from: p.brand_from,
+                brand_to: p.brand_to,
+            })
+            .width(18.0)
+            .height(18.0)
+            .into()
         };
         let info_btn = button(
             row![

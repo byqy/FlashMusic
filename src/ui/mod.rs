@@ -627,6 +627,7 @@ pub struct App {
     pub last_song_click: Option<(String, Instant)>,
     pub dragging_track_id: Option<String>,
     pub drop_target_slot: Option<usize>,
+    pub drag_pointer_y: Option<f32>,
     pub touch_swipe: Option<(touch::Finger, iced::Point, bool)>,
     pub renaming_track_id: Option<String>,
     pub renaming_track_text: String,
@@ -757,6 +758,7 @@ impl App {
             last_song_click: None,
             dragging_track_id: None,
             drop_target_slot: None,
+            drag_pointer_y: None,
             touch_swipe: None,
             renaming_track_id: None,
             renaming_track_text: String::new(),
@@ -1126,6 +1128,7 @@ impl App {
             || self.lyric_anim_started.is_some()
             || self.next_confirm_anim.is_some()
             || self.compact_float_leave_at.is_some()
+            || self.dragging_track_id.is_some()
             || self.hovered_needs_marquee()
             || (self.state.is_playing && self.main_window.is_some())
     }
@@ -1771,6 +1774,7 @@ impl App {
                         .position(|t| t.id == track_id);
                     self.dragging_track_id = Some(track_id);
                     self.drop_target_slot = from_idx;
+                    self.drag_pointer_y = None;
                     self.hovered_playlist_id = None;
                     self.hovered_handle = None;
                 }
@@ -1778,6 +1782,7 @@ impl App {
             }
             Message::GlobalCursorMoved(pt) => {
                 if self.dragging_track_id.is_some() {
+                    self.drag_pointer_y = Some(pt.y);
                     // 标题栏高 36px，列表顶内边距 6px；按四舍五入定位到最近的两个条目缝隙（0..=total）
                     let rel_y = (pt.y - 36.0 - 6.0 + self.song_scroll_y).max(0.0);
                     let total = self.cached_filtered_tracks.len();
@@ -1800,6 +1805,7 @@ impl App {
                 Task::none()
             }
             Message::GlobalMouseReleased => {
+                self.drag_pointer_y = None;
                 if let (Some(from_id), Some(slot)) =
                     (self.dragging_track_id.take(), self.drop_target_slot.take())
                 {
@@ -1857,6 +1863,7 @@ impl App {
             }
             Message::GlobalTouchMoved(finger, pt) => {
                 if self.dragging_track_id.is_some() {
+                    self.drag_pointer_y = Some(pt.y);
                     let rel_y = (pt.y - 36.0 - 6.0 + self.song_scroll_y).max(0.0);
                     let total = self.cached_filtered_tracks.len();
                     let slot = ((rel_y / ROW_HEIGHT).round() as usize).min(total);
@@ -2742,6 +2749,32 @@ impl App {
                         self.clear_compact_float();
                     }
                 }
+                // 拖拽调顺序边缘自动滚动（手指或鼠标拖至列表顶部/底部热区及更外侧时平滑滚动并同步目标槽位）
+                if self.dragging_track_id.is_some() {
+                    if let Some(py) = self.drag_pointer_y {
+                        let list_top = 36.0_f32;
+                        let list_bottom = (self.window_size.height - 76.0).max(list_top + 120.0);
+                        let delta = drag_autoscroll_delta(py, list_top, list_bottom);
+                        if delta.abs() > 0.01 {
+                            let content_h =
+                                self.cached_filtered_tracks.len() as f32 * ROW_HEIGHT + 12.0;
+                            let max_scroll = (content_h - self.song_viewport_h).max(0.0);
+                            let next_y = (self.song_scroll_y + delta).clamp(0.0, max_scroll);
+                            if (next_y - self.song_scroll_y).abs() > 0.1 {
+                                self.song_scroll_y = next_y;
+                                self.song_last_scroll = Some(now);
+                                let rel_y = (py - 36.0 - 6.0 + next_y).max(0.0);
+                                let total = self.cached_filtered_tracks.len();
+                                self.drop_target_slot =
+                                    Some(((rel_y / ROW_HEIGHT).round() as usize).min(total));
+                                return scrollable::scroll_to(
+                                    song_list_scroll_id(),
+                                    scrollable::AbsoluteOffset { x: 0.0, y: next_y },
+                                );
+                            }
+                        }
+                    }
+                }
                 Task::none()
             }
             Message::BackgroundEventsTick(now) => {
@@ -3510,6 +3543,7 @@ impl App {
             let interval = if self.panel_anim.is_animating()
                 || self.search_anim.is_animating()
                 || self.handle_fade.is_animating()
+                || self.dragging_track_id.is_some()
             {
                 Duration::from_millis(16)
             } else {
@@ -3526,9 +3560,40 @@ impl App {
     }
 }
 
+/// 拖拽排序边缘自动滚动每帧位移（16ms 步长）：
+/// 指针进入列表顶部/底部 56px 热区或拖出列表上下方时按深入程度线性加速滚动
+fn drag_autoscroll_delta(pointer_y: f32, list_top: f32, list_bottom: f32) -> f32 {
+    const EDGE_ZONE: f32 = 56.0;
+    if pointer_y < list_top + EDGE_ZONE {
+        let intensity = ((list_top + EDGE_ZONE - pointer_y) / EDGE_ZONE).clamp(0.0, 2.0);
+        -(4.0 + intensity * 12.0)
+    } else if pointer_y > list_bottom - EDGE_ZONE {
+        let intensity = ((pointer_y - (list_bottom - EDGE_ZONE)) / EDGE_ZONE).clamp(0.0, 2.0);
+        4.0 + intensity * 12.0
+    } else {
+        0.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drag_autoscroll_triggers_near_and_beyond_edges() {
+        // 中间区域不触发自动滚动
+        assert_eq!(drag_autoscroll_delta(300.0, 36.0, 524.0), 0.0);
+        // 顶部热区与标题栏上方：向上滚动（负值），越靠上越快
+        let top_inner = drag_autoscroll_delta(60.0, 36.0, 524.0);
+        let top_above = drag_autoscroll_delta(10.0, 36.0, 524.0);
+        assert!(top_inner < 0.0);
+        assert!(top_above < top_inner);
+        // 底部热区与控制栏下方：向下滚动（正值），越靠下越快
+        let bot_inner = drag_autoscroll_delta(500.0, 36.0, 524.0);
+        let bot_below = drag_autoscroll_delta(560.0, 36.0, 524.0);
+        assert!(bot_inner > 0.0);
+        assert!(bot_below > bot_inner);
+    }
 
     #[test]
     fn five_state_panel_targets_always_sum_to_window_width() {

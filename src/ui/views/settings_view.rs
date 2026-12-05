@@ -6,7 +6,9 @@ use iced::touch;
 use iced::widget::canvas::{
     self, Canvas, Frame, Geometry, Gradient, Path, Stroke, Text as CanvasText,
 };
-use iced::widget::{button, column, container, row, slider, text, text_input, tooltip, Space};
+use iced::widget::{
+    button, column, container, mouse_area, row, slider, stack, text, text_input, tooltip, Space,
+};
 use iced::{
     Alignment, Background, Border, Color, Element, Font, Length, Padding, Point, Rectangle,
     Renderer, Shadow, Size, Theme,
@@ -218,7 +220,28 @@ pub fn hex_to_hsv(hex: &str) -> (f32, f32, f32) {
     (h.clamp(0.0, 360.0), s.clamp(0.0, 1.0), max.clamp(0.0, 1.0))
 }
 
-/// 现代 2D 饱和度/明度色板 Canvas（支持鼠标与触摸实时拖动）
+/// 纯高饱和度色相转 Color（用于 2D SV 色板右上角纯色）
+fn pure_hue_color(h: f32) -> Color {
+    let h = h.rem_euclid(360.0);
+    let x = 1.0 - ((h / 60.0) % 2.0 - 1.0).abs();
+    let (r, g, b) = match (h / 60.0).floor() as i32 {
+        0 => (1.0, x, 0.0),
+        1 => (x, 1.0, 0.0),
+        2 => (0.0, 1.0, x),
+        3 => (0.0, x, 1.0),
+        4 => (x, 0.0, 1.0),
+        _ => (1.0, 0.0, x),
+    };
+    Color::from_rgb(r, g, b)
+}
+
+#[derive(Default)]
+struct PickerDragState {
+    mouse_down: bool,
+    touch_finger: Option<touch::Finger>,
+}
+
+/// 现代 2D 饱和度/明度色板 Canvas（支持鼠标与触摸全区域 2D 实时拖动）
 struct SvSquareCanvas<M> {
     hue: f32,
     sat: f32,
@@ -228,11 +251,11 @@ struct SvSquareCanvas<M> {
 }
 
 impl<M: Clone> canvas::Program<M> for SvSquareCanvas<M> {
-    type State = ();
+    type State = PickerDragState;
 
     fn update(
         &self,
-        _state: &mut Self::State,
+        state: &mut Self::State,
         event: canvas::Event,
         bounds: Rectangle,
         cursor: mouse::Cursor,
@@ -246,38 +269,47 @@ impl<M: Clone> canvas::Program<M> for SvSquareCanvas<M> {
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if let Some(pos) = cursor.position() {
                     if bounds.contains(pos) {
+                        state.mouse_down = true;
                         let (s, v) = sv_from_pos(pos);
                         return (event::Status::Captured, Some((self.on_change)(s, v, true)));
                     }
                 }
             }
-            canvas::Event::Mouse(mouse::Event::CursorMoved { position }) if self.dragging => {
-                let (s, v) = sv_from_pos(position);
+            canvas::Event::Mouse(mouse::Event::CursorMoved { position })
+                if state.mouse_down || self.dragging =>
+            {
+                let pos = cursor.position().unwrap_or(position);
+                let (s, v) = sv_from_pos(pos);
                 return (event::Status::Captured, Some((self.on_change)(s, v, true)));
             }
             canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
-                if self.dragging =>
+                if state.mouse_down || self.dragging =>
             {
+                state.mouse_down = false;
                 let (s, v) = cursor
                     .position()
                     .map(sv_from_pos)
                     .unwrap_or((self.sat, self.val));
                 return (event::Status::Captured, Some((self.on_change)(s, v, false)));
             }
-            canvas::Event::Touch(touch::Event::FingerPressed { position, .. })
+            canvas::Event::Touch(touch::Event::FingerPressed { id, position })
                 if bounds.contains(position) =>
+            {
+                state.touch_finger = Some(id);
+                let (s, v) = sv_from_pos(position);
+                return (event::Status::Captured, Some((self.on_change)(s, v, true)));
+            }
+            canvas::Event::Touch(touch::Event::FingerMoved { id, position })
+                if state.touch_finger == Some(id) || self.dragging =>
             {
                 let (s, v) = sv_from_pos(position);
                 return (event::Status::Captured, Some((self.on_change)(s, v, true)));
             }
-            canvas::Event::Touch(touch::Event::FingerMoved { position, .. }) if self.dragging => {
-                let (s, v) = sv_from_pos(position);
-                return (event::Status::Captured, Some((self.on_change)(s, v, true)));
-            }
             canvas::Event::Touch(
-                touch::Event::FingerLifted { position, .. }
-                | touch::Event::FingerLost { position, .. },
-            ) if self.dragging => {
+                touch::Event::FingerLifted { id, position }
+                | touch::Event::FingerLost { id, position },
+            ) if state.touch_finger == Some(id) || self.dragging => {
+                state.touch_finger = None;
                 let (s, v) = sv_from_pos(position);
                 return (event::Status::Captured, Some((self.on_change)(s, v, false)));
             }
@@ -288,11 +320,11 @@ impl<M: Clone> canvas::Program<M> for SvSquareCanvas<M> {
 
     fn mouse_interaction(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
-        if self.dragging || cursor.is_over(bounds) {
+        if state.mouse_down || self.dragging || cursor.is_over(bounds) {
             mouse::Interaction::Crosshair
         } else {
             mouse::Interaction::default()
@@ -312,8 +344,8 @@ impl<M: Clone> canvas::Program<M> for SvSquareCanvas<M> {
         let h = bounds.height.max(1.0);
         let rect = Path::rounded_rectangle(Point::ORIGIN, Size::new(w, h), 8.0.into());
 
-        // 水平白 -> 纯色相渐变
-        let pure = hue_to_color(self.hue);
+        // 水平白 -> 纯高饱和色相渐变
+        let pure = pure_hue_color(self.hue);
         let h_grad = canvas::gradient::Linear::new(Point::new(0.0, 0.0), Point::new(w, 0.0))
             .add_stop(0.0, Color::WHITE)
             .add_stop(1.0, pure);
@@ -328,14 +360,14 @@ impl<M: Clone> canvas::Program<M> for SvSquareCanvas<M> {
         // 选中取色圆环指示器
         let px = (self.sat.clamp(0.0, 1.0) * w).clamp(6.0, (w - 6.0).max(6.0));
         let py = ((1.0 - self.val.clamp(0.0, 1.0)) * h).clamp(6.0, (h - 6.0).max(6.0));
-        let outer = Path::circle(Point::new(px, py), 6.5);
+        let outer = Path::circle(Point::new(px, py), 7.0);
         frame.stroke(
             &outer,
             Stroke::default()
                 .with_color(Color::from_rgba(0.0, 0.0, 0.0, 0.35))
                 .with_width(1.5),
         );
-        let ring = Path::circle(Point::new(px, py), 5.5);
+        let ring = Path::circle(Point::new(px, py), 6.0);
         frame.stroke(
             &ring,
             Stroke::default().with_color(Color::WHITE).with_width(2.0),
@@ -353,11 +385,11 @@ struct HueSliderCanvas<M> {
 }
 
 impl<M: Clone> canvas::Program<M> for HueSliderCanvas<M> {
-    type State = ();
+    type State = PickerDragState;
 
     fn update(
         &self,
-        _state: &mut Self::State,
+        state: &mut Self::State,
         event: canvas::Event,
         bounds: Rectangle,
         cursor: mouse::Cursor,
@@ -370,6 +402,7 @@ impl<M: Clone> canvas::Program<M> for HueSliderCanvas<M> {
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if let Some(pos) = cursor.position() {
                     if bounds.contains(pos) {
+                        state.mouse_down = true;
                         return (
                             event::Status::Captured,
                             Some((self.on_change)(hue_from_x(pos.x), true)),
@@ -377,39 +410,47 @@ impl<M: Clone> canvas::Program<M> for HueSliderCanvas<M> {
                     }
                 }
             }
-            canvas::Event::Mouse(mouse::Event::CursorMoved { position }) if self.dragging => {
+            canvas::Event::Mouse(mouse::Event::CursorMoved { position })
+                if state.mouse_down || self.dragging =>
+            {
+                let pos = cursor.position().unwrap_or(position);
                 return (
                     event::Status::Captured,
-                    Some((self.on_change)(hue_from_x(position.x), true)),
+                    Some((self.on_change)(hue_from_x(pos.x), true)),
                 );
             }
             canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
-                if self.dragging =>
+                if state.mouse_down || self.dragging =>
             {
+                state.mouse_down = false;
                 let h = cursor
                     .position()
                     .map(|p| hue_from_x(p.x))
                     .unwrap_or(self.hue);
                 return (event::Status::Captured, Some((self.on_change)(h, false)));
             }
-            canvas::Event::Touch(touch::Event::FingerPressed { position, .. })
+            canvas::Event::Touch(touch::Event::FingerPressed { id, position })
                 if bounds.contains(position) =>
+            {
+                state.touch_finger = Some(id);
+                return (
+                    event::Status::Captured,
+                    Some((self.on_change)(hue_from_x(position.x), true)),
+                );
+            }
+            canvas::Event::Touch(touch::Event::FingerMoved { id, position })
+                if state.touch_finger == Some(id) || self.dragging =>
             {
                 return (
                     event::Status::Captured,
                     Some((self.on_change)(hue_from_x(position.x), true)),
                 );
             }
-            canvas::Event::Touch(touch::Event::FingerMoved { position, .. }) if self.dragging => {
-                return (
-                    event::Status::Captured,
-                    Some((self.on_change)(hue_from_x(position.x), true)),
-                );
-            }
             canvas::Event::Touch(
-                touch::Event::FingerLifted { position, .. }
-                | touch::Event::FingerLost { position, .. },
-            ) if self.dragging => {
+                touch::Event::FingerLifted { id, position }
+                | touch::Event::FingerLost { id, position },
+            ) if state.touch_finger == Some(id) || self.dragging => {
+                state.touch_finger = None;
                 return (
                     event::Status::Captured,
                     Some((self.on_change)(hue_from_x(position.x), false)),
@@ -422,11 +463,11 @@ impl<M: Clone> canvas::Program<M> for HueSliderCanvas<M> {
 
     fn mouse_interaction(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
-        if self.dragging || cursor.is_over(bounds) {
+        if state.mouse_down || self.dragging || cursor.is_over(bounds) {
             mouse::Interaction::Pointer
         } else {
             mouse::Interaction::default()
@@ -444,11 +485,11 @@ impl<M: Clone> canvas::Program<M> for HueSliderCanvas<M> {
         let mut frame = Frame::new(renderer, bounds.size());
         let w = bounds.width.max(1.0);
         let cy = bounds.height * 0.5;
-        let bar_h = 10.0_f32;
+        let bar_h = 12.0_f32;
         let bar = Path::rounded_rectangle(
             Point::new(0.0, cy - bar_h * 0.5),
             Size::new(w, bar_h),
-            5.0.into(),
+            6.0.into(),
         );
         let grad = canvas::gradient::Linear::new(Point::new(0.0, 0.0), Point::new(w, 0.0))
             .add_stop(0.0 / 6.0, Color::from_rgb(1.0, 0.0, 0.0))
@@ -460,13 +501,13 @@ impl<M: Clone> canvas::Program<M> for HueSliderCanvas<M> {
             .add_stop(1.0, Color::from_rgb(1.0, 0.0, 0.0));
         frame.fill(&bar, Gradient::Linear(grad));
 
-        let thumb_r = 6.5_f32;
+        let thumb_r = 7.5_f32;
         let tx =
             ((self.hue.rem_euclid(360.0) / 360.0) * w).clamp(thumb_r, (w - thumb_r).max(thumb_r));
         let outer = Path::circle(Point::new(tx, cy), thumb_r + 1.0);
-        frame.fill(&outer, Color::from_rgba(0.0, 0.0, 0.0, 0.25));
+        frame.fill(&outer, Color::from_rgba(0.0, 0.0, 0.0, 0.28));
         let thumb = Path::circle(Point::new(tx, cy), thumb_r);
-        frame.fill(&thumb, hue_to_color(self.hue));
+        frame.fill(&thumb, pure_hue_color(self.hue));
         frame.stroke(
             &thumb,
             Stroke::default().with_color(Color::WHITE).with_width(2.0),
@@ -866,10 +907,181 @@ pub fn view<'a, M: Clone + 'a>(
         .width(Length::Fill)
         .height(Length::Fill);
 
-    column![header, body]
+    let base_page: Element<'a, M> = column![header, body]
         .width(Length::Fill)
         .height(Length::Fill)
-        .into()
+        .into();
+
+    if props.color_picker_open {
+        let (h, s, v) = props.color_picker_hsv;
+        let preview_hex = hsv_to_hex(h, s, v);
+        let preview_col = hex_to_color(&preview_hex);
+
+        let sv_canvas = Canvas::new(SvSquareCanvas {
+            hue: h,
+            sat: s,
+            val: v,
+            dragging: props.color_picker_dragging_sv,
+            on_change: cb.on_color_sv_change,
+        })
+        .width(264.0)
+        .height(160.0);
+
+        let hue_canvas = Canvas::new(HueSliderCanvas {
+            hue: h,
+            dragging: props.color_picker_dragging_hue,
+            on_change: cb.on_color_hue_change,
+        })
+        .width(264.0)
+        .height(22.0);
+
+        let preview_dot = container(Space::with_width(0.0))
+            .width(26.0)
+            .height(26.0)
+            .style(move |_theme: &Theme| container::Style {
+                background: Some(Background::Color(preview_col)),
+                border: Border {
+                    color: p.border,
+                    width: 1.0,
+                    radius: 7.0.into(),
+                },
+                ..Default::default()
+            });
+
+        let hex_input = text_input("#8b5cf6", props.color_picker_hex)
+            .on_input(cb.on_color_hex_input)
+            .on_submit(cb.on_color_picker_close.clone())
+            .size(12)
+            .padding([6, 8])
+            .width(104.0)
+            .style(move |_theme: &Theme, status: text_input::Status| {
+                let focused = matches!(status, text_input::Status::Focused);
+                text_input::Style {
+                    background: Background::Color(p.bg_primary),
+                    border: Border {
+                        color: if focused { p.accent } else { p.border },
+                        width: 1.0,
+                        radius: 6.0.into(),
+                    },
+                    icon: p.text_tertiary,
+                    placeholder: p.text_tertiary,
+                    value: p.text_primary,
+                    selection: p.accent_soft,
+                }
+            });
+
+        let done_btn = button(
+            container(icon_svg(IconKind::Check, 15.0, p.accent))
+                .width(28.0)
+                .height(28.0)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .padding(0)
+        .style(move |_theme: &Theme, status: button::Status| {
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: Some(Background::Color(if hovered {
+                    p.accent_soft
+                } else {
+                    p.bg_primary
+                })),
+                text_color: p.accent,
+                border: Border {
+                    color: p.border,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                shadow: Shadow::default(),
+            }
+        })
+        .on_press(cb.on_color_picker_close.clone());
+
+        let picker_header = row![
+            text(t.custom_color)
+                .size(12)
+                .font(font_semibold())
+                .color(p.text_primary)
+                .width(Length::Fill),
+            button(
+                container(icon_svg(IconKind::Cross, 14.0, p.text_secondary))
+                    .width(24.0)
+                    .height(24.0)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+            )
+            .padding(0)
+            .style(move |_theme: &Theme, status: button::Status| {
+                let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: if hovered {
+                        Some(Background::Color(p.hover))
+                    } else {
+                        None
+                    },
+                    text_color: p.text_secondary,
+                    border: Border {
+                        radius: 5.0.into(),
+                        ..Default::default()
+                    },
+                    shadow: Shadow::default(),
+                }
+            })
+            .on_press(cb.on_color_picker_close.clone()),
+        ]
+        .align_y(Alignment::Center)
+        .width(264.0);
+
+        let picker_footer = row![
+            preview_dot,
+            hex_input,
+            Space::with_width(Length::Fill),
+            done_btn,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .width(264.0);
+
+        let picker_card = container(
+            column![picker_header, sv_canvas, hue_canvas, picker_footer]
+                .spacing(12)
+                .align_x(Alignment::Start),
+        )
+        .padding(14)
+        .style(move |_theme: &Theme| container::Style {
+            background: Some(Background::Color(p.bg_elevated)),
+            border: Border {
+                color: p.border,
+                width: 1.0,
+                radius: 12.0.into(),
+            },
+            ..Default::default()
+        });
+
+        let backdrop = mouse_area(
+            container(Space::new(Length::Fill, Length::Fill))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(|_theme: &Theme| container::Style {
+                    background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.28))),
+                    ..Default::default()
+                }),
+        )
+        .on_press(cb.on_color_picker_close);
+
+        let centered_modal = container(picker_card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center);
+
+        stack![base_page, backdrop, centered_modal]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    } else {
+        base_page
+    }
 }
 
 fn view_general<'a, M: Clone + 'a>(
@@ -1112,138 +1324,22 @@ fn view_general<'a, M: Clone + 'a>(
     .spacing(12)
     .align_y(Alignment::Center);
 
-    let mut general_col = column![
+    column![
         about_card,
         section_title(p, t.theme),
         theme_cards,
         section_title(p, t.accent_color),
         color_row,
+        text(t.accent_hint).size(11).color(p.text_tertiary),
+        section_title(p, t.close_behavior),
+        close_cards,
+        section_title(p, t.desktop_lyrics),
+        dl_switch_row,
+        font_row,
+        text(t.desktop_lyrics_hint).size(11).color(p.text_tertiary),
     ]
-    .spacing(10);
-
-    if props.color_picker_open {
-        let (h, s, v) = props.color_picker_hsv;
-        let preview_hex = hsv_to_hex(h, s, v);
-        let preview_col = hex_to_color(&preview_hex);
-
-        let sv_canvas = Canvas::new(SvSquareCanvas {
-            hue: h,
-            sat: s,
-            val: v,
-            dragging: props.color_picker_dragging_sv,
-            on_change: cb.on_color_sv_change,
-        })
-        .width(236.0)
-        .height(132.0);
-
-        let hue_canvas = Canvas::new(HueSliderCanvas {
-            hue: h,
-            dragging: props.color_picker_dragging_hue,
-            on_change: cb.on_color_hue_change,
-        })
-        .width(236.0)
-        .height(18.0);
-
-        let preview_dot = container(Space::with_width(0.0))
-            .width(24.0)
-            .height(24.0)
-            .style(move |_theme: &Theme| container::Style {
-                background: Some(Background::Color(preview_col)),
-                border: Border {
-                    color: p.border,
-                    width: 1.0,
-                    radius: 6.0.into(),
-                },
-                ..Default::default()
-            });
-
-        let hex_input = text_input("#8b5cf6", props.color_picker_hex)
-            .on_input(cb.on_color_hex_input)
-            .on_submit(cb.on_color_picker_close.clone())
-            .size(12)
-            .padding([5, 8])
-            .width(96.0)
-            .style(move |_theme: &Theme, status: text_input::Status| {
-                let focused = matches!(status, text_input::Status::Focused);
-                text_input::Style {
-                    background: Background::Color(p.bg_primary),
-                    border: Border {
-                        color: if focused { p.accent } else { p.border },
-                        width: 1.0,
-                        radius: 6.0.into(),
-                    },
-                    icon: p.text_tertiary,
-                    placeholder: p.text_tertiary,
-                    value: p.text_primary,
-                    selection: p.accent_soft,
-                }
-            });
-
-        let done_btn = button(
-            container(icon_svg(IconKind::Check, 14.0, p.accent))
-                .width(26.0)
-                .height(26.0)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center),
-        )
-        .padding(0)
-        .style(move |_theme: &Theme, status: button::Status| {
-            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            button::Style {
-                background: Some(Background::Color(if hovered {
-                    p.accent_soft
-                } else {
-                    p.bg_primary
-                })),
-                text_color: p.accent,
-                border: Border {
-                    color: p.border,
-                    width: 1.0,
-                    radius: 6.0.into(),
-                },
-                shadow: Shadow::default(),
-            }
-        })
-        .on_press(cb.on_color_picker_close.clone());
-
-        let picker_footer = row![
-            preview_dot,
-            hex_input,
-            Space::with_width(Length::Fill),
-            done_btn,
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .width(236.0);
-
-        let picker_card = container(
-            column![sv_canvas, hue_canvas, picker_footer]
-                .spacing(10)
-                .align_x(Alignment::Start),
-        )
-        .padding(12)
-        .style(move |_theme: &Theme| container::Style {
-            background: Some(Background::Color(p.bg_secondary)),
-            border: Border {
-                color: p.border,
-                width: 1.0,
-                radius: 10.0.into(),
-            },
-            ..Default::default()
-        });
-
-        general_col = general_col.push(picker_card);
-    }
-
-    general_col
-        .push(text(t.accent_hint).size(11).color(p.text_tertiary))
-        .push(section_title(p, t.close_behavior))
-        .push(close_cards)
-        .push(section_title(p, t.desktop_lyrics))
-        .push(dl_switch_row)
-        .push(font_row)
-        .push(text(t.desktop_lyrics_hint).size(11).color(p.text_tertiary))
-        .into()
+    .spacing(10)
+    .into()
 }
 
 fn view_default_apps<'a, M: Clone + 'a>(

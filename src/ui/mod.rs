@@ -2692,6 +2692,8 @@ impl App {
                         return self.update(Message::SidebarCancelRename);
                     } else if self.creating_playlist {
                         return self.update(Message::SidebarCancelCreate);
+                    } else if self.color_picker_open {
+                        return self.update(Message::SettingsColorPickerClose);
                     } else if self.show_settings {
                         self.show_settings = false;
                     } else if self.search_focused || self.search_expanded {

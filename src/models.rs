@@ -181,7 +181,7 @@ impl Default for PersistedState {
             current_path: None,
             position: 0.0,
             volume: 0.7,
-            mode: "sequential".to_string(),
+            mode: "loop-all".to_string(),
             language: default_language(),
             theme: default_theme(),
             close_behavior: default_close_behavior(),

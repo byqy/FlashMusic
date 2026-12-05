@@ -3,10 +3,9 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// 四种播放模式
+/// 三种播放模式（列表循环、单曲循环、随机播放）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayMode {
-    Sequential,
     LoopAll,
     LoopOne,
     Shuffle,
@@ -15,16 +14,14 @@ pub enum PlayMode {
 impl PlayMode {
     pub fn from_str_code(s: &str) -> Self {
         match s {
-            "loop-all" => Self::LoopAll,
             "loop-one" => Self::LoopOne,
             "shuffle" => Self::Shuffle,
-            _ => Self::Sequential,
+            _ => Self::LoopAll,
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Sequential => "sequential",
             Self::LoopAll => "loop-all",
             Self::LoopOne => "loop-one",
             Self::Shuffle => "shuffle",
@@ -33,16 +30,14 @@ impl PlayMode {
 
     pub fn next_mode(self) -> Self {
         match self {
-            Self::Sequential => Self::LoopAll,
             Self::LoopAll => Self::LoopOne,
             Self::LoopOne => Self::Shuffle,
-            Self::Shuffle => Self::Sequential,
+            Self::Shuffle => Self::LoopAll,
         }
     }
 
     pub fn icon(self) -> &'static str {
         match self {
-            Self::Sequential => "⇢",
             Self::LoopAll => "⟳",
             Self::LoopOne => "⟳¹",
             Self::Shuffle => "⇄",
@@ -100,14 +95,12 @@ pub fn get_next_index(mode: PlayMode, current: isize, total: usize) -> Option<us
             }
             Some(next)
         }
-        PlayMode::Sequential | PlayMode::LoopAll => {
+        PlayMode::LoopAll => {
             let next = current + 1;
             if next >= 0 && (next as usize) < total {
                 Some(next as usize)
-            } else if mode == PlayMode::LoopAll {
-                Some(0)
             } else {
-                None
+                Some(0)
             }
         }
     }
@@ -215,15 +208,15 @@ mod tests {
 
     #[test]
     fn mode_cycles_in_order() {
-        assert_eq!(PlayMode::Sequential.next_mode(), PlayMode::LoopAll);
+        assert_eq!(PlayMode::from_str_code("sequential"), PlayMode::LoopAll);
         assert_eq!(PlayMode::LoopAll.next_mode(), PlayMode::LoopOne);
         assert_eq!(PlayMode::LoopOne.next_mode(), PlayMode::Shuffle);
-        assert_eq!(PlayMode::Shuffle.next_mode(), PlayMode::Sequential);
+        assert_eq!(PlayMode::Shuffle.next_mode(), PlayMode::LoopAll);
     }
 
     #[test]
     fn next_and_prev_index_rules() {
-        assert_eq!(get_next_index(PlayMode::Sequential, 2, 3), None);
+        assert_eq!(get_next_index(PlayMode::LoopAll, 0, 3), Some(1));
         assert_eq!(get_next_index(PlayMode::LoopAll, 2, 3), Some(0));
         assert_eq!(get_next_index(PlayMode::LoopOne, 1, 3), Some(1));
         assert_eq!(get_next_index(PlayMode::LoopOne, -1, 3), None);

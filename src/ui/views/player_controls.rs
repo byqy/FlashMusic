@@ -615,9 +615,8 @@ pub fn view<'a, M: Clone + 'a>(
     .spacing(8)
     .align_y(Alignment::Center);
 
-    // 3. 右区：单按钮四态模式 + 音量组
+    // 3. 右区：单按钮三态模式 + 音量组
     let mode_tip = match props.mode {
-        PlayMode::Sequential => t.mode_sequential,
         PlayMode::LoopAll => t.mode_loop_all,
         PlayMode::LoopOne => t.mode_loop_one,
         PlayMode::Shuffle => t.mode_shuffle,

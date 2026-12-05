@@ -9,7 +9,7 @@ use crate::state::DeletedPlaylistRecord;
 use crate::ui::icons::{icon_svg, IconKind};
 use crate::ui::theme::{with_alpha, UiPalette};
 use crate::ui::widgets::{
-    app_tooltip, auto_hide_scroll, inline_confirm, nav_item_button, playing_bars,
+    app_tooltip, auto_hide_scroll, inline_confirm, marquee_text, nav_item_button, playing_bars,
 };
 use crate::utils::playback::is_playback_source_view;
 use crate::utils::playlist::FAVORITES_VIEW_ID;
@@ -34,6 +34,7 @@ pub struct PlaylistSidebarProps<'a> {
     pub has_current_track: bool,
     pub is_playing: bool,
     pub anim_elapsed_secs: f32,
+    pub marquee_elapsed_secs: f32,
     pub hovered_playlist_id: Option<&'a str>,
     pub editing_playlist_id: Option<&'a str>,
     pub editing_name: &'a str,
@@ -153,6 +154,7 @@ pub fn view<'a, M: Clone + 'a>(
                 hovered,
                 props.is_playing,
                 props.anim_elapsed_secs,
+                props.marquee_elapsed_secs,
                 &cb,
             ));
         }
@@ -345,6 +347,7 @@ fn user_playlist_row<'a, M: Clone + 'a>(
     hovered: bool,
     is_playing: bool,
     elapsed_secs: f32,
+    marquee_elapsed_secs: f32,
     cb: &PlaylistSidebarCallbacks<M>,
 ) -> Element<'a, M> {
     let fg = if active { p.accent } else { p.text_secondary };
@@ -367,11 +370,7 @@ fn user_playlist_row<'a, M: Clone + 'a>(
                 .height(14.0)
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center),
-            text(pl.name.as_str())
-                .size(12)
-                .color(fg)
-                .wrapping(text::Wrapping::None)
-                .width(Length::Fill),
+            marquee_text(&pl.name, 12.0, fg, hovered, marquee_elapsed_secs),
         ]
         .spacing(7)
         .align_y(Alignment::Center)

@@ -3,13 +3,13 @@
 use std::collections::HashSet;
 
 use iced::mouse;
-use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke, Text as CanvasText};
+use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke};
 use iced::widget::{
     button, column, container, mouse_area, row, scrollable, stack, text, text_input, tooltip, Space,
 };
 use iced::{
-    Alignment, Background, Border, Color, Element, Font, Length, Padding, Point, Rectangle,
-    Renderer, Shadow, Theme,
+    Alignment, Background, Border, Color, Element, Length, Padding, Point, Rectangle, Renderer,
+    Shadow, Theme,
 };
 
 use crate::i18n::Texts;
@@ -17,9 +17,8 @@ use crate::models::{Playlist, Track};
 use crate::ui::icons::{icon_svg, IconKind};
 use crate::ui::theme::{scale_alpha, with_alpha, UiPalette};
 use crate::ui::widgets::{
-    app_tooltip, auto_hide_scroll, inline_confirm, nav_item_button, playing_bars,
+    app_tooltip, auto_hide_scroll, inline_confirm, marquee_text, nav_item_button, playing_bars,
 };
-use crate::utils::marquee::marquee_metrics;
 use crate::utils::playback::{format_time, is_playback_source_view};
 
 /// 歌曲列表标准行高（像素）
@@ -58,14 +57,6 @@ pub fn compute_virtual_slice(total: usize, scroll_y: f32, viewport_h: f32) -> Vi
         top_spacer: start as f32 * ROW_HEIGHT,
         bottom_spacer: (total.saturating_sub(end)) as f32 * ROW_HEIGHT,
     }
-}
-
-/// 估算 12px 中英文混排文本近似像素宽度（用于跑马灯溢出判定）
-pub fn estimate_title_width_px(title: &str) -> f32 {
-    title
-        .chars()
-        .map(|c| if c.is_ascii() { 6.8_f32 } else { 12.2_f32 })
-        .sum()
 }
 
 /// 「添加到下一曲」300ms 确认动效叠加 Canvas（圆环扩散 + 紫底白勾上浮）
@@ -124,60 +115,6 @@ impl<M> canvas::Program<M> for NextConfirmCanvas {
                 .with_line_cap(canvas::LineCap::Round)
                 .with_line_join(canvas::LineJoin::Round),
         );
-
-        vec![frame.into_geometry()]
-    }
-}
-
-/// 紧凑模式悬停长歌名整数像素往返跑马灯 Canvas
-struct MarqueeTitleCanvas {
-    title: String,
-    color: Color,
-    distance: f32,
-    duration: f32,
-    elapsed_secs: f32,
-}
-
-impl<M> canvas::Program<M> for MarqueeTitleCanvas {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let period = (self.duration * 2.0).max(0.1);
-        let phase = (self.elapsed_secs % period) / period; // 0..1 完整往返
-        let half = if phase <= 0.5 {
-            phase * 2.0
-        } else {
-            (1.0 - phase) * 2.0
-        };
-        // 前 16% 停在 0，中间线性过渡到 1，末 16% 停在 1
-        let ratio = if half <= 0.16 {
-            0.0
-        } else if half >= 0.84 {
-            1.0
-        } else {
-            (half - 0.16) / 0.68
-        };
-        // 严格四舍五入整数像素偏移
-        let offset_x = -(self.distance * ratio).round();
-
-        frame.fill_text(CanvasText {
-            content: self.title.clone(),
-            position: Point::new(offset_x, bounds.height * 0.5),
-            color: self.color,
-            size: 12.0.into(),
-            font: Font::with_name("Microsoft YaHei"),
-            horizontal_alignment: iced::alignment::Horizontal::Left,
-            vertical_alignment: iced::alignment::Vertical::Center,
-            ..Default::default()
-        });
 
         vec![frame.into_geometry()]
     }
@@ -404,37 +341,14 @@ fn song_row<'a, 'b, M: Clone + 'a>(
         );
     }
 
-    // 歌名区（紧凑模式悬停且溢出时启用整数像素跑马灯）
-    let title_widget: Element<'a, M> = if props.compact && is_hovered {
-        let avail_w = 136.0_f32;
-        let est_w = estimate_title_width_px(&track.title);
-        if let Some(m) = marquee_metrics(est_w, avail_w) {
-            Canvas::new(MarqueeTitleCanvas {
-                title: track.title.clone(),
-                color: title_color,
-                distance: m.distance,
-                duration: m.duration,
-                elapsed_secs: props.marquee_elapsed_secs,
-            })
-            .width(Length::Fill)
-            .height(20.0)
-            .into()
-        } else {
-            text(track.title.clone())
-                .size(12)
-                .color(title_color)
-                .wrapping(text::Wrapping::None)
-                .width(Length::Fill)
-                .into()
-        }
-    } else {
-        text(track.title.clone())
-            .size(12)
-            .color(title_color)
-            .wrapping(text::Wrapping::None)
-            .width(Length::Fill)
-            .into()
-    };
+    // 歌名区：统一严格单行显示，超出宽度平时省略号截断，鼠标悬停时平滑滚动展示全文
+    let title_widget: Element<'a, M> = marquee_text(
+        &track.title,
+        12.0,
+        title_color,
+        is_hovered,
+        props.marquee_elapsed_secs,
+    );
 
     let title_click = mouse_area(
         container(title_widget)
@@ -788,11 +702,13 @@ pub fn view_playlist_menu<'a, M: Clone + 'a>(
     } else {
         for pl in playlists {
             let contains = pl.track_ids.iter().any(|id| id == track_id);
-            let mut item_row = row![text(pl.name.as_str())
-                .size(12)
-                .color(if contains { p.accent } else { p.text_primary })
-                .wrapping(text::Wrapping::None)
-                .width(Length::Fill),]
+            let mut item_row = row![marquee_text(
+                &pl.name,
+                12.0,
+                if contains { p.accent } else { p.text_primary },
+                false,
+                0.0,
+            )]
             .spacing(6)
             .align_y(Alignment::Center)
             .height(Length::Fill);

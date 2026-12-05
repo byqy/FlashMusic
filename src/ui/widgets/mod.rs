@@ -7,11 +7,13 @@ use crate::ui::theme::{tooltip_container_style, UiPalette};
 
 pub mod inline_confirm;
 pub mod list_ui;
+pub mod marquee_text;
 pub mod playing_bars;
 pub mod sidebar_handle;
 
 pub use inline_confirm::inline_confirm;
 pub use list_ui::{auto_hide_scroll, nav_item_button};
+pub use marquee_text::marquee_text;
 pub use playing_bars::playing_bars;
 pub use sidebar_handle::sidebar_handle;
 

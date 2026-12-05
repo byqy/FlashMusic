@@ -1051,16 +1051,16 @@ impl App {
     }
 
     fn needs_animation_tick(&self) -> bool {
-        let compact_marquee = self.state.main_is_lyrics
-            && self.state.side_content == SideContent::Songs
-            && self.hovered_track.is_some();
+        let hover_marquee = (self.hovered_track.is_some() || self.hovered_playlist_id.is_some())
+            && self.main_window.is_some()
+            && !self.show_settings;
         self.panel_anim.is_animating()
             || self.search_anim.is_animating()
             || self.handle_fade.is_animating()
             || self.lyric_anim_started.is_some()
             || self.next_confirm_anim.is_some()
             || self.compact_float_leave_at.is_some()
-            || compact_marquee
+            || hover_marquee
             || (self.state.is_playing && self.main_window.is_some())
     }
 
@@ -1395,12 +1395,19 @@ impl App {
                 Task::none()
             }
             Message::SidebarPlaylistEntered(id) => {
+                let changed = self.hovered_playlist_id.as_deref() != Some(id.as_str());
                 self.hovered_playlist_id = Some(id);
+                if changed {
+                    self.marquee_started_at = Some(Instant::now());
+                }
                 Task::none()
             }
             Message::SidebarPlaylistExited(id) => {
                 if self.hovered_playlist_id.as_deref() == Some(id.as_str()) {
                     self.hovered_playlist_id = None;
+                    if self.hovered_track.is_none() {
+                        self.marquee_started_at = None;
+                    }
                 }
                 Task::none()
             }
@@ -2817,6 +2824,10 @@ impl App {
                     has_current_track: self.state.current_track().is_some(),
                     is_playing: self.state.is_playing,
                     anim_elapsed_secs: self.anim_elapsed_secs,
+                    marquee_elapsed_secs: self
+                        .marquee_started_at
+                        .map(|t0| t0.elapsed().as_secs_f32())
+                        .unwrap_or(0.0),
                     hovered_playlist_id: self.hovered_playlist_id.as_deref(),
                     editing_playlist_id: self.editing_playlist_id.as_deref(),
                     editing_name: &self.editing_playlist_name,

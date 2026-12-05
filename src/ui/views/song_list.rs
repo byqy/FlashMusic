@@ -152,6 +152,7 @@ pub struct SongListProps<'a, 'b> {
     pub next_confirm_progress: f32,
     pub anim_elapsed_secs: f32,
     pub marquee_elapsed_secs: f32,
+    pub has_track_plugin_slots: bool,
 }
 
 /// 歌曲列表消息回调
@@ -170,6 +171,7 @@ pub struct SongListCallbacks<M> {
     pub on_rename_confirm: M,
     pub on_rename_cancel: M,
     pub on_remove_track: fn(String) -> M,
+    pub on_open_track_plugins: fn(String, usize) -> M,
     pub on_open_library_settings: M,
 }
 
@@ -445,6 +447,7 @@ fn song_row<'a, 'b, M: Clone + 'a>(
                 props.is_favorites_view,
                 props.active_playlist_id.is_some(),
                 next_anim_progress,
+                props.has_track_plugin_slots,
                 cb,
             ));
         } else {
@@ -529,6 +532,7 @@ fn normal_row_actions<'a, 'b, M: Clone + 'a>(
     is_favorites_view: bool,
     in_playlist_view: bool,
     next_anim_progress: Option<f32>,
+    has_track_plugin_slots: bool,
     cb: &SongListCallbacks<M>,
 ) -> Element<'a, M> {
     let mut actions = row![].spacing(2).align_y(Alignment::Center);
@@ -606,6 +610,18 @@ fn normal_row_actions<'a, 'b, M: Clone + 'a>(
         (cb.on_start_rename)(track.id.clone()),
     ));
 
+    // 5.5 匿名插件挂载点：track.action（仅当至少 1 个插件注册时显示唯一扩展图标）
+    if has_track_plugin_slots {
+        actions = actions.push(row_action_btn(
+            p,
+            IconKind::Plug,
+            p.text_secondary,
+            p.accent_soft,
+            t.plugins,
+            (cb.on_open_track_plugins)(track.id.clone(), row_idx),
+        ));
+    }
+
     // 6. 移除按钮（收藏视图下必须隐藏！）
     if !is_favorites_view {
         let (icon, tip, hover_bg) = if in_playlist_view {
@@ -648,6 +664,7 @@ pub fn view_compact_float_actions<'a, M: Clone + 'a>(
     is_fav: bool,
     is_favorites_view: bool,
     in_playlist_view: bool,
+    has_track_plugin_slots: bool,
     x: f32,
     y: f32,
     on_hover_bar: fn(bool) -> M,
@@ -699,6 +716,16 @@ pub fn view_compact_float_actions<'a, M: Clone + 'a>(
         t.rename_file,
         (cb.on_start_rename)(track.id.clone()),
     ));
+    if has_track_plugin_slots {
+        col = col.push(row_action_btn(
+            p,
+            IconKind::Plug,
+            p.text_secondary,
+            p.accent_soft,
+            t.plugins,
+            (cb.on_open_track_plugins)(track.id.clone(), row_idx),
+        ));
+    }
     if !is_favorites_view {
         let (icon, tip, hover_bg) = if in_playlist_view {
             (IconKind::RemoveMinus, t.remove_from_playlist, p.accent_soft)

@@ -5,7 +5,7 @@ pub mod theme;
 pub mod views;
 pub mod widgets;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -28,7 +28,10 @@ use crate::services::default_apps::{self, DefaultAppStatus};
 use crate::services::file_ops::{self, RenameError};
 use crate::services::fonts::{self, SystemFontItem};
 use crate::services::plugins::{
-    self, parse_hex_rgba, AppearanceBackground, AppearancePatch, PluginPack,
+    self, parse_hex_rgba, resolve_plugin_config, validate_import_audio_path,
+    validate_lyric_content, AppearanceBackground, AppearancePatch, HostEffect, PluginHook,
+    PluginHostContext, PluginModalSchema, PluginPack, PluginRequest, PluginStreamEvent,
+    PluginTrackContext, SlotMount, UiNode, PLUGIN_API_VERSION,
 };
 use crate::services::scanner;
 use crate::state::{PlayerState, SideContent};
@@ -40,6 +43,7 @@ use crate::ui::views::player_controls;
 use crate::ui::views::playlist_sidebar::{
     self, create_playlist_input_id, rename_playlist_input_id,
 };
+use crate::ui::views::plugin_modal::{self, plugin_modal_input_id, MountedSlotItem};
 use crate::ui::views::settings_view::{
     self, eq_preset_input_id, font_search_input_id, SettingsTab,
 };
@@ -593,6 +597,26 @@ pub enum Message {
     SettingsOpenPluginsDir,
     /// 设置页：重新扫描插件目录
     SettingsRefreshPlugins,
+    /// 点击匿名槽位按钮（plugin_id, slot_id）
+    PluginSlotClicked(String, String),
+    /// 点击歌曲行扩展菜单中的插件动作（plugin_id, slot_id, track_id）
+    PluginTrackSlotClicked(String, String, String),
+    /// 打开歌曲行统一插件扩展菜单（track_id, row_idx）
+    OpenTrackPluginMenu(String, usize),
+    /// 关闭歌曲行插件扩展菜单
+    CloseTrackPluginMenu,
+    /// 通用插件弹窗：表单字段输入（key, value）
+    PluginModalInput(String, String),
+    /// 通用插件弹窗：标签页/筹码选择（key, value, optional_action_id）
+    PluginModalChipSelect(String, String, Option<String>),
+    /// 通用插件弹窗：触发动作按钮或列表项动作（action_id, optional_item_id）
+    PluginModalAction(String, Option<String>),
+    /// 通用插件弹窗：取消当前进行中的子进程任务
+    PluginModalCancelBusy,
+    /// 通用插件弹窗：关闭弹窗（同时取消进行中任务）
+    PluginModalClose,
+    /// 后台钩子执行完成回调
+    PluginHookFinished(String, PluginHook, Result<Vec<HostEffect>, String>),
     /// 设置页：内容滚动（唤醒自动隐藏滚动条）
     SettingsScrolled,
     /// 全局键盘按键事件
@@ -713,6 +737,43 @@ pub struct App {
     pub plugin_packs: Vec<PluginPack>,
     pub appearance_layers: Vec<AppearanceLayer>,
     pub active_bg_image: Option<(PathBuf, iced_image::Handle)>,
+    pub cached_titlebar_slots: Vec<MountedSlotItem>,
+    pub cached_sidebar_slots: Vec<MountedSlotItem>,
+    pub cached_track_slots: Vec<MountedSlotItem>,
+    pub cached_lyrics_empty_slots: Vec<MountedSlotItem>,
+    pub plugin_modal: Option<PluginModalRuntime>,
+    pub plugin_toast: Option<PluginToast>,
+    pub track_slot_menu: Option<(String, f32, f32)>,
+    pub plugin_request_seq: u64,
+    pub active_plugin_request_id: Option<u64>,
+    pub active_plugin_abort: Option<tokio::task::AbortHandle>,
+    pub plugin_stream_tx: tokio::sync::mpsc::UnboundedSender<PluginStreamEvent>,
+    pub plugin_stream_rx: tokio::sync::mpsc::UnboundedReceiver<PluginStreamEvent>,
+    pub running_hooks: HashSet<(String, PluginHook)>,
+    pub pending_track_hook_at: Option<Instant>,
+    pub pending_play_state_hook_at: Option<Instant>,
+    pub startup_hooks_dispatched: bool,
+}
+
+/// 通用插件模态弹窗运行时状态
+#[derive(Debug, Clone)]
+pub struct PluginModalRuntime {
+    pub plugin_id: String,
+    pub schema: PluginModalSchema,
+    pub form: HashMap<String, String>,
+    pub active_input_key: Option<String>,
+    pub busy: bool,
+    pub progress: Option<f32>,
+    pub progress_msg: Option<String>,
+    pub error: Option<String>,
+}
+
+/// 底部轻量 Toast 状态
+#[derive(Debug, Clone)]
+pub struct PluginToast {
+    pub message: String,
+    pub level: String,
+    pub expires_at: Instant,
 }
 
 /// 插件外观覆写层（按最近生效优先压栈）
@@ -832,6 +893,8 @@ impl App {
         let cached_filtered_tracks = state.filtered_tracks();
         let cached_fav_set: HashSet<String> = state.favorite_track_ids.iter().cloned().collect();
 
+        let (plugin_stream_tx, plugin_stream_rx) = tokio::sync::mpsc::unbounded_channel();
+
         let mut app = Self {
             state,
             audio,
@@ -930,6 +993,22 @@ impl App {
             plugin_packs,
             appearance_layers,
             active_bg_image,
+            cached_titlebar_slots: Vec::new(),
+            cached_sidebar_slots: Vec::new(),
+            cached_track_slots: Vec::new(),
+            cached_lyrics_empty_slots: Vec::new(),
+            plugin_modal: None,
+            plugin_toast: None,
+            track_slot_menu: None,
+            plugin_request_seq: 0,
+            active_plugin_request_id: None,
+            active_plugin_abort: None,
+            plugin_stream_tx,
+            plugin_stream_rx,
+            running_hooks: HashSet::new(),
+            pending_track_hook_at: None,
+            pending_play_state_hook_at: None,
+            startup_hooks_dispatched: false,
         };
 
         // 启动时恢复当前曲歌词并同步初始桌面歌词快照（避免暂停态启动时桌面歌词长期停在 "FlashMusic"）
@@ -938,6 +1017,7 @@ impl App {
         }
         app.push_desktop_lyrics_snapshot();
 
+        app.refresh_mounted_slots();
         let init_task = open_task.map(Message::MainWindowOpened);
         (app, init_task)
     }
@@ -957,8 +1037,17 @@ impl App {
         )
     }
 
+    /// 刷新 4 个匿名挂载点的缓存列表（仅在启动、启停、刷新插件时调用，渲染零分配）
+    fn refresh_mounted_slots(&mut self) {
+        self.cached_titlebar_slots = self.mounted_slots(SlotMount::TitlebarAction);
+        self.cached_sidebar_slots = self.mounted_slots(SlotMount::SidebarFooter);
+        self.cached_track_slots = self.mounted_slots(SlotMount::TrackAction);
+        self.cached_lyrics_empty_slots = self.mounted_slots(SlotMount::LyricsEmpty);
+    }
+
     /// 按 `enabled_ids` 顺序同步静态外观覆写层，并清理已禁用插件的动态外观层
     fn sync_appearance_layers(&mut self) {
+        self.refresh_mounted_slots();
         let enabled = &self.state.plugins.enabled_ids;
         // 先保留仍处于启用状态的动态覆写层
         let dynamic_layers: Vec<AppearanceLayer> = self
@@ -1099,6 +1188,383 @@ impl App {
         self.palette = self.resolve_current_palette();
         self.texts = texts(resolve_language(&self.state.language));
         self.sync_tray_and_taskbar(true);
+    }
+
+    /// 按 `enabled_ids` 顺序返回指定匿名挂载点的全部已启用插件入口
+    fn mounted_slots(&self, mount: SlotMount) -> Vec<MountedSlotItem> {
+        let mut out = Vec::new();
+        for eid in &self.state.plugins.enabled_ids {
+            if let Some(pack) = self.plugin_packs.iter().find(|p| &p.id == eid) {
+                if !pack.has_command() {
+                    continue;
+                }
+                for slot in &pack.manifest.slots {
+                    if slot.mount == mount {
+                        out.push(MountedSlotItem {
+                            plugin_id: pack.id.clone(),
+                            slot_id: slot.id.clone(),
+                            label: slot.label.clone(),
+                            tooltip: slot.tooltip.clone(),
+                            icon: slot.icon.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// 构造注入给插件的通用只读宿主上下文快照
+    fn build_plugin_context(
+        &self,
+        plugin: &PluginPack,
+        target_track_id: Option<&str>,
+    ) -> PluginHostContext {
+        let to_ctx = |tr: &crate::models::Track| PluginTrackContext {
+            id: tr.id.clone(),
+            title: tr.title.clone(),
+            path: tr.path.clone(),
+            duration: tr.duration,
+        };
+        let current_track = self.state.current_track().map(to_ctx);
+        let target_track = target_track_id
+            .and_then(|tid| self.state.tracks.iter().find(|t| t.id == tid))
+            .map(to_ctx);
+
+        let lang_code = match resolve_language(&self.state.language) {
+            crate::i18n::ResolvedLang::Zh => "zh",
+            crate::i18n::ResolvedLang::En => "en",
+            crate::i18n::ResolvedLang::Ru => "ru",
+        };
+        PluginHostContext {
+            language: lang_code.to_string(),
+            is_dark: self.palette.is_dark,
+            accent_color: self.state.accent_color.clone(),
+            is_playing: self.state.is_playing,
+            position_secs: self.state.position,
+            current_track,
+            target_track,
+            watched_folders: self.state.watched_folders.clone(),
+            lyric_folders: self.state.lyric_folders.clone(),
+            plugin_dir: plugin.dir.to_string_lossy().to_string(),
+        }
+    }
+
+    /// 取消当前进行中的前台插件子进程并使其会话令牌失效
+    fn cancel_active_plugin_request(&mut self) {
+        if let Some(handle) = self.active_plugin_abort.take() {
+            handle.abort();
+        }
+        self.active_plugin_request_id = None;
+        if let Some(ref mut modal) = self.plugin_modal {
+            modal.busy = false;
+            modal.progress = None;
+            modal.progress_msg = None;
+        }
+    }
+
+    /// 显示底部自动消失 Toast（3.5 秒）
+    fn show_toast(&mut self, message: String, level: &str) {
+        self.plugin_toast = Some(PluginToast {
+            message,
+            level: level.to_string(),
+            expires_at: Instant::now() + Duration::from_millis(3500),
+        });
+    }
+
+    /// 从通用弹窗 Schema 初始化表单键值并记录首个可输入字段 key
+    fn init_modal_form(schema: &PluginModalSchema) -> (HashMap<String, String>, Option<String>) {
+        let mut form = HashMap::new();
+        let mut first_input: Option<String> = None;
+        for node in &schema.body {
+            match node {
+                UiNode::SearchBar { key, value, .. } | UiNode::Input { key, value, .. } => {
+                    form.insert(key.clone(), value.clone());
+                    if first_input.is_none() {
+                        first_input = Some(key.clone());
+                    }
+                }
+                UiNode::Chips { key, value, .. } | UiNode::Select { key, value, .. } => {
+                    form.insert(key.clone(), value.clone());
+                }
+                _ => {}
+            }
+        }
+        (form, first_input)
+    }
+
+    /// 发起一次前台交互插件调用（`slot_click` / `ui_action`），支持实时进度流与取消
+    fn dispatch_plugin_interactive(
+        &mut self,
+        plugin_id: &str,
+        event: &str,
+        payload: serde_json::Value,
+        target_track_id: Option<&str>,
+    ) {
+        let Some(pack) = self
+            .plugin_packs
+            .iter()
+            .find(|p| p.id == plugin_id)
+            .cloned()
+        else {
+            return;
+        };
+        if !pack.has_command() {
+            return;
+        }
+        self.cancel_active_plugin_request();
+        self.plugin_request_seq = self.plugin_request_seq.wrapping_add(1).max(1);
+        let req_id = self.plugin_request_seq;
+        self.active_plugin_request_id = Some(req_id);
+
+        if let Some(ref mut modal) = self.plugin_modal {
+            if modal.plugin_id == plugin_id {
+                modal.busy = true;
+                modal.progress = None;
+                modal.progress_msg = None;
+                modal.error = None;
+            }
+        }
+
+        let config = resolve_plugin_config(&pack, self.state.plugins.configs.get(&pack.id));
+        let context = self.build_plugin_context(&pack, target_track_id);
+        let request = PluginRequest {
+            api_version: PLUGIN_API_VERSION,
+            event: event.to_string(),
+            payload,
+            config,
+            context,
+        };
+        let tx = self.plugin_stream_tx.clone();
+        let join_handle = tokio::spawn(plugins::invoke_plugin_streaming(req_id, pack, request, tx));
+        self.active_plugin_abort = Some(join_handle.abort_handle());
+    }
+
+    /// 派发一次后台事件钩子（单插件同钩子互斥，全局并发上限 <= 4）
+    fn dispatch_plugin_hook(&mut self, plugin_id: &str, hook: PluginHook) -> Option<Task<Message>> {
+        if self.running_hooks.len() >= 4 {
+            return None;
+        }
+        let key = (plugin_id.to_string(), hook);
+        if self.running_hooks.contains(&key) {
+            return None;
+        }
+        let pack = self
+            .plugin_packs
+            .iter()
+            .find(|p| p.id == plugin_id)
+            .cloned()?;
+        if !pack.has_hook(hook) {
+            return None;
+        }
+        self.running_hooks.insert(key);
+        let config = resolve_plugin_config(&pack, self.state.plugins.configs.get(&pack.id));
+        let context = self.build_plugin_context(&pack, None);
+        let request = PluginRequest {
+            api_version: PLUGIN_API_VERSION,
+            event: "hook".to_string(),
+            payload: serde_json::json!({ "name": hook.as_str() }),
+            config,
+            context,
+        };
+        let pid = pack.id.clone();
+        Some(Task::perform(
+            async move { plugins::invoke_plugin_hook(pack, request).await },
+            move |res| Message::PluginHookFinished(pid.clone(), hook, res),
+        ))
+    }
+
+    /// 执行插件返回的受控宿主指令列表（逐条校验权限与安全边界）
+    fn apply_host_effects(&mut self, plugin_id: &str, effects: Vec<HostEffect>) {
+        let Some(pack) = self
+            .plugin_packs
+            .iter()
+            .find(|p| p.id == plugin_id)
+            .cloned()
+        else {
+            return;
+        };
+
+        for eff in effects {
+            if let Err(err) = pack.check_effect_permission(&eff) {
+                self.show_toast(err, "error");
+                continue;
+            }
+            match eff {
+                HostEffect::UiOpenModal { modal } => {
+                    let schema = *modal;
+                    let (form, active_input_key) = Self::init_modal_form(&schema);
+                    self.plugin_modal = Some(PluginModalRuntime {
+                        plugin_id: plugin_id.to_string(),
+                        schema,
+                        form,
+                        active_input_key,
+                        busy: false,
+                        progress: None,
+                        progress_msg: None,
+                        error: None,
+                    });
+                }
+                HostEffect::UiUpdateModal { modal } => {
+                    let schema = *modal;
+                    if let Some(ref mut cur) = self.plugin_modal {
+                        if cur.plugin_id == plugin_id {
+                            let (mut next_form, next_first) = Self::init_modal_form(&schema);
+                            // 保留用户已填写且新 Schema 中仍存在的表单值（除非新值非空覆写）
+                            for (k, old_v) in &cur.form {
+                                if let Some(slot) = next_form.get_mut(k) {
+                                    if slot.is_empty() && !old_v.is_empty() {
+                                        *slot = old_v.clone();
+                                    }
+                                }
+                            }
+                            cur.schema = schema;
+                            cur.form = next_form;
+                            if cur.active_input_key.is_none() {
+                                cur.active_input_key = next_first;
+                            }
+                            cur.busy = false;
+                            cur.progress = None;
+                            cur.progress_msg = None;
+                            cur.error = None;
+                        }
+                    }
+                }
+                HostEffect::UiCloseModal => {
+                    if self
+                        .plugin_modal
+                        .as_ref()
+                        .is_some_and(|m| m.plugin_id == plugin_id)
+                    {
+                        self.cancel_active_plugin_request();
+                        self.plugin_modal = None;
+                    }
+                }
+                HostEffect::UiToast { message, level } => {
+                    self.show_toast(message, level.as_deref().unwrap_or("info"));
+                }
+                HostEffect::AppearanceApply { patch } => {
+                    self.appearance_layers.retain(|l| l.plugin_id != plugin_id);
+                    self.appearance_layers.push(AppearanceLayer {
+                        plugin_id: plugin_id.to_string(),
+                        plugin_dir: pack.dir.clone(),
+                        patch: *patch,
+                        is_dynamic: true,
+                    });
+                    self.sync_active_bg_image();
+                    self.refresh_visuals();
+                    self.push_desktop_lyrics_snapshot();
+                }
+                HostEffect::AppearanceReset => {
+                    self.appearance_layers.retain(|l| l.plugin_id != plugin_id);
+                    self.sync_active_bg_image();
+                    self.refresh_visuals();
+                    self.push_desktop_lyrics_snapshot();
+                }
+                HostEffect::LibraryImportFile {
+                    file_path,
+                    auto_play,
+                } => {
+                    let config =
+                        resolve_plugin_config(&pack, self.state.plugins.configs.get(&pack.id));
+                    let roots = pack.allowed_import_roots(&config, &self.state.watched_folders);
+                    match validate_import_audio_path(&file_path, &roots) {
+                        Ok(safe_path) => {
+                            let safe_str = safe_path.to_string_lossy().to_string();
+                            let track = scanner::track_from_path(&safe_path);
+                            let track_id = track.id.clone();
+                            crate::utils::playback::merge_scanned_tracks(
+                                &mut self.state.tracks,
+                                vec![track],
+                            );
+                            self.state.lyric_index_dirty = true;
+                            self.cached_filtered_tracks = self.state.filtered_tracks();
+                            let _ = storage::save_state(&self.state.to_persisted());
+                            if auto_play {
+                                if let Some(idx) = self
+                                    .state
+                                    .tracks
+                                    .iter()
+                                    .position(|t| t.id == track_id || t.path == safe_str)
+                                {
+                                    self.play_track_at(idx, false, false);
+                                }
+                            }
+                        }
+                        Err(e) => self.show_toast(e, "error"),
+                    }
+                }
+                HostEffect::LyricsSave { track_id, lrc } => {
+                    if let Err(e) = validate_lyric_content(&lrc) {
+                        self.show_toast(e, "error");
+                        continue;
+                    }
+                    let target_path = match track_id.as_deref() {
+                        Some(tid) => self
+                            .state
+                            .tracks
+                            .iter()
+                            .find(|t| t.id == tid)
+                            .map(|t| t.path.clone()),
+                        None => self.state.current_track().map(|t| t.path.clone()),
+                    };
+                    let Some(audio_path) = target_path else {
+                        self.show_toast("未找到目标曲目，无法写入歌词".to_string(), "error");
+                        continue;
+                    };
+                    let lrc_path = to_lrc_path(&audio_path);
+                    let write_res = std::fs::write(&lrc_path, lrc.as_bytes()).or_else(|_| {
+                        if let Some(first_dir) = self.state.lyric_folders.first() {
+                            let fname = format!("{}.lrc", lyric_base_name(&audio_path));
+                            let alt = PathBuf::from(first_dir).join(fname);
+                            std::fs::write(alt, lrc.as_bytes())
+                        } else {
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                "无法写入歌词文件",
+                            ))
+                        }
+                    });
+                    match write_res {
+                        Ok(()) => {
+                            self.state.lyric_index_dirty = true;
+                            if self
+                                .state
+                                .current_track()
+                                .is_some_and(|cur| cur.path == audio_path)
+                            {
+                                self.load_lyrics_for_path(&audio_path);
+                                self.push_desktop_lyrics_snapshot();
+                            }
+                        }
+                        Err(e) => self.show_toast(format!("保存歌词失败: {e}"), "error"),
+                    }
+                }
+                HostEffect::PlayerPlayTrack { track_id } => {
+                    if let Some(idx) = self.state.tracks.iter().position(|t| t.id == track_id) {
+                        self.play_track_at(idx, false, false);
+                    }
+                }
+                HostEffect::PlayerPause => {
+                    if self.state.is_playing {
+                        self.toggle_play_pause();
+                    }
+                }
+                HostEffect::PlayerToggle => {
+                    self.toggle_play_pause();
+                }
+                HostEffect::PlayerNext => {
+                    if let Some(idx) = self.state.resolve_next_track() {
+                        self.play_track_at(idx, true, true);
+                    }
+                }
+                HostEffect::PlayerPrev => {
+                    if let Some(idx) = self.state.resolve_prev_track() {
+                        self.play_track_at(idx, false, true);
+                    }
+                }
+            }
+        }
     }
 
     /// 同步托盘菜单文案/勾选态、任务栏缩略图三键与桌面歌词快照
@@ -1369,6 +1835,8 @@ impl App {
             }
         }
         self.sync_tray_and_taskbar(false);
+        self.pending_track_hook_at = Some(Instant::now() + Duration::from_millis(300));
+        self.pending_play_state_hook_at = Some(Instant::now() + Duration::from_millis(300));
         let _ = storage::save_state(&self.state.to_persisted());
     }
 
@@ -1377,6 +1845,7 @@ impl App {
         if self.state.is_playing {
             self.audio.pause();
             self.state.is_playing = false;
+            self.pending_play_state_hook_at = Some(Instant::now() + Duration::from_millis(300));
             return;
         }
         if let Some(cur_idx) = self.state.current_index {
@@ -1401,6 +1870,7 @@ impl App {
                         self.state.is_playing = true;
                     }
                 }
+                self.pending_play_state_hook_at = Some(Instant::now() + Duration::from_millis(300));
                 return;
             }
         }
@@ -1417,6 +1887,7 @@ impl App {
             || self.renaming_track_id.is_some()
             || self.menu_creating
             || self.eq_saving_preset
+            || self.plugin_modal.is_some()
     }
 
     fn hovered_needs_marquee(&self) -> bool {
@@ -3006,6 +3477,7 @@ impl App {
                 Task::none()
             }
             Message::SettingsTogglePlugin(plugin_id) => {
+                let mut hook_task = Task::none();
                 if let Some(pos) = self
                     .state
                     .plugins
@@ -3014,14 +3486,28 @@ impl App {
                     .position(|id| id == &plugin_id)
                 {
                     self.state.plugins.enabled_ids.remove(pos);
+                    if self
+                        .plugin_modal
+                        .as_ref()
+                        .is_some_and(|m| m.plugin_id == plugin_id)
+                    {
+                        self.cancel_active_plugin_request();
+                        self.plugin_modal = None;
+                    }
+                    if let Some(t) = self.dispatch_plugin_hook(&plugin_id, PluginHook::OnDisable) {
+                        hook_task = t;
+                    }
                 } else {
-                    self.state.plugins.enabled_ids.push(plugin_id);
+                    self.state.plugins.enabled_ids.push(plugin_id.clone());
+                    if let Some(t) = self.dispatch_plugin_hook(&plugin_id, PluginHook::OnEnable) {
+                        hook_task = t;
+                    }
                 }
                 self.sync_appearance_layers();
                 self.refresh_visuals();
                 self.push_desktop_lyrics_snapshot();
                 let _ = storage::save_state(&self.state.to_persisted());
-                Task::none()
+                hook_task
             }
             Message::SettingsPluginConfigChanged(plugin_id, key, value) => {
                 self.state
@@ -3067,6 +3553,84 @@ impl App {
                 self.push_desktop_lyrics_snapshot();
                 Task::none()
             }
+            Message::PluginSlotClicked(plugin_id, slot_id) => {
+                self.track_slot_menu = None;
+                self.dispatch_plugin_interactive(
+                    &plugin_id,
+                    "slot_click",
+                    serde_json::json!({ "slot_id": slot_id }),
+                    None,
+                );
+                Task::none()
+            }
+            Message::PluginTrackSlotClicked(plugin_id, slot_id, track_id) => {
+                self.track_slot_menu = None;
+                self.dispatch_plugin_interactive(
+                    &plugin_id,
+                    "slot_click",
+                    serde_json::json!({ "slot_id": slot_id }),
+                    Some(&track_id),
+                );
+                Task::none()
+            }
+            Message::OpenTrackPluginMenu(track_id, row_idx) => {
+                self.playlist_menu = None;
+                let row_y = 36.0 + 6.0 + (row_idx as f32 * ROW_HEIGHT) - self.song_scroll_y;
+                let x = (self.window_size.width - 196.0).max(16.0);
+                let y = row_y.clamp(42.0, (self.window_size.height - 160.0).max(42.0));
+                self.track_slot_menu = Some((track_id, x, y));
+                Task::none()
+            }
+            Message::CloseTrackPluginMenu => {
+                self.track_slot_menu = None;
+                Task::none()
+            }
+            Message::PluginModalInput(key, value) => {
+                if let Some(ref mut modal) = self.plugin_modal {
+                    modal.form.insert(key.clone(), value);
+                    modal.active_input_key = Some(key);
+                }
+                Task::none()
+            }
+            Message::PluginModalChipSelect(key, value, action_id) => {
+                if let Some(ref mut modal) = self.plugin_modal {
+                    modal.form.insert(key, value);
+                }
+                if let Some(act) = action_id {
+                    return self.update(Message::PluginModalAction(act, None));
+                }
+                Task::none()
+            }
+            Message::PluginModalAction(action_id, item_id) => {
+                if let Some(modal) = self.plugin_modal.as_ref() {
+                    let plugin_id = modal.plugin_id.clone();
+                    let payload = serde_json::json!({
+                        "modal_id": modal.schema.id,
+                        "action_id": action_id,
+                        "item_id": item_id,
+                        "form": modal.form,
+                        "state": modal.schema.state,
+                    });
+                    self.dispatch_plugin_interactive(&plugin_id, "ui_action", payload, None);
+                }
+                Task::none()
+            }
+            Message::PluginModalCancelBusy => {
+                self.cancel_active_plugin_request();
+                Task::none()
+            }
+            Message::PluginModalClose => {
+                self.cancel_active_plugin_request();
+                self.plugin_modal = None;
+                Task::none()
+            }
+            Message::PluginHookFinished(plugin_id, hook, res) => {
+                self.running_hooks.remove(&(plugin_id.clone(), hook));
+                if let Ok(effects) = res {
+                    self.apply_host_effects(&plugin_id, effects);
+                }
+                Task::none()
+            }
             Message::SettingsScrolled => {
                 self.settings_last_scroll = Some(Instant::now());
                 Task::none()
@@ -3075,7 +3639,14 @@ impl App {
                 if committed.is_empty() {
                     return Task::none();
                 }
-                if self.font_picker_open {
+                if let Some(ref mut modal) = self.plugin_modal {
+                    if let Some(ref key) = modal.active_input_key {
+                        let entry = modal.form.entry(key.clone()).or_default();
+                        entry.push_str(&committed);
+                        return text_input::move_cursor_to_end(plugin_modal_input_id(key));
+                    }
+                    return Task::none();
+                } else if self.font_picker_open {
                     self.font_search.push_str(&committed);
                     return text_input::move_cursor_to_end(font_search_input_id());
                 } else if self.eq_saving_preset {
@@ -3126,7 +3697,11 @@ impl App {
                     return Task::none();
                 }
                 if key == Key::Named(Named::Escape) {
-                    if self.eq_saving_preset {
+                    if self.track_slot_menu.is_some() {
+                        return self.update(Message::CloseTrackPluginMenu);
+                    } else if self.plugin_modal.is_some() {
+                        return self.update(Message::PluginModalClose);
+                    } else if self.eq_saving_preset {
                         return self.update(Message::SettingsEqPresetCancel);
                     } else if self.renaming_track_id.is_some() {
                         return self.update(Message::SongRenameCancel);
@@ -3423,6 +3998,105 @@ impl App {
                         }
                     }
                 }
+                // 消费前台插件流式进度与完成事件（严格按 request_id 过滤过期响应）
+                let mut stream_events = Vec::new();
+                while let Ok(ev) = self.plugin_stream_rx.try_recv() {
+                    stream_events.push(ev);
+                }
+                for ev in stream_events {
+                    match ev {
+                        PluginStreamEvent::Progress {
+                            request_id,
+                            plugin_id,
+                            progress,
+                            message,
+                        } => {
+                            if self.active_plugin_request_id == Some(request_id) {
+                                if let Some(ref mut modal) = self.plugin_modal {
+                                    if modal.plugin_id == plugin_id {
+                                        modal.progress = progress;
+                                        modal.progress_msg = message;
+                                    }
+                                }
+                            }
+                        }
+                        PluginStreamEvent::Finished {
+                            request_id,
+                            plugin_id,
+                            result,
+                        } => {
+                            if self.active_plugin_request_id == Some(request_id) {
+                                self.active_plugin_request_id = None;
+                                self.active_plugin_abort = None;
+                                if let Some(ref mut modal) = self.plugin_modal {
+                                    if modal.plugin_id == plugin_id {
+                                        modal.busy = false;
+                                        modal.progress = None;
+                                        modal.progress_msg = None;
+                                    }
+                                }
+                                match result {
+                                    Ok(effects) => self.apply_host_effects(&plugin_id, effects),
+                                    Err(err) => {
+                                        if let Some(ref mut modal) = self.plugin_modal {
+                                            if modal.plugin_id == plugin_id {
+                                                modal.error = Some(err);
+                                            } else {
+                                                self.show_toast(err, "error");
+                                            }
+                                        } else {
+                                            self.show_toast(err, "error");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // 首次启动时触发已启用插件的 on_startup 钩子
+                if !self.startup_hooks_dispatched {
+                    self.startup_hooks_dispatched = true;
+                    let enabled: Vec<String> = self.state.plugins.enabled_ids.clone();
+                    for pid in enabled {
+                        if let Some(t) = self.dispatch_plugin_hook(&pid, PluginHook::OnStartup) {
+                            tasks.push(t);
+                        }
+                    }
+                }
+                // 300ms 尾随防抖：切歌事件钩子
+                if let Some(due) = self.pending_track_hook_at {
+                    if now >= due {
+                        self.pending_track_hook_at = None;
+                        let enabled: Vec<String> = self.state.plugins.enabled_ids.clone();
+                        for pid in enabled {
+                            if let Some(t) =
+                                self.dispatch_plugin_hook(&pid, PluginHook::OnTrackChange)
+                            {
+                                tasks.push(t);
+                            }
+                        }
+                    }
+                }
+                // 300ms 尾随防抖：播放/暂停状态钩子
+                if let Some(due) = self.pending_play_state_hook_at {
+                    if now >= due {
+                        self.pending_play_state_hook_at = None;
+                        let enabled: Vec<String> = self.state.plugins.enabled_ids.clone();
+                        for pid in enabled {
+                            if let Some(t) =
+                                self.dispatch_plugin_hook(&pid, PluginHook::OnPlayStateChange)
+                            {
+                                tasks.push(t);
+                            }
+                        }
+                    }
+                }
+                // Toast 3.5 秒自动消失
+                if let Some(ref toast) = self.plugin_toast {
+                    if now >= toast.expires_at {
+                        self.plugin_toast = None;
+                    }
+                }
                 if tasks.is_empty() {
                     Task::none()
                 } else {
@@ -3501,6 +4175,7 @@ impl App {
                 show_settings: self.show_settings,
                 is_maximized: self.is_maximized,
                 close_hovered: self.close_btn_hovered,
+                plugin_slots: &self.cached_titlebar_slots,
             },
             title_bar::TitleBarCallbacks {
                 on_drag: Message::DragWindow,
@@ -3517,6 +4192,7 @@ impl App {
                 on_search_input: Message::SearchInputChanged,
                 on_clear_search: Message::ClearSearch,
                 on_locate_current: Message::LocateCurrent,
+                on_plugin_slot: Message::PluginSlotClicked,
             },
         );
 
@@ -3608,6 +4284,7 @@ impl App {
                         is_fav,
                         self.state.is_favorites_view(),
                         self.state.active_playlist_id.is_some(),
+                        !self.cached_track_slots.is_empty(),
                         x,
                         y,
                         Message::CompactFloatHovered,
@@ -3638,6 +4315,49 @@ impl App {
             ));
         }
 
+        // 歌曲行统一扩展槽位弹出菜单（track.action）
+        if let Some((ref tid, mx, my)) = self.track_slot_menu {
+            if !self.cached_track_slots.is_empty() {
+                root_layers.push(plugin_modal::view_track_slot_menu(
+                    p,
+                    tid,
+                    &self.cached_track_slots,
+                    mx,
+                    my,
+                    Message::PluginTrackSlotClicked,
+                    Message::CloseTrackPluginMenu,
+                ));
+            }
+        }
+
+        // 通用原生插件模态弹窗
+        if let Some(ref modal) = self.plugin_modal {
+            root_layers.push(plugin_modal::view_plugin_modal(
+                plugin_modal::PluginModalProps {
+                    palette: p,
+                    texts: t,
+                    schema: &modal.schema,
+                    form: &modal.form,
+                    busy: modal.busy,
+                    progress: modal.progress,
+                    progress_msg: modal.progress_msg.as_deref(),
+                    error: modal.error.as_deref(),
+                },
+                plugin_modal::PluginModalCallbacks {
+                    on_input: Message::PluginModalInput,
+                    on_chip_select: Message::PluginModalChipSelect,
+                    on_action: Message::PluginModalAction,
+                    on_cancel_busy: Message::PluginModalCancelBusy,
+                    on_close: Message::PluginModalClose,
+                },
+            ));
+        }
+
+        // 底部自动消失 Toast 轻提示条
+        if let Some(ref toast) = self.plugin_toast {
+            root_layers.push(plugin_modal::view_toast(p, &toast.message, &toast.level));
+        }
+
         stack(root_layers)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -3660,6 +4380,7 @@ impl App {
             on_rename_confirm: Message::SongRenameConfirm,
             on_rename_cancel: Message::SongRenameCancel,
             on_remove_track: Message::SongRemove,
+            on_open_track_plugins: Message::OpenTrackPluginMenu,
             on_open_library_settings: Message::OpenLibrarySettings,
         }
     }
@@ -3710,6 +4431,7 @@ impl App {
                     creating_name: &self.creating_playlist_name,
                     creating_error: self.creating_playlist_error,
                     deleted_undo: self.state.deleted_playlist_undo.as_ref(),
+                    plugin_slots: &self.cached_sidebar_slots,
                     scrollbar_visible: sidebar_scroll_vis,
                 },
                 playlist_sidebar::PlaylistSidebarCallbacks {
@@ -3726,6 +4448,7 @@ impl App {
                     on_create_input: Message::SidebarCreateInput,
                     on_create_confirm: Message::SidebarConfirmCreate,
                     on_create_cancel: Message::SidebarCancelCreate,
+                    on_plugin_slot: Message::PluginSlotClicked,
                     on_scroll: Message::SidebarScrolled,
                 },
             );
@@ -3839,6 +4562,7 @@ impl App {
                     next_confirm_progress: next_prog,
                     anim_elapsed_secs: self.anim_elapsed_secs,
                     marquee_elapsed_secs: marquee_secs,
+                    has_track_plugin_slots: !self.cached_track_slots.is_empty(),
                 },
                 self.song_list_callbacks(),
             );
@@ -3898,10 +4622,12 @@ impl App {
                     } else {
                         self.state.position
                     },
+                    plugin_slots: &self.cached_lyrics_empty_slots,
                 },
                 Message::LyricsSeekTo,
                 Message::LyricsWheelScrolled,
                 Message::OpenLibrarySettings,
+                Message::PluginSlotClicked,
             );
 
             let panel = mouse_area(

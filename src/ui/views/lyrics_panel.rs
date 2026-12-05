@@ -7,7 +7,7 @@ use iced::mouse;
 use iced::touch;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Text as CanvasText};
 use iced::widget::text::Wrapping;
-use iced::widget::{button, column, container, Space};
+use iced::widget::{button, column, container, row, Space};
 use iced::{
     Alignment, Background, Border, Element, Length, Point, Rectangle, Renderer, Shadow, Theme,
 };
@@ -16,6 +16,7 @@ use crate::i18n::Texts;
 use crate::ui::theme::{
     font_regular, font_semibold, scale_alpha, ui_text as text, with_alpha, UiPalette,
 };
+use crate::ui::views::plugin_modal::MountedSlotItem;
 use crate::utils::lyrics::{lyric_fill_progress, LyricLine};
 
 /// 歌词行固定槽高（像素）
@@ -32,6 +33,7 @@ pub struct LyricsPanelProps<'a> {
     pub anim_progress: f32,
     pub scroll_y: f32,
     pub position: f64,
+    pub plugin_slots: &'a [MountedSlotItem],
 }
 
 /// 歌词主体自绘 Canvas（含双色硬边界裁剪扫描、点击跳转、滚轮滚动与上下 18% 渐隐遮罩）
@@ -357,6 +359,7 @@ pub fn view<'a, M: Clone + 'a>(
     on_seek: fn(f64) -> M,
     on_wheel: fn(f32) -> M,
     on_add_lyrics_folder: M,
+    on_plugin_slot: fn(String, String) -> M,
 ) -> Element<'a, M> {
     let p = props.palette;
     let t = props.texts;
@@ -395,12 +398,40 @@ pub fn view<'a, M: Clone + 'a>(
             })
             .on_press(on_add_lyrics_folder);
 
+        let mut action_row = row![add_btn].spacing(8).align_y(Alignment::Center);
+        // 匿名插件挂载点：lyrics.empty（无插件注册时不渲染任何元素）
+        for slot in props.plugin_slots {
+            let pid = slot.plugin_id.clone();
+            let sid = slot.slot_id.clone();
+            let slot_btn = button(text(slot.label.clone()).size(12).color(p.accent))
+                .padding([6, 14])
+                .style(move |_theme: &Theme, status: button::Status| {
+                    let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                    button::Style {
+                        background: if h {
+                            Some(Background::Color(p.accent_soft))
+                        } else {
+                            None
+                        },
+                        text_color: p.accent,
+                        border: Border {
+                            color: p.accent,
+                            width: 1.0,
+                            radius: 6.0.into(),
+                        },
+                        shadow: Shadow::default(),
+                    }
+                })
+                .on_press(on_plugin_slot(pid, sid));
+            action_row = action_row.push(slot_btn);
+        }
+
         container(
             column![
                 text(t.no_lyrics).size(15).color(p.text_secondary),
                 text(t.no_lyrics_hint).size(12).color(p.text_tertiary),
                 Space::with_height(6.0),
-                add_btn,
+                action_row,
             ]
             .spacing(8)
             .align_x(Alignment::Center),

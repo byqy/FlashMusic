@@ -9,6 +9,7 @@ use crate::models::Playlist;
 use crate::state::DeletedPlaylistRecord;
 use crate::ui::icons::{icon_svg, IconKind};
 use crate::ui::theme::{font_regular, ui_text as text, with_alpha, UiPalette};
+use crate::ui::views::plugin_modal::MountedSlotItem;
 use crate::ui::widgets::{
     app_tooltip, auto_hide_scroll, gradient_text, inline_confirm, marquee_text_styled,
     nav_item_button, playing_bars, touch_scroll,
@@ -45,6 +46,7 @@ pub struct PlaylistSidebarProps<'a> {
     pub creating_name: &'a str,
     pub creating_error: Option<&'a str>,
     pub deleted_undo: Option<&'a DeletedPlaylistRecord>,
+    pub plugin_slots: &'a [MountedSlotItem],
     pub scrollbar_visible: bool,
 }
 
@@ -63,6 +65,7 @@ pub struct PlaylistSidebarCallbacks<M> {
     pub on_create_input: fn(String) -> M,
     pub on_create_confirm: M,
     pub on_create_cancel: M,
+    pub on_plugin_slot: fn(String, String) -> M,
     pub on_scroll: M,
 }
 
@@ -272,6 +275,42 @@ pub fn view<'a, M: Clone + 'a>(
         })
         .on_press(cb.on_start_create);
         footer_col = footer_col.push(create_btn);
+    }
+
+    // 匿名插件挂载点：sidebar.footer（无插件注册时不渲染任何元素）
+    for slot in props.plugin_slots {
+        let pid = slot.plugin_id.clone();
+        let sid = slot.slot_id.clone();
+        let slot_btn = button(
+            row![
+                icon_svg(IconKind::Plug, 13.0, p.text_tertiary),
+                text(slot.label.clone()).size(12),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(28.0)
+        .padding([0, 7])
+        .style(move |_theme: &Theme, status: button::Status| {
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: if hovered {
+                    Some(Background::Color(p.hover))
+                } else {
+                    None
+                },
+                text_color: if hovered { p.accent } else { p.text_tertiary },
+                border: Border {
+                    radius: 6.0.into(),
+                    ..Default::default()
+                },
+                shadow: Shadow::default(),
+            }
+        })
+        .on_press((cb.on_plugin_slot)(pid, sid));
+        footer_col = footer_col.push(slot_btn);
     }
 
     let footer = container(footer_col).width(Length::Fill).padding(Padding {

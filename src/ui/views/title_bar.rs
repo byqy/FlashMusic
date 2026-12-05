@@ -11,6 +11,7 @@ use iced::{
 use crate::i18n::Texts;
 use crate::ui::icons::{icon_svg, IconKind};
 use crate::ui::theme::{font_semibold, ui_text as text, with_alpha, UiPalette};
+use crate::ui::views::plugin_modal::MountedSlotItem;
 use crate::ui::widgets::app_tooltip;
 
 /// 搜索输入框全局唯一 ID（用于 Ctrl+F 与清空后重新聚焦）
@@ -71,6 +72,7 @@ pub struct TitleBarProps<'a> {
     pub show_settings: bool,
     pub is_maximized: bool,
     pub close_hovered: bool,
+    pub plugin_slots: &'a [MountedSlotItem],
 }
 
 /// 标题栏消息回调集合
@@ -86,6 +88,7 @@ pub struct TitleBarCallbacks<M> {
     pub on_search_input: fn(String) -> M,
     pub on_clear_search: M,
     pub on_locate_current: M,
+    pub on_plugin_slot: fn(String, String) -> M,
 }
 
 /// 渲染 36px 无边框自定义标题栏
@@ -351,22 +354,57 @@ pub fn view<'a, M: Clone + 'a>(
     .on_enter((cb.on_close_hover)(true))
     .on_exit((cb.on_close_hover)(false));
 
-    let right_region = container(
-        row![
-            right_drag,
-            settings_tip,
-            Space::with_width(6.0),
-            divider,
-            Space::with_width(6.0),
-            min_btn,
-            max_btn,
-            close_btn,
-        ]
+    let mut right_row = row![right_drag]
         .align_y(Alignment::Center)
-        .height(Length::Fill),
-    )
-    .width(Length::FillPortion(1))
-    .height(Length::Fill);
+        .height(Length::Fill);
+
+    // 匿名插件挂载点：titlebar.action（无插件注册时不渲染任何元素）
+    if !props.show_settings {
+        for slot in props.plugin_slots {
+            let pid = slot.plugin_id.clone();
+            let sid = slot.slot_id.clone();
+            let tip_text: &str = slot.tooltip.as_deref().unwrap_or(&slot.label);
+            let btn = button(
+                container(icon_svg(IconKind::Plug, 14.0, p.text_secondary))
+                    .width(28.0)
+                    .height(28.0)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+            )
+            .padding(0)
+            .style(move |_theme: &Theme, status: button::Status| {
+                let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: if hovered {
+                        Some(Background::Color(p.accent_soft))
+                    } else {
+                        None
+                    },
+                    text_color: if hovered { p.accent } else { p.text_secondary },
+                    border: Border {
+                        radius: 6.0.into(),
+                        ..Default::default()
+                    },
+                    shadow: Shadow::default(),
+                }
+            })
+            .on_press((cb.on_plugin_slot)(pid, sid));
+            right_row = right_row.push(app_tooltip(p, btn, tip_text, tooltip::Position::Bottom));
+        }
+    }
+
+    right_row = right_row
+        .push(settings_tip)
+        .push(Space::with_width(6.0))
+        .push(divider)
+        .push(Space::with_width(6.0))
+        .push(min_btn)
+        .push(max_btn)
+        .push(close_btn);
+
+    let right_region = container(right_row)
+        .width(Length::FillPortion(1))
+        .height(Length::Fill);
 
     container(
         row![left_wrap, center_region, right_region]

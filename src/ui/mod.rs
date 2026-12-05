@@ -35,9 +35,12 @@ use crate::ui::views::song_list::{
 use crate::ui::views::title_bar::{self, search_input_id, search_target_widths};
 use crate::ui::widgets::sidebar_handle;
 use crate::utils::equalizer::{is_preset_name_taken, MAX_CUSTOM_PRESETS};
-use crate::utils::lyrics::{find_active_line_index, lyric_base_name, parse_lrc, to_lrc_path};
+use crate::utils::lyrics::{
+    find_active_line_index, lyric_base_name, lyric_fill_progress, parse_lrc, to_lrc_path,
+};
 use crate::utils::playlist::{is_playlist_name_taken, normalize_playlist_name};
 use crate::win;
+use crate::win::desktop_lyrics::{DesktopLyricsEvent, DesktopLyricsHandle, DesktopLyricsSnapshot};
 #[cfg(target_os = "windows")]
 use crate::win::taskbar::TaskbarToolbar;
 use crate::win::taskbar::{init_taskbar_channel, TaskbarAction};
@@ -456,6 +459,9 @@ pub struct App {
     #[cfg(target_os = "windows")]
     pub taskbar: Option<TaskbarToolbar>,
     pub taskbar_is_dark: bool,
+    pub desktop_lyrics: DesktopLyricsHandle,
+    pub desktop_lyrics_rx: tokio::sync::mpsc::UnboundedReceiver<DesktopLyricsEvent>,
+    pub last_desktop_lyrics_snapshot: Option<DesktopLyricsSnapshot>,
     pub window_size: Size,
     pub is_maximized: bool,
     pub close_btn_hovered: bool,
@@ -544,6 +550,9 @@ impl App {
             Err(_) => (None, None),
         };
         let taskbar_rx = init_taskbar_channel();
+        let init_dl_pos = state.desktop_lyrics_position.map(|p| (p.x, p.y));
+        let (desktop_lyrics, desktop_lyrics_rx) =
+            DesktopLyricsHandle::spawn(init_dl_pos, state.desktop_lyrics_enabled);
 
         let init_panels = compute_panel_targets(state.main_is_lyrics, state.side_content, init_w);
         let (collapsed_search, _) = search_target_widths(init_w);
@@ -573,6 +582,9 @@ impl App {
             #[cfg(target_os = "windows")]
             taskbar: None,
             taskbar_is_dark,
+            desktop_lyrics,
+            desktop_lyrics_rx,
+            last_desktop_lyrics_snapshot: None,
             window_size: init_size,
             is_maximized: false,
             close_btn_hovered: false,
@@ -652,7 +664,7 @@ impl App {
         self.sync_tray_and_taskbar(true);
     }
 
-    /// 同步托盘菜单文案/勾选态与任务栏缩略图三键
+    /// 同步托盘菜单文案/勾选态、任务栏缩略图三键与桌面歌词快照
     pub fn sync_tray_and_taskbar(&mut self, rebuild_icons: bool) {
         if let Some(ref tr) = self.tray {
             tr.sync_menu(
@@ -673,6 +685,66 @@ impl App {
                 self.texts.pause,
                 self.texts.next,
             );
+        }
+        self.push_desktop_lyrics_snapshot();
+    }
+
+    /// 构造并推送桌面歌词最新渲染快照（仅当内容/进度变化时推送，零多余重绘）
+    pub fn push_desktop_lyrics_snapshot(&mut self) {
+        if !self.state.desktop_lyrics_enabled {
+            return;
+        }
+        let (track_id, track_title) = self
+            .state
+            .current_track()
+            .map(|t| (t.id.clone(), t.title.clone()))
+            .unwrap_or_default();
+        let has_lyrics = !self.state.current_lyrics.is_empty();
+        let cur_pos = if self.seeking {
+            self.seek_preview
+        } else {
+            self.state.position
+        };
+        let (cur_time_ms, cur_text, next_text, fill_progress) = if has_lyrics {
+            let idx = find_active_line_index(&self.state.current_lyrics, cur_pos);
+            if let Some(i) = idx {
+                let cur = &self.state.current_lyrics[i];
+                let next_line = self.state.current_lyrics.get(i + 1);
+                let fill = lyric_fill_progress(cur_pos, cur.time, next_line.map(|n| n.time));
+                (
+                    (cur.time * 1000.0).round() as i64,
+                    cur.text.clone(),
+                    next_line.map(|n| n.text.clone()).unwrap_or_default(),
+                    fill,
+                )
+            } else {
+                let first = self.state.current_lyrics[0].text.clone();
+                (0, first, String::new(), 0.0)
+            }
+        } else {
+            (0, String::new(), String::new(), 0.0)
+        };
+
+        let c = self.palette.brand_to;
+        let snap = DesktopLyricsSnapshot {
+            track_id,
+            track_title,
+            has_lyrics,
+            cur_time_ms,
+            cur_text,
+            next_text,
+            fill_progress,
+            font_size: self.state.desktop_lyrics_font_size,
+            is_dark: self.palette.is_dark,
+            brand_to_rgb: (
+                (c.r * 255.0).round() as u8,
+                (c.g * 255.0).round() as u8,
+                (c.b * 255.0).round() as u8,
+            ),
+        };
+        if self.last_desktop_lyrics_snapshot.as_ref() != Some(&snap) {
+            self.desktop_lyrics.update_snapshot(snap.clone());
+            self.last_desktop_lyrics_snapshot = Some(snap);
         }
     }
 
@@ -1071,6 +1143,7 @@ impl App {
                         }
                         return window::close(id);
                     }
+                    self.desktop_lyrics.shutdown();
                     self.tray = None;
                     return iced::exit();
                 }
@@ -1767,7 +1840,10 @@ impl App {
                 self.state.desktop_lyrics_enabled = !self.state.desktop_lyrics_enabled;
                 if !self.state.desktop_lyrics_enabled {
                     self.state.desktop_lyrics_unlocked = false;
+                    self.desktop_lyrics.set_unlocked(false);
                 }
+                self.desktop_lyrics
+                    .set_visible(self.state.desktop_lyrics_enabled);
                 self.sync_tray_and_taskbar(false);
                 let _ = storage::save_state(&self.state.to_persisted());
                 Task::none()
@@ -1775,6 +1851,7 @@ impl App {
             Message::SettingsDesktopLyricsFontChanged(sz) => {
                 self.state.desktop_lyrics_font_size =
                     crate::utils::marquee::normalize_desktop_lyrics_font_size(sz);
+                self.push_desktop_lyrics_snapshot();
                 Task::none()
             }
             Message::SettingsDesktopLyricsFontReleased => {
@@ -2211,6 +2288,7 @@ impl App {
                         self.lyric_anim_started = None;
                     }
                 }
+                self.push_desktop_lyrics_snapshot();
 
                 // 300ms「添加到下一曲」动效自动收尾
                 if let Some((_, started)) = self.next_confirm_anim {
@@ -2263,6 +2341,8 @@ impl App {
                             if self.state.desktop_lyrics_enabled {
                                 self.state.desktop_lyrics_unlocked =
                                     !self.state.desktop_lyrics_unlocked;
+                                self.desktop_lyrics
+                                    .set_unlocked(self.state.desktop_lyrics_unlocked);
                                 self.sync_tray_and_taskbar(false);
                             }
                         }
@@ -2270,6 +2350,7 @@ impl App {
                             tray::arm_quit_watchdog();
                             if self.flush_persist().is_ok() {
                                 tray::mark_quit_confirmed();
+                                self.desktop_lyrics.shutdown();
                                 self.tray = None;
                                 return iced::exit();
                             }
@@ -2300,6 +2381,26 @@ impl App {
                         TaskbarAction::Prev => tasks.push(self.update(Message::PlayPrev)),
                         TaskbarAction::TogglePlay => tasks.push(self.update(Message::TogglePlay)),
                         TaskbarAction::Next => tasks.push(self.update(Message::PlayNextTrack)),
+                    }
+                }
+                // 处理桌面歌词窗口回传事件（拖动新坐标落盘 / Alt+F4 关闭同步开关）
+                let mut dl_events = Vec::new();
+                while let Ok(ev) = self.desktop_lyrics_rx.try_recv() {
+                    dl_events.push(ev);
+                }
+                for ev in dl_events {
+                    match ev {
+                        DesktopLyricsEvent::PositionChanged { x, y } => {
+                            self.state.desktop_lyrics_position =
+                                Some(crate::models::LyricPosition { x, y });
+                            let _ = storage::save_state(&self.state.to_persisted());
+                        }
+                        DesktopLyricsEvent::ClosedByUser => {
+                            self.state.desktop_lyrics_enabled = false;
+                            self.state.desktop_lyrics_unlocked = false;
+                            self.sync_tray_and_taskbar(false);
+                            let _ = storage::save_state(&self.state.to_persisted());
+                        }
                     }
                 }
                 if tasks.is_empty() {

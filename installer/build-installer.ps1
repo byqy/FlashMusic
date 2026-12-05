@@ -1,0 +1,45 @@
+﻿# FlashMusic 一键编译并打包 NSIS 轻量安装器
+$ErrorActionPreference = "Stop"
+
+$Root = Split-Path -Parent $PSScriptRoot
+Push-Location $Root
+try {
+    Write-Host "[1/3] 运行单元测试..." -ForegroundColor Cyan
+    cargo test
+    if ($LASTEXITCODE -ne 0) { throw "cargo test 失败" }
+
+    Write-Host "[2/3] 编译 Release 产物..." -ForegroundColor Cyan
+    cargo build --release
+    if ($LASTEXITCODE -ne 0) { throw "cargo build --release 失败" }
+
+    $ExePath = Join-Path $Root "target\release\flash-music.exe"
+    $ExeSizeMB = [Math]::Round((Get-Item $ExePath).Length / 1MB, 2)
+    Write-Host "已生成二进制：$ExePath ($ExeSizeMB MB)" -ForegroundColor Green
+
+    Write-Host "[3/3] 探测 makensis.exe 并构建安装包..." -ForegroundColor Cyan
+    $Candidates = @(
+        (Get-Command makensis.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+        "C:\Program Files (x86)\NSIS\makensis.exe",
+        "C:\Program Files\NSIS\makensis.exe",
+        "$env:LOCALAPPDATA\tauri\NSIS\makensis.exe"
+    )
+    $MakeNsis = $Candidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+    if (-not $MakeNsis) {
+        throw "未在本机找到 makensis.exe，请安装 NSIS 后重试。"
+    }
+
+    $DistDir = Join-Path $Root "dist"
+    if (-not (Test-Path $DistDir)) {
+        New-Item -ItemType Directory -Path $DistDir | Out-Null
+    }
+
+    & $MakeNsis (Join-Path $Root "installer\flash-music.nsi")
+    if ($LASTEXITCODE -ne 0) { throw "makensis 打包失败" }
+
+    $SetupPath = Join-Path $DistDir "FlashMusic_0.1.0_x64-setup.exe"
+    $SetupSizeMB = [Math]::Round((Get-Item $SetupPath).Length / 1MB, 2)
+    Write-Host "打包完成：$SetupPath ($SetupSizeMB MB)" -ForegroundColor Green
+}
+finally {
+    Pop-Location
+}

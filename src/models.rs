@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// 应用唯一包标识符
 pub const APP_IDENTIFIER: &str = "xyz.byqy.flashmusic";
@@ -125,6 +126,18 @@ fn default_desktop_lyrics_font_size() -> u32 {
     DEFAULT_DESKTOP_LYRICS_FONT_SIZE
 }
 
+/// 插件通用持久化状态（业务无关：仅记录启用顺序与各插件通用 KV 配置）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginsState {
+    /// 已启用的插件 ID 列表（顺序即槽位与外观层优先级顺序）
+    #[serde(default)]
+    pub enabled_ids: Vec<String>,
+    /// 各插件的通用配置键值：plugin_id -> (key -> value)
+    #[serde(default)]
+    pub configs: HashMap<String, HashMap<String, String>>,
+}
+
 /// 应用完整持久化状态（保存在 %APPDATA%\xyz.byqy.flashmusic\state.json）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -172,6 +185,8 @@ pub struct PersistedState {
     pub desktop_lyrics_position: Option<LyricPosition>,
     #[serde(default)]
     pub window: WindowState,
+    #[serde(default)]
+    pub plugins: PluginsState,
 }
 
 impl Default for PersistedState {
@@ -200,6 +215,7 @@ impl Default for PersistedState {
             desktop_lyrics_font_size: DEFAULT_DESKTOP_LYRICS_FONT_SIZE,
             desktop_lyrics_position: None,
             window: WindowState::default(),
+            plugins: PluginsState::default(),
         }
     }
 }
@@ -244,6 +260,8 @@ mod tests {
         assert!(!state.desktop_lyrics_enabled);
         assert_eq!(state.desktop_lyrics_font_size, 24);
         assert!(state.desktop_lyrics_position.is_none());
+        assert!(state.plugins.enabled_ids.is_empty());
+        assert!(state.plugins.configs.is_empty());
         assert_eq!(
             state.window,
             WindowState {

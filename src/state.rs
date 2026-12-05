@@ -1,5 +1,5 @@
 use crate::models::{
-    EqPreset, EqSettings, LyricPosition, PersistedState, Playlist, Track, WindowState,
+    EqPreset, EqSettings, LyricPosition, PersistedState, Playlist, PluginsState, Track, WindowState,
 };
 use crate::services::file_ops::RenameResult;
 use crate::utils::accent::normalize_accent;
@@ -73,6 +73,7 @@ pub struct PlayerState {
     pub desktop_lyrics_font_size: u32,
     pub desktop_lyrics_position: Option<LyricPosition>,
     pub window_size: WindowState,
+    pub plugins: PluginsState,
 
     // ---- 非持久化运行时状态 ----
     pub is_playing: bool,
@@ -190,6 +191,7 @@ impl PlayerState {
             ),
             desktop_lyrics_position: p.desktop_lyrics_position,
             window_size: p.window,
+            plugins: p.plugins,
 
             is_playing: false,
             is_seeking: false,
@@ -241,6 +243,7 @@ impl PlayerState {
             ),
             desktop_lyrics_position: self.desktop_lyrics_position,
             window: self.window_size,
+            plugins: self.plugins.clone(),
         }
     }
 

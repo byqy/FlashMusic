@@ -19,7 +19,7 @@ iced = { version = "=0.13.1", default-features = false, features = [
     "tokio",
     "advanced",
 ] }
-tokio = { version = "1", features = ["sync", "time", "rt-multi-thread", "macros", "net"] }
+tokio = { version = "1", features = ["sync", "time", "rt-multi-thread", "macros", "net", "process", "io-util"] }
 
 # 原生音频播放与全格式（MP3/FLAC/WAV/M4A/OGG）解码
 rodio = { version = "=0.20.1", default-features = false, features = ["symphonia-all"] }

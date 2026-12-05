@@ -1,0 +1,1267 @@
+//! FlashMusic 低耦合插件引擎（%APPDATA%\xyz.byqy.flashmusic\plugins\<id>\plugin.json）
+//!
+//! 宿主不硬编码任何具体业务功能，仅提供：
+//! - 统一插件清单扫描与显式权限校验
+//! - 匿名 UI 挂载点（Slots）与生命周期/播放事件钩子（Hooks）
+//! - 通用声明式 UI 原语 Schema 与受控宿主指令（HostEffect）
+//! - 跨语言短生命周期子进程 NDJSON 流式执行器（隐藏控制台、防内存溢出、可取消、超时强杀）
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::mpsc::UnboundedSender;
+
+/// 插件协议主版本号
+pub const PLUGIN_API_VERSION: u32 = 1;
+/// 单次调用累计 stdout 读取上限（4 MB），防止恶意或死循环插件撑爆宿主内存
+pub const MAX_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+/// 插件外观背景图单文件上限（10 MB）
+pub const MAX_BG_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+/// 插件提交歌词文本上限（2 MB）
+pub const MAX_LYRIC_BYTES: usize = 2 * 1024 * 1024;
+/// 插件超时范围（毫秒）
+pub const MIN_TIMEOUT_MS: u64 = 1_000;
+pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+pub const MAX_TIMEOUT_MS: u64 = 300_000;
+/// 后台事件钩子最大超时（5 秒）
+pub const HOOK_MAX_TIMEOUT_MS: u64 = 5_000;
+
+/// Windows 创建隐藏控制台子进程标志（CREATE_NO_WINDOW）
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+// ============================================================================
+// 1. 权限、挂载点、钩子与配置声明
+// ============================================================================
+
+/// 插件显式权限枚举
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum Permission {
+    #[serde(rename = "appearance")]
+    Appearance,
+    #[serde(rename = "ui.modal")]
+    UiModal,
+    #[serde(rename = "ui.toast")]
+    UiToast,
+    #[serde(rename = "library.import")]
+    LibraryImport,
+    #[serde(rename = "lyrics.write")]
+    LyricsWrite,
+    #[serde(rename = "player.control")]
+    PlayerControl,
+    #[serde(rename = "events.playback")]
+    EventsPlayback,
+}
+
+impl Permission {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Appearance => "appearance",
+            Self::UiModal => "ui.modal",
+            Self::UiToast => "ui.toast",
+            Self::LibraryImport => "library.import",
+            Self::LyricsWrite => "lyrics.write",
+            Self::PlayerControl => "player.control",
+            Self::EventsPlayback => "events.playback",
+        }
+    }
+}
+
+/// 宿主 UI 匿名挂载点
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum SlotMount {
+    #[serde(rename = "titlebar.action")]
+    TitlebarAction,
+    #[serde(rename = "sidebar.footer")]
+    SidebarFooter,
+    #[serde(rename = "track.action")]
+    TrackAction,
+    #[serde(rename = "lyrics.empty")]
+    LyricsEmpty,
+}
+
+/// 插件声明的槽位入口
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginSlot {
+    pub id: String,
+    pub mount: SlotMount,
+    pub label: String,
+    #[serde(default)]
+    pub tooltip: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+}
+
+/// 插件订阅的宿主生命周期/播放钩子
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginHook {
+    OnStartup,
+    OnEnable,
+    OnDisable,
+    OnTrackChange,
+    OnPlayStateChange,
+}
+
+impl PluginHook {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::OnStartup => "on_startup",
+            Self::OnEnable => "on_enable",
+            Self::OnDisable => "on_disable",
+            Self::OnTrackChange => "on_track_change",
+            Self::OnPlayStateChange => "on_play_state_change",
+        }
+    }
+
+    pub fn requires_playback_permission(&self) -> bool {
+        matches!(self, Self::OnTrackChange | Self::OnPlayStateChange)
+    }
+}
+
+/// 插件声明的通用配置字段（由设置页「插件」分组统一渲染）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginSettingField {
+    pub key: String,
+    pub label: String,
+    #[serde(rename = "type", default = "default_setting_type")]
+    pub field_type: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub default: String,
+}
+
+fn default_setting_type() -> String {
+    "text".to_string()
+}
+
+// ============================================================================
+// 2. 通用外观覆写协议（AppearancePatch）
+// ============================================================================
+
+/// 整窗底层背景覆写（纯色、渐变或插件目录内图片 + 遮罩）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum AppearanceBackground {
+    Solid {
+        color: String,
+    },
+    Gradient {
+        from: String,
+        to: String,
+        #[serde(default)]
+        via: Option<String>,
+        #[serde(default = "default_gradient_angle")]
+        angle: f32,
+    },
+    Image {
+        image: String,
+        #[serde(default = "default_image_fit")]
+        fit: String,
+        #[serde(default = "default_bg_opacity")]
+        opacity: f32,
+        #[serde(default)]
+        scrim: Option<String>,
+    },
+}
+
+fn default_gradient_angle() -> f32 {
+    135.0
+}
+fn default_image_fit() -> String {
+    "cover".to_string()
+}
+fn default_bg_opacity() -> f32 {
+    0.92
+}
+
+/// 各面板叠层不透明度覆写
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+pub struct AppearanceSurface {
+    #[serde(default)]
+    pub panel_opacity: Option<f32>,
+    #[serde(default)]
+    pub controls_opacity: Option<f32>,
+    #[serde(default)]
+    pub titlebar_opacity: Option<f32>,
+}
+
+/// 语义色板覆写（支持 `#rrggbb` 与 `#rrggbbaa`）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppearanceColors {
+    pub bg_primary: Option<String>,
+    pub bg_secondary: Option<String>,
+    pub bg_titlebar: Option<String>,
+    pub bg_controls: Option<String>,
+    pub bg_elevated: Option<String>,
+    pub bg_input: Option<String>,
+    pub text_primary: Option<String>,
+    pub text_secondary: Option<String>,
+    pub text_tertiary: Option<String>,
+    pub border: Option<String>,
+    pub hover: Option<String>,
+}
+
+/// 通用外观覆写包（静态声明或运行时 `appearance.apply` 共用）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct AppearancePatch {
+    /// 基准深浅色（"dark" / "light"），省略时跟随宿主当前深浅色
+    #[serde(default)]
+    pub base: Option<String>,
+    /// 默认强调色（仅当用户未手动覆盖主题色时作为默认色生效）
+    #[serde(default)]
+    pub accent: Option<String>,
+    #[serde(default)]
+    pub background: Option<AppearanceBackground>,
+    #[serde(default)]
+    pub surface: AppearanceSurface,
+    #[serde(default)]
+    pub colors: AppearanceColors,
+}
+
+impl AppearancePatch {
+    /// 若配置了图片背景且路径合法、体积合规，则返回其绝对路径
+    pub fn resolved_bg_image(&self, plugin_dir: &Path) -> Option<PathBuf> {
+        let Some(AppearanceBackground::Image { ref image, .. }) = self.background else {
+            return None;
+        };
+        resolve_safe_plugin_image(plugin_dir, image)
+    }
+
+    /// 计算有效的面板 / 控制栏 / 标题栏不透明度
+    pub fn effective_opacities(&self) -> (f32, f32, f32) {
+        let has_rich_bg = matches!(
+            self.background,
+            Some(AppearanceBackground::Gradient { .. } | AppearanceBackground::Image { .. })
+        );
+        let def_panel = if has_rich_bg { 0.72 } else { 1.0 };
+        let def_ctrl = if has_rich_bg { 0.82 } else { 1.0 };
+        let def_title = if has_rich_bg { 0.78 } else { 1.0 };
+        (
+            self.surface
+                .panel_opacity
+                .unwrap_or(def_panel)
+                .clamp(0.15, 1.0),
+            self.surface
+                .controls_opacity
+                .unwrap_or(def_ctrl)
+                .clamp(0.25, 1.0),
+            self.surface
+                .titlebar_opacity
+                .unwrap_or(def_title)
+                .clamp(0.25, 1.0),
+        )
+    }
+}
+
+// ============================================================================
+// 3. 通用声明式 UI 原语（Generic UI Schema）
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChipOption {
+    pub value: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModalButton {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub style: Option<String>,
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ListItemSchema {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    #[serde(default)]
+    pub badge: Option<String>,
+    #[serde(default)]
+    pub action_label: Option<String>,
+    #[serde(default)]
+    pub action_id: Option<String>,
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+/// 宿主通用原生弹窗渲染器支持的 10 种业务无关 UI 积木
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum UiNode {
+    Text {
+        content: String,
+        #[serde(default)]
+        variant: Option<String>,
+    },
+    Alert {
+        content: String,
+        #[serde(default)]
+        level: Option<String>,
+    },
+    Divider,
+    Chips {
+        key: String,
+        #[serde(default)]
+        options: Vec<ChipOption>,
+        #[serde(default)]
+        value: String,
+        #[serde(default)]
+        action_id: Option<String>,
+    },
+    SearchBar {
+        key: String,
+        #[serde(default)]
+        placeholder: String,
+        #[serde(default)]
+        value: String,
+        #[serde(default)]
+        button_label: Option<String>,
+        #[serde(default)]
+        action_id: String,
+    },
+    Input {
+        key: String,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        placeholder: String,
+        #[serde(default)]
+        value: String,
+        #[serde(default)]
+        secret: bool,
+    },
+    Select {
+        key: String,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        options: Vec<String>,
+        #[serde(default)]
+        value: String,
+    },
+    ButtonRow {
+        #[serde(default)]
+        buttons: Vec<ModalButton>,
+    },
+    Progress {
+        #[serde(default)]
+        value: Option<f32>,
+        #[serde(default)]
+        label: Option<String>,
+    },
+    List {
+        #[serde(default)]
+        empty_text: Option<String>,
+        #[serde(default)]
+        items: Vec<ListItemSchema>,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModalFooter {
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub status_level: Option<String>,
+    #[serde(default)]
+    pub actions: Vec<ModalButton>,
+}
+
+/// 通用插件模态弹窗描述
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PluginModalSchema {
+    #[serde(default = "default_modal_id")]
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    #[serde(default = "default_modal_width")]
+    pub width: f32,
+    #[serde(default = "default_modal_height")]
+    pub height: f32,
+    /// 不透明状态对象，宿主在下一次 `ui_action` 时原样回传给插件
+    #[serde(default)]
+    pub state: Value,
+    #[serde(default)]
+    pub body: Vec<UiNode>,
+    #[serde(default)]
+    pub footer: Option<ModalFooter>,
+}
+
+fn default_modal_id() -> String {
+    "main".to_string()
+}
+fn default_modal_width() -> f32 {
+    500.0
+}
+fn default_modal_height() -> f32 {
+    420.0
+}
+
+// ============================================================================
+// 4. 受控宿主指令（HostEffect）与通信信封
+// ============================================================================
+
+/// 插件请求宿主执行的标准化受控指令
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type")]
+pub enum HostEffect {
+    #[serde(rename = "ui.open_modal")]
+    UiOpenModal { modal: Box<PluginModalSchema> },
+    #[serde(rename = "ui.update_modal")]
+    UiUpdateModal { modal: Box<PluginModalSchema> },
+    #[serde(rename = "ui.close_modal")]
+    UiCloseModal,
+    #[serde(rename = "ui.toast")]
+    UiToast {
+        message: String,
+        #[serde(default)]
+        level: Option<String>,
+    },
+    #[serde(rename = "appearance.apply")]
+    AppearanceApply { patch: Box<AppearancePatch> },
+    #[serde(rename = "appearance.reset")]
+    AppearanceReset,
+    #[serde(rename = "library.import_file")]
+    LibraryImportFile {
+        file_path: String,
+        #[serde(default)]
+        auto_play: bool,
+    },
+    #[serde(rename = "lyrics.save")]
+    LyricsSave {
+        #[serde(default)]
+        track_id: Option<String>,
+        lrc: String,
+    },
+    #[serde(rename = "player.play_track")]
+    PlayerPlayTrack { track_id: String },
+    #[serde(rename = "player.pause")]
+    PlayerPause,
+    #[serde(rename = "player.toggle")]
+    PlayerToggle,
+    #[serde(rename = "player.next")]
+    PlayerNext,
+    #[serde(rename = "player.prev")]
+    PlayerPrev,
+}
+
+impl HostEffect {
+    /// 返回执行该指令所必需的插件权限
+    pub fn required_permission(&self) -> Permission {
+        match self {
+            Self::UiOpenModal { .. } | Self::UiUpdateModal { .. } | Self::UiCloseModal => {
+                Permission::UiModal
+            }
+            Self::UiToast { .. } => Permission::UiToast,
+            Self::AppearanceApply { .. } | Self::AppearanceReset => Permission::Appearance,
+            Self::LibraryImportFile { .. } => Permission::LibraryImport,
+            Self::LyricsSave { .. } => Permission::LyricsWrite,
+            Self::PlayerPlayTrack { .. }
+            | Self::PlayerPause
+            | Self::PlayerToggle
+            | Self::PlayerNext
+            | Self::PlayerPrev => Permission::PlayerControl,
+        }
+    }
+}
+
+/// 传递给插件的曲目只读快照
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginTrackContext {
+    pub id: String,
+    pub title: String,
+    pub path: String,
+    pub duration: u64,
+}
+
+/// 宿主注入给插件的通用只读上下文
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PluginHostContext {
+    pub language: String,
+    pub is_dark: bool,
+    pub accent_color: String,
+    pub is_playing: bool,
+    pub position_secs: f64,
+    pub current_track: Option<PluginTrackContext>,
+    pub target_track: Option<PluginTrackContext>,
+    pub watched_folders: Vec<String>,
+    pub lyric_folders: Vec<String>,
+    pub plugin_dir: String,
+}
+
+/// 宿主发往插件 stdin 的统一 JSON 请求信封
+#[derive(Debug, Clone, Serialize)]
+pub struct PluginRequest {
+    pub api_version: u32,
+    pub event: String,
+    pub payload: Value,
+    pub config: HashMap<String, String>,
+    pub context: PluginHostContext,
+}
+
+/// 插件流式调用向 UI 推送的事件
+#[derive(Debug, Clone)]
+pub enum PluginStreamEvent {
+    Progress {
+        request_id: u64,
+        plugin_id: String,
+        progress: Option<f32>,
+        message: Option<String>,
+    },
+    Finished {
+        request_id: u64,
+        plugin_id: String,
+        result: Result<Vec<HostEffect>, String>,
+    },
+}
+
+// ============================================================================
+// 5. 插件清单与扫描器
+// ============================================================================
+
+fn default_api_version() -> u32 {
+    PLUGIN_API_VERSION
+}
+fn default_plugin_version() -> String {
+    "1.0.0".to_string()
+}
+fn default_timeout_ms() -> u64 {
+    DEFAULT_TIMEOUT_MS
+}
+
+/// `plugin.json` 清单结构
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PluginManifest {
+    #[serde(default = "default_api_version")]
+    pub api_version: u32,
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_plugin_version")]
+    pub version: String,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub permissions: Vec<Permission>,
+    /// 可执行入口命令；省略时表示纯声明式插件（零子进程开销）
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default)]
+    pub slots: Vec<PluginSlot>,
+    #[serde(default)]
+    pub hooks: Vec<PluginHook>,
+    #[serde(default)]
+    pub settings: Vec<PluginSettingField>,
+    /// 可选静态外观覆写（需同时声明 `appearance` 权限）
+    #[serde(default)]
+    pub appearance: Option<AppearancePatch>,
+}
+
+/// 已扫描加载的本地插件包
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginPack {
+    pub id: String,
+    pub dir: PathBuf,
+    pub manifest: PluginManifest,
+}
+
+impl PluginPack {
+    pub fn has_permission(&self, perm: Permission) -> bool {
+        self.manifest.permissions.contains(&perm)
+    }
+
+    pub fn has_command(&self) -> bool {
+        !self.manifest.command.is_empty()
+    }
+
+    pub fn has_hook(&self, hook: PluginHook) -> bool {
+        if !self.has_command() {
+            return false;
+        }
+        if hook.requires_playback_permission() && !self.has_permission(Permission::EventsPlayback) {
+            return false;
+        }
+        self.manifest.hooks.contains(&hook)
+    }
+
+    pub fn effective_timeout_ms(&self) -> u64 {
+        self.manifest
+            .timeout_ms
+            .clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
+    }
+
+    /// 若插件声明了静态外观且拥有 `appearance` 权限，返回其外观覆写
+    pub fn static_appearance(&self) -> Option<&AppearancePatch> {
+        if self.has_permission(Permission::Appearance) {
+            self.manifest.appearance.as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// 校验该插件是否被允许执行指定宿主指令
+    pub fn check_effect_permission(&self, effect: &HostEffect) -> Result<(), String> {
+        let perm = effect.required_permission();
+        if self.has_permission(perm) {
+            Ok(())
+        } else {
+            Err(format!(
+                "权限拦截：插件「{}」未声明 `{}` 权限",
+                self.manifest.name,
+                perm.as_str()
+            ))
+        }
+    }
+
+    /// 收集该插件允许导入音频的授权目录（插件目录 + 插件 dir 类型配置目录 + 宿主监控目录）
+    pub fn allowed_import_roots(
+        &self,
+        config: &HashMap<String, String>,
+        watched_folders: &[String],
+    ) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        roots.push(self.dir.clone());
+        for field in &self.manifest.settings {
+            if field.field_type == "dir" {
+                if let Some(val) = config.get(&field.key) {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        roots.push(PathBuf::from(trimmed));
+                    }
+                }
+            }
+        }
+        for folder in watched_folders {
+            let trimmed = folder.trim();
+            if !trimmed.is_empty() {
+                roots.push(PathBuf::from(trimmed));
+            }
+        }
+        roots
+    }
+}
+
+/// 校验插件 ID 合法性（仅允许 ASCII 字母数字与 `-`/`_`，长度 1..=64）
+pub fn is_valid_plugin_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// 获取插件根目录（%APPDATA%\xyz.byqy.flashmusic\plugins）
+pub fn plugins_dir() -> Result<PathBuf, String> {
+    let appdata = std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "无法获取 APPDATA 环境变量".to_string())?;
+    Ok(PathBuf::from(appdata)
+        .join("xyz.byqy.flashmusic")
+        .join("plugins"))
+}
+
+/// 确保插件根目录存在并返回路径
+pub fn ensure_plugins_dir() -> Result<PathBuf, String> {
+    let dir = plugins_dir()?;
+    fs::create_dir_all(&dir).map_err(|e| format!("创建插件目录失败: {e}"))?;
+    Ok(dir)
+}
+
+/// 扫描指定目录下的所有合法插件包
+pub fn scan_plugins_in(root: &Path) -> Vec<PluginPack> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let Some(dir_id) = dir.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+            continue;
+        };
+        if !is_valid_plugin_id(&dir_id) {
+            continue;
+        }
+        let manifest_path = dir.join("plugin.json");
+        let Ok(raw) = fs::read_to_string(&manifest_path) else {
+            continue;
+        };
+        let clean = raw.trim_start_matches('\u{feff}');
+        let Ok(mut manifest) = serde_json::from_str::<PluginManifest>(clean) else {
+            continue;
+        };
+        if manifest.api_version != PLUGIN_API_VERSION || manifest.name.trim().is_empty() {
+            continue;
+        }
+        // 插件至少应提供可执行命令或静态外观声明之一
+        let has_static_appearance =
+            manifest.appearance.is_some() && manifest.permissions.contains(&Permission::Appearance);
+        if manifest.command.is_empty() && !has_static_appearance {
+            continue;
+        }
+        if !is_valid_plugin_id(&manifest.id) {
+            manifest.id = dir_id.clone();
+        }
+        out.push(PluginPack {
+            id: manifest.id.clone(),
+            dir,
+            manifest,
+        });
+    }
+    out.sort_by(|a, b| a.manifest.name.cmp(&b.manifest.name));
+    out
+}
+
+/// 扫描 `%APPDATA%\xyz.byqy.flashmusic\plugins\` 下的所有合法插件
+pub fn scan_plugins() -> Vec<PluginPack> {
+    let Ok(dir) = plugins_dir() else {
+        return Vec::new();
+    };
+    scan_plugins_in(&dir)
+}
+
+/// 合并插件默认配置与用户已保存配置
+pub fn resolve_plugin_config(
+    plugin: &PluginPack,
+    user_map: Option<&HashMap<String, String>>,
+) -> HashMap<String, String> {
+    let mut merged = HashMap::new();
+    for field in &plugin.manifest.settings {
+        merged.insert(field.key.clone(), field.default.clone());
+    }
+    if let Some(m) = user_map {
+        for (k, v) in m {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    merged
+}
+
+// ============================================================================
+// 6. 安全校验工具（路径防穿越、颜色解析、歌词校验）
+// ============================================================================
+
+/// 安全解析插件目录内相对图片路径（严防 `..` 路径穿越与超大位图）
+pub fn resolve_safe_plugin_image(plugin_dir: &Path, rel: &str) -> Option<PathBuf> {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rel_path = Path::new(trimmed);
+    if rel_path.is_absolute() {
+        return None;
+    }
+    for comp in rel_path.components() {
+        if matches!(
+            comp,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        ) {
+            return None;
+        }
+    }
+    let full = plugin_dir.join(rel_path);
+    let meta = fs::metadata(&full).ok()?;
+    if !meta.is_file() || meta.len() > MAX_BG_IMAGE_BYTES {
+        return None;
+    }
+    let ext = full
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())?;
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp") {
+        return None;
+    }
+    Some(full)
+}
+
+/// 校验插件请求导入的音频文件路径必须位于任一授权目录内，且为受支持的音频格式
+pub fn validate_import_audio_path(
+    file_path: &str,
+    allowed_roots: &[PathBuf],
+) -> Result<PathBuf, String> {
+    let canon_file =
+        fs::canonicalize(Path::new(file_path)).map_err(|e| format!("待导入文件不存在: {e}"))?;
+    if !canon_file.is_file() {
+        return Err("待导入路径不是有效文件".to_string());
+    }
+    let in_allowed_root = allowed_roots.iter().any(|root| {
+        fs::canonicalize(root)
+            .map(|canon_root| canon_file.starts_with(&canon_root))
+            .unwrap_or(false)
+    });
+    if !in_allowed_root {
+        return Err("安全拦截：待导入音频路径超出插件授权目录范围".to_string());
+    }
+    let ext = canon_file
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "mp3" | "flac" | "wav" | "m4a" | "ogg") {
+        return Err(format!("不支持的音频格式: .{ext}"));
+    }
+    Ok(canon_file)
+}
+
+/// 校验插件提交的歌词文本大小与基本合法性
+pub fn validate_lyric_content(lrc: &str) -> Result<(), String> {
+    if lrc.trim().is_empty() {
+        return Err("歌词内容为空".to_string());
+    }
+    if lrc.len() > MAX_LYRIC_BYTES {
+        return Err("安全拦截：歌词文本超过 2 MB 上限".to_string());
+    }
+    if lrc.as_bytes().contains(&0) {
+        return Err("歌词文本包含非法空字节".to_string());
+    }
+    Ok(())
+}
+
+/// 解析 `#rrggbb` 或 `#rrggbbaa` 十六进制颜色
+pub fn parse_hex_rgba(hex: &str) -> Option<(u8, u8, u8, f32)> {
+    let s = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
+    match s.len() {
+        6 => {
+            let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+            Some((r, g, b, 1.0))
+        }
+        8 => {
+            let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+            let a = u8::from_str_radix(&s[6..8], 16).ok()?;
+            Some((r, g, b, a as f32 / 255.0))
+        }
+        _ => None,
+    }
+}
+
+// ============================================================================
+// 7. NDJSON 解析与安全子进程执行器
+// ============================================================================
+
+/// 单行 NDJSON 解析结果
+#[derive(Debug, Clone, PartialEq)]
+pub enum NdjsonLine {
+    Progress {
+        progress: Option<f32>,
+        message: Option<String>,
+    },
+    Final(Result<Vec<HostEffect>, String>),
+    Ignored,
+}
+
+/// 解析插件输出的单行 NDJSON
+pub fn parse_ndjson_line(line: &str) -> NdjsonLine {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return NdjsonLine::Ignored;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return NdjsonLine::Ignored;
+    };
+    if let Some(ok_flag) = val.get("ok").and_then(|v| v.as_bool()) {
+        if ok_flag {
+            let effects_val = val
+                .get("effects")
+                .cloned()
+                .unwrap_or_else(|| Value::Array(Vec::new()));
+            match serde_json::from_value::<Vec<HostEffect>>(effects_val) {
+                Ok(effects) => NdjsonLine::Final(Ok(effects)),
+                Err(e) => NdjsonLine::Final(Err(format!("解析插件 effects 失败: {e}"))),
+            }
+        } else {
+            let err = val
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("插件执行失败");
+            NdjsonLine::Final(Err(err.to_string()))
+        }
+    } else if val.get("progress").is_some() || val.get("message").is_some() {
+        let progress = val
+            .get("progress")
+            .and_then(|v| v.as_f64())
+            .map(|p| (p as f32).clamp(0.0, 1.0));
+        let message = val
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        NdjsonLine::Progress { progress, message }
+    } else {
+        NdjsonLine::Ignored
+    }
+}
+
+/// 从完整 stdout 文本中提取最终 `effects`（主要用于测试与离线解析）
+pub fn parse_final_ndjson_effects(stdout: &str) -> Result<Vec<HostEffect>, String> {
+    let mut last_final: Option<Result<Vec<HostEffect>, String>> = None;
+    for line in stdout.lines() {
+        if let NdjsonLine::Final(res) = parse_ndjson_line(line) {
+            last_final = Some(res);
+        }
+    }
+    last_final.unwrap_or_else(|| Err("插件未返回有效的 JSON 响应".to_string()))
+}
+
+/// 执行一次插件子进程调用，支持流式进度回传、stdout 字节上限与超时强杀
+async fn run_plugin_process(
+    plugin: &PluginPack,
+    request: &PluginRequest,
+    timeout_ms: u64,
+    progress_tx: Option<(u64, UnboundedSender<PluginStreamEvent>)>,
+) -> Result<Vec<HostEffect>, String> {
+    let (program, args) = plugin
+        .manifest
+        .command
+        .split_first()
+        .ok_or_else(|| "该插件为纯声明式插件，未配置可执行命令".to_string())?;
+
+    // 优先将相对路径解析到插件目录内，找不到时交由 PATH 查找
+    let resolved_program = {
+        let candidate = plugin.dir.join(program);
+        if candidate.is_file() {
+            candidate.to_string_lossy().to_string()
+        } else {
+            program.clone()
+        }
+    };
+
+    let mut cmd = Command::new(&resolved_program);
+    cmd.args(args)
+        .current_dir(&plugin.dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动插件进程失败 ({resolved_program}): {e}"))?;
+
+    let req_line =
+        serde_json::to_string(request).map_err(|e| format!("序列化插件请求失败: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(req_line.as_bytes()).await;
+        let _ = stdin.write_all(b"\n").await;
+        let _ = stdin.shutdown().await;
+    }
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "无法读取插件 stdout".to_string())?;
+
+    let plugin_id = plugin.id.clone();
+    let read_fut = async move {
+        let mut lines = BufReader::new(stdout).lines();
+        let mut total_bytes: usize = 0;
+        let mut last_final: Option<Result<Vec<HostEffect>, String>> = None;
+
+        while let Ok(Some(line)) = lines.next_line().await {
+            total_bytes = total_bytes.saturating_add(line.len() + 1);
+            if total_bytes > MAX_STDOUT_BYTES {
+                let _ = child.kill().await;
+                return Err("安全拦截：插件输出超过 4 MB 上限".to_string());
+            }
+            match parse_ndjson_line(&line) {
+                NdjsonLine::Progress { progress, message } => {
+                    if let Some((request_id, ref tx)) = progress_tx {
+                        let _ = tx.send(PluginStreamEvent::Progress {
+                            request_id,
+                            plugin_id: plugin_id.clone(),
+                            progress,
+                            message,
+                        });
+                    }
+                }
+                NdjsonLine::Final(res) => {
+                    last_final = Some(res);
+                }
+                NdjsonLine::Ignored => {}
+            }
+        }
+        let _ = child.wait().await;
+        last_final.unwrap_or_else(|| Err("插件未返回有效的 JSON 响应".to_string()))
+    };
+
+    let clamped_timeout = timeout_ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS);
+    let effects = tokio::time::timeout(Duration::from_millis(clamped_timeout), read_fut)
+        .await
+        .map_err(|_| format!("插件响应超时（>{}s）", clamped_timeout / 1000))??;
+
+    // 统一在返回前逐条校验插件权限，严防越权指令进入宿主调度器
+    for eff in &effects {
+        plugin.check_effect_permission(eff)?;
+    }
+    Ok(effects)
+}
+
+/// 前台交互调用（`slot_click` / `ui_action`）：流式向 `tx` 推送 `Progress` 与 `Finished`
+pub async fn invoke_plugin_streaming(
+    request_id: u64,
+    plugin: PluginPack,
+    request: PluginRequest,
+    tx: UnboundedSender<PluginStreamEvent>,
+) {
+    let timeout_ms = plugin.effective_timeout_ms();
+    let plugin_id = plugin.id.clone();
+    let result = run_plugin_process(
+        &plugin,
+        &request,
+        timeout_ms,
+        Some((request_id, tx.clone())),
+    )
+    .await;
+    let _ = tx.send(PluginStreamEvent::Finished {
+        request_id,
+        plugin_id,
+        result,
+    });
+}
+
+/// 后台钩子调用（`on_startup` / `on_enable` / `on_disable` / 播放事件）：超时收紧至 <= 5 秒
+pub async fn invoke_plugin_hook(
+    plugin: PluginPack,
+    request: PluginRequest,
+) -> Result<Vec<HostEffect>, String> {
+    let timeout_ms = plugin.effective_timeout_ms().min(HOOK_MAX_TIMEOUT_MS);
+    run_plugin_process(&plugin, &request, timeout_ms, None).await
+}
+
+// ============================================================================
+// 8. 单元测试
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_dir(prefix: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("{prefix}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn valid_plugin_id_checks() {
+        assert!(is_valid_plugin_id("aurora-night"));
+        assert!(is_valid_plugin_id("my_Plugin_01"));
+        assert!(!is_valid_plugin_id(""));
+        assert!(!is_valid_plugin_id("../escape"));
+        assert!(!is_valid_plugin_id("bad space"));
+        assert!(!is_valid_plugin_id(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn parse_hex_rgba_supports_6_and_8_digits() {
+        assert_eq!(parse_hex_rgba("#8b5cf6"), Some((139, 92, 246, 1.0)));
+        let rgba = parse_hex_rgba("#0d0f1880").unwrap();
+        assert_eq!((rgba.0, rgba.1, rgba.2), (13, 15, 24));
+        assert!((rgba.3 - (128.0 / 255.0)).abs() < 0.01);
+        assert_eq!(parse_hex_rgba("invalid"), None);
+    }
+
+    #[test]
+    fn scan_plugins_loads_static_appearance_and_interactive_plugins() {
+        let root = unique_temp_dir("fm-plugin-scan");
+
+        // 1. 纯声明式外观插件（无 command）
+        let theme_dir = root.join("aurora-night");
+        fs::create_dir_all(&theme_dir).unwrap();
+        fs::write(theme_dir.join("bg.png"), [0u8; 32]).unwrap();
+        fs::write(
+            theme_dir.join("plugin.json"),
+            r##"{
+                "api_version": 1,
+                "name": "极光夜空",
+                "permissions": ["appearance"],
+                "appearance": {
+                    "base": "dark",
+                    "accent": "#22d3ee",
+                    "background": {
+                        "type": "image",
+                        "image": "bg.png",
+                        "fit": "cover",
+                        "opacity": 0.9,
+                        "scrim": "#0d0f1899"
+                    }
+                }
+            }"##,
+        )
+        .unwrap();
+
+        // 2. 交互式插件（有 command + slots + hooks）
+        let tool_dir = root.join("sample-tool");
+        fs::create_dir_all(&tool_dir).unwrap();
+        fs::write(
+            tool_dir.join("plugin.json"),
+            r#"{
+                "api_version": 1,
+                "id": "sample-tool",
+                "name": "通用工具",
+                "permissions": ["ui.modal", "ui.toast", "events.playback"],
+                "command": ["python", "main.py"],
+                "slots": [
+                    { "id": "open", "mount": "titlebar.action", "label": "工具" }
+                ],
+                "hooks": ["on_startup", "on_track_change"]
+            }"#,
+        )
+        .unwrap();
+
+        // 3. 不兼容版本插件（应跳过）
+        let bad_dir = root.join("future-plugin");
+        fs::create_dir_all(&bad_dir).unwrap();
+        fs::write(
+            bad_dir.join("plugin.json"),
+            r#"{ "api_version": 99, "name": "未来插件", "command": ["echo"] }"#,
+        )
+        .unwrap();
+
+        // 4. 既无 command 也无 appearance 权限的空壳插件（应跳过）
+        let empty_dir = root.join("empty-plugin");
+        fs::create_dir_all(&empty_dir).unwrap();
+        fs::write(
+            empty_dir.join("plugin.json"),
+            r#"{ "api_version": 1, "name": "空壳" }"#,
+        )
+        .unwrap();
+
+        let packs = scan_plugins_in(&root);
+        assert_eq!(packs.len(), 2);
+
+        let aurora = packs.iter().find(|p| p.id == "aurora-night").unwrap();
+        assert!(!aurora.has_command());
+        let patch = aurora.static_appearance().unwrap();
+        assert!(patch.resolved_bg_image(&aurora.dir).is_some());
+        assert!(resolve_safe_plugin_image(&aurora.dir, "../secret.png").is_none());
+
+        let tool = packs.iter().find(|p| p.id == "sample-tool").unwrap();
+        assert!(tool.has_command());
+        assert!(tool.has_hook(PluginHook::OnStartup));
+        assert!(tool.has_hook(PluginHook::OnTrackChange));
+        assert_eq!(tool.manifest.slots.len(), 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn permission_check_blocks_undeclared_effects() {
+        let pack = PluginPack {
+            id: "demo".to_string(),
+            dir: PathBuf::from("."),
+            manifest: PluginManifest {
+                api_version: 1,
+                id: "demo".to_string(),
+                name: "Demo".to_string(),
+                version: "1.0.0".to_string(),
+                author: None,
+                description: None,
+                permissions: vec![Permission::UiToast],
+                command: vec!["python".to_string(), "main.py".to_string()],
+                timeout_ms: DEFAULT_TIMEOUT_MS,
+                slots: Vec::new(),
+                hooks: Vec::new(),
+                settings: Vec::new(),
+                appearance: None,
+            },
+        };
+
+        assert!(pack
+            .check_effect_permission(&HostEffect::UiToast {
+                message: "ok".to_string(),
+                level: None,
+            })
+            .is_ok());
+
+        let err = pack
+            .check_effect_permission(&HostEffect::LibraryImportFile {
+                file_path: "a.mp3".to_string(),
+                auto_play: false,
+            })
+            .unwrap_err();
+        assert!(err.contains("library.import"));
+    }
+
+    #[test]
+    fn validate_import_audio_path_blocks_outside_and_bad_ext() {
+        let root = unique_temp_dir("fm-plugin-import");
+        let allowed = root.join("music");
+        let outside = root.join("outside");
+        fs::create_dir_all(&allowed).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let good_mp3 = allowed.join("song.mp3");
+        let bad_exe = allowed.join("evil.exe");
+        let escape_mp3 = outside.join("other.mp3");
+        fs::write(&good_mp3, [0u8; 16]).unwrap();
+        fs::write(&bad_exe, [0u8; 16]).unwrap();
+        fs::write(&escape_mp3, [0u8; 16]).unwrap();
+
+        assert!(validate_import_audio_path(good_mp3.to_str().unwrap(), &[allowed.clone()]).is_ok());
+        assert!(validate_import_audio_path(bad_exe.to_str().unwrap(), &[allowed.clone()]).is_err());
+        assert!(
+            validate_import_audio_path(escape_mp3.to_str().unwrap(), &[allowed.clone()]).is_err()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_ndjson_handles_progress_effects_and_errors() {
+        let stdout = r#"
+{"progress": 0.25, "message": "准备中"}
+{"progress": 0.80, "message": "处理中"}
+{"ok": true, "effects": [{"type": "ui.toast", "message": "完成", "level": "success"}, {"type": "player.pause"}]}
+"#;
+        let effects = parse_final_ndjson_effects(stdout).unwrap();
+        assert_eq!(effects.len(), 2);
+        assert!(matches!(effects[0], HostEffect::UiToast { .. }));
+        assert!(matches!(effects[1], HostEffect::PlayerPause));
+
+        let err_out = r#"{"ok": false, "error": "网络超时"}"#;
+        assert_eq!(parse_final_ndjson_effects(err_out).unwrap_err(), "网络超时");
+
+        let missing_final = r#"{"progress": 0.5, "message": "only progress"}"#;
+        assert!(parse_final_ndjson_effects(missing_final).is_err());
+    }
+
+    #[test]
+    fn validate_lyric_content_rejects_empty_and_oversize() {
+        assert!(validate_lyric_content("   ").is_err());
+        assert!(validate_lyric_content("[00:00.00]hello").is_ok());
+        assert!(validate_lyric_content("abc\0def").is_err());
+        let huge = "a".repeat(MAX_LYRIC_BYTES + 1);
+        assert!(validate_lyric_content(&huge).is_err());
+    }
+}

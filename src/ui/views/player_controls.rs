@@ -271,14 +271,14 @@ impl<M: Clone> canvas::Program<M> for PlayCircleCanvas<M> {
         let cy = bounds.height * 0.5 - 1.0;
         let r = if state.hovered { 25.0_f32 } else { 23.5_f32 };
 
-        // 多层同心柔光投影（等效 CSS box-shadow: 0 3px 10px rgba(accent, 0.32)，无生硬硬边）
-        let max_glow = if state.hovered { 0.075_f32 } else { 0.055_f32 };
+        // 多层同心柔光投影（轻盈通透，无生硬硬边）
+        let max_glow = if state.hovered { 0.042_f32 } else { 0.026_f32 };
         let steps = 6usize;
         for i in 0..steps {
             let t = (i + 1) as f32 / steps as f32;
-            let spread = 1.0 + t * 4.5;
-            let y_off = 1.0 + t * 2.2;
-            let a = max_glow * (1.0 - t * 0.72);
+            let spread = 0.8 + t * 4.0;
+            let y_off = 0.8 + t * 2.0;
+            let a = max_glow * (1.0 - t * 0.80);
             let glow = Path::circle(Point::new(cx, cy + y_off), r + spread);
             frame.fill(&glow, with_alpha(self.palette.brand_from, a));
         }

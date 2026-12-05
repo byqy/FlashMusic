@@ -893,6 +893,7 @@ impl App {
             (0, String::new(), String::new(), 0.0, 5000)
         };
 
+        let cf = self.palette.brand_from;
         let c = self.palette.brand_to;
         let is_playing_now = self.state.is_playing && !self.seeking;
         let snap = DesktopLyricsSnapshot {
@@ -907,6 +908,11 @@ impl App {
             is_playing: is_playing_now,
             font_size: self.state.desktop_lyrics_font_size,
             is_dark: self.palette.is_dark,
+            brand_from_rgb: (
+                (cf.r * 255.0).round() as u8,
+                (cf.g * 255.0).round() as u8,
+                (cf.b * 255.0).round() as u8,
+            ),
             brand_to_rgb: (
                 (c.r * 255.0).round() as u8,
                 (c.g * 255.0).round() as u8,
@@ -928,6 +934,7 @@ impl App {
                         && prev.line_duration_ms == snap.line_duration_ms
                         && prev.font_size == snap.font_size
                         && prev.is_dark == snap.is_dark
+                        && prev.brand_from_rgb == snap.brand_from_rgb
                         && prev.brand_to_rgb == snap.brand_to_rgb
                 });
         if !same_playing_line && self.last_desktop_lyrics_snapshot.as_ref() != Some(&snap) {

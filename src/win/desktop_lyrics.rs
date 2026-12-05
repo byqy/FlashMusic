@@ -19,6 +19,7 @@ pub struct DesktopLyricsSnapshot {
     pub is_playing: bool,
     pub font_size: u32,
     pub is_dark: bool,
+    pub brand_from_rgb: (u8, u8, u8),
     pub brand_to_rgb: (u8, u8, u8),
 }
 
@@ -137,11 +138,13 @@ mod imp {
     use windows::core::w;
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
     use windows::Win32::Graphics::Direct2D::Common::{
-        D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
+        D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+        D2D_RECT_F,
     };
     use windows::Win32::Graphics::Direct2D::{
         D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1StrokeStyle,
-        D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DASH_STYLE_DASH, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+        D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DASH_STYLE_DASH, D2D1_EXTEND_MODE_CLAMP,
+        D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
         D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
         D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
     };
@@ -410,6 +413,13 @@ mod imp {
                     }
                 }
 
+                let (fr, fg, fb) = self.snapshot.brand_from_rgb;
+                let sung_from_col = D2D1_COLOR_F {
+                    r: fr as f32 / 255.0,
+                    g: fg as f32 / 255.0,
+                    b: fb as f32 / 255.0,
+                    a: 1.0,
+                };
                 let (br, bg, bb) = self.snapshot.brand_to_rgb;
                 let sung_col = D2D1_COLOR_F {
                     r: br as f32 / 255.0,
@@ -546,6 +556,10 @@ mod imp {
                         w,
                         fill_now,
                         D2D1_COLOR_F {
+                            a: sung_from_col.a * enter_alpha,
+                            ..sung_from_col
+                        },
+                        D2D1_COLOR_F {
                             a: sung_col.a * enter_alpha,
                             ..sung_col
                         },
@@ -648,7 +662,8 @@ mod imp {
             height: f32,
             width: f32,
             fill_progress: f32,
-            sung_color: D2D1_COLOR_F,
+            sung_from: D2D1_COLOR_F,
+            sung_to: D2D1_COLOR_F,
             pending_color: D2D1_COLOR_F,
         ) {
             if text.is_empty() {
@@ -677,9 +692,55 @@ mod imp {
             let split_x = text_left + text_w * fp;
 
             if fp > 0.0 {
-                if let Ok(sung_brush) = self.rt.CreateSolidColorBrush(&sung_color, None) {
-                    let clip_right = if fp >= 1.0 { width } else { split_x };
-                    if clip_right > 0.5 {
+                let clip_right = if fp >= 1.0 { width } else { split_x };
+                if clip_right > 0.5 {
+                    let stops = [
+                        D2D1_GRADIENT_STOP {
+                            position: 0.0,
+                            color: sung_from,
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 1.0,
+                            color: sung_to,
+                        },
+                    ];
+                    let grad_props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                        startPoint: windows_numerics::Vector2 {
+                            X: text_left,
+                            Y: top,
+                        },
+                        endPoint: windows_numerics::Vector2 {
+                            X: text_left + text_w.max(1.0),
+                            Y: top,
+                        },
+                    };
+                    if let Ok(stop_col) = self.rt.CreateGradientStopCollection(
+                        &stops,
+                        D2D1_GAMMA_2_2,
+                        D2D1_EXTEND_MODE_CLAMP,
+                    ) {
+                        if let Ok(sung_brush) =
+                            self.rt
+                                .CreateLinearGradientBrush(&grad_props, None, &stop_col)
+                        {
+                            self.rt.PushAxisAlignedClip(
+                                &D2D_RECT_F {
+                                    left: 0.0,
+                                    top,
+                                    right: clip_right,
+                                    bottom: top + height,
+                                },
+                                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                            );
+                            self.rt.DrawTextLayout(
+                                origin,
+                                &layout,
+                                &sung_brush,
+                                windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
+                            );
+                            self.rt.PopAxisAlignedClip();
+                        }
+                    } else if let Ok(sung_brush) = self.rt.CreateSolidColorBrush(&sung_to, None) {
                         self.rt.PushAxisAlignedClip(
                             &D2D_RECT_F {
                                 left: 0.0,
@@ -1111,6 +1172,7 @@ mod imp {
                     is_playing: false,
                     font_size: 24,
                     is_dark: true,
+                    brand_from_rgb: (99, 102, 241),
                     brand_to_rgb: (139, 92, 246),
                 },
                 snap_received_at: Instant::now(),

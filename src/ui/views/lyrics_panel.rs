@@ -254,26 +254,52 @@ impl<M: Clone> canvas::Program<M> for LyricsCanvas<'_, M> {
                 let split_w = (text_w * fill).clamp(0.0, text_w);
                 let line_top = cy - LYRIC_LINE_HEIGHT * 0.5;
 
-                // 左半已唱部分（brand_to）：with_clip 子帧原点为 (clip.x, clip.y)
-                if split_w > 0.5 {
-                    let left_clip = Rectangle {
-                        x: x0,
-                        y: line_top,
-                        width: split_w,
-                        height: LYRIC_LINE_HEIGHT,
-                    };
-                    frame.with_clip(left_clip, |f| {
-                        f.fill_text(CanvasText {
-                            content: line.text.clone(),
-                            position: Point::new(w * 0.5 - left_clip.x, cy - left_clip.y),
-                            color: scale_alpha(p.brand_to, fade),
-                            size: font_size.into(),
-                            font,
-                            horizontal_alignment: iced::alignment::Horizontal::Center,
-                            vertical_alignment: iced::alignment::Vertical::Center,
-                            ..Default::default()
+                // 左半已唱部分（brand_from -> brand_to 水平多段裁剪渐变，右边界严格对齐 x0 + split_w）
+                if split_w > 0.5 && text_w > 0.5 {
+                    const SLICES: usize = 5;
+                    let sweep_end = x0 + split_w;
+                    let slice_w = text_w / SLICES as f32;
+                    for s in 0..SLICES {
+                        let sx0 = x0 + s as f32 * slice_w;
+                        if sx0 >= sweep_end {
+                            break;
+                        }
+                        let raw_sx1 = if s + 1 == SLICES {
+                            x0 + text_w
+                        } else {
+                            x0 + (s + 1) as f32 * slice_w + 0.5
+                        };
+                        let sx1 = raw_sx1.min(sweep_end);
+                        let seg_w = sx1 - sx0;
+                        if seg_w <= 0.25 {
+                            continue;
+                        }
+                        let t = (s as f32 + 0.5) / SLICES as f32;
+                        let grad_col = iced::Color {
+                            r: p.brand_from.r + (p.brand_to.r - p.brand_from.r) * t,
+                            g: p.brand_from.g + (p.brand_to.g - p.brand_from.g) * t,
+                            b: p.brand_from.b + (p.brand_to.b - p.brand_from.b) * t,
+                            a: p.brand_from.a + (p.brand_to.a - p.brand_from.a) * t,
+                        };
+                        let left_clip = Rectangle {
+                            x: sx0,
+                            y: line_top,
+                            width: seg_w,
+                            height: LYRIC_LINE_HEIGHT,
+                        };
+                        frame.with_clip(left_clip, |f| {
+                            f.fill_text(CanvasText {
+                                content: line.text.clone(),
+                                position: Point::new(w * 0.5 - left_clip.x, cy - left_clip.y),
+                                color: scale_alpha(grad_col, fade),
+                                size: font_size.into(),
+                                font,
+                                horizontal_alignment: iced::alignment::Horizontal::Center,
+                                vertical_alignment: iced::alignment::Vertical::Center,
+                                ..Default::default()
+                            });
                         });
-                    });
+                    }
                 }
                 // 右半未唱部分（text_tertiary）
                 if text_w - split_w > 0.5 {

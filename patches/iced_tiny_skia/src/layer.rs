@@ -203,25 +203,42 @@ impl Layer {
         let text = damage::diff(
             &previous.text,
             &current.text,
-            |item| {
-                item.as_slice()
-                    .iter()
-                    .filter_map(Text::visible_bounds)
-                    .map(|bounds| bounds * item.transformation())
-                    .collect()
+            |item| match item {
+                Item::Live(t) => t
+                    .visible_bounds()
+                    .into_iter()
+                    .map(|bounds| (bounds * item.transformation()).expand(2.0))
+                    .collect(),
+                Item::Group(_, clip_bounds, _)
+                | Item::Cached(_, clip_bounds, _) => {
+                    vec![clip_bounds.expand(2.0)]
+                }
             },
-            |text_a, text_b| {
-                damage::list(
-                    text_a.as_slice(),
-                    text_b.as_slice(),
-                    |text| {
-                        text.visible_bounds()
+            |text_a, text_b| match (text_a, text_b) {
+                (Item::Live(a), Item::Live(b)) => {
+                    if a == b {
+                        Vec::new()
+                    } else {
+                        a.visible_bounds()
                             .into_iter()
-                            .map(|bounds| bounds * text_a.transformation())
+                            .chain(b.visible_bounds())
+                            .map(|bounds| bounds.expand(2.0))
                             .collect()
-                    },
-                    |text_a, text_b| text_a == text_b,
-                )
+                    }
+                }
+                _ => {
+                    if text_a.transformation() == text_b.transformation()
+                        && text_a.clip_bounds() == text_b.clip_bounds()
+                        && text_a.as_slice() == text_b.as_slice()
+                    {
+                        Vec::new()
+                    } else {
+                        vec![
+                            text_a.clip_bounds().expand(2.0),
+                            text_b.clip_bounds().expand(2.0),
+                        ]
+                    }
+                }
             },
         );
 

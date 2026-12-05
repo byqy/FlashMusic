@@ -72,20 +72,26 @@ impl<M> canvas::Program<M> for MarqueeTextProgram {
 
         let (display_text, offset_x) = if let Some(m) = marquee_metrics(est_w, avail_w) {
             if self.hovered {
-                // 悬停且超长：整数像素往返跑马灯滚动（首尾各停顿 16%）
-                let period = (m.duration * 2.0).max(0.1);
-                let phase = (self.elapsed_secs % period) / period;
-                let half = if phase <= 0.5 {
-                    phase * 2.0
-                } else {
-                    (1.0 - phase) * 2.0
-                };
-                let ratio = if half <= 0.16 {
+                // 悬停后 0.25s 快速启动匀速往返滚动（36px/s，首尾短暂停顿 0.6s）
+                const INITIAL_DELAY: f32 = 0.25;
+                const EDGE_PAUSE: f32 = 0.60;
+                const SPEED_PX_PER_SEC: f32 = 36.0;
+                let travel = (m.distance / SPEED_PX_PER_SEC).max(0.8);
+                let t = self.elapsed_secs;
+                let ratio = if t <= INITIAL_DELAY {
                     0.0
-                } else if half >= 0.84 {
-                    1.0
                 } else {
-                    (half - 0.16) / 0.68
+                    let cycle = travel + EDGE_PAUSE + travel + EDGE_PAUSE;
+                    let c = (t - INITIAL_DELAY) % cycle;
+                    if c < travel {
+                        c / travel
+                    } else if c < travel + EDGE_PAUSE {
+                        1.0
+                    } else if c < travel + EDGE_PAUSE + travel {
+                        1.0 - (c - travel - EDGE_PAUSE) / travel
+                    } else {
+                        0.0
+                    }
                 };
                 (self.content.clone(), -(m.distance * ratio).round())
             } else {

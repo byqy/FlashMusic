@@ -3,6 +3,7 @@
 use iced::widget::{container, scrollable};
 use iced::{Background, Border, Color, Shadow, Theme};
 
+use crate::services::plugins::{parse_hex_rgba, AppearancePatch};
 use crate::utils::accent::{derive_accent_palette, Rgb, Rgba};
 
 /// 全局语义色板（Copy，零借用冲突）
@@ -35,19 +36,42 @@ pub struct UiPalette {
 impl UiPalette {
     /// 根据主题设置（"system" / "dark" / "light"）、系统深浅色与自定义强调色计算最终色板
     pub fn resolve(theme_mode: &str, system_dark: bool, accent_color: &str) -> Self {
-        let is_dark = match theme_mode {
+        Self::resolve_with_appearance(theme_mode, system_dark, accent_color, None)
+    }
+
+    /// 带可选通用外观覆写（来自已启用插件的 `AppearancePatch`）的色板解析
+    pub fn resolve_with_appearance(
+        theme_mode: &str,
+        system_dark: bool,
+        accent_color: &str,
+        patch: Option<&AppearancePatch>,
+    ) -> Self {
+        let base_dark = match theme_mode {
             "dark" => true,
             "light" => false,
             _ => system_dark,
         };
-        let vars = derive_accent_palette(accent_color, is_dark);
+        let is_dark = match patch.and_then(|p| p.base.as_deref()) {
+            Some("dark") => true,
+            Some("light") => false,
+            _ => base_dark,
+        };
+        // 用户手动选定的强调色始终优先；仅当用户保持默认色时采纳外观覆写中的默认 accent
+        let effective_accent = if accent_color == "default" {
+            patch
+                .and_then(|p| p.accent.as_deref())
+                .unwrap_or(accent_color)
+        } else {
+            accent_color
+        };
+        let vars = derive_accent_palette(effective_accent, is_dark);
         let accent = rgb_to_color(vars.accent);
         let accent_soft = rgba_to_color(vars.accent_soft);
         let accent_soft_hover = rgba_to_color(vars.accent_soft_hover);
         let brand_from = rgb_to_color(vars.brand_from);
         let brand_to = rgb_to_color(vars.brand_to);
 
-        if is_dark {
+        let mut palette = if is_dark {
             Self {
                 is_dark: true,
                 bg_primary: hex_to_color("#1e1e2e"),
@@ -97,7 +121,43 @@ impl UiPalette {
                 brand_from,
                 brand_to,
             }
+        };
+
+        if let Some(p) = patch {
+            let apply_opt = |dst: &mut Color, src: &Option<String>| {
+                if let Some(hex) = src.as_deref() {
+                    if let Some((r, g, b, a)) = parse_hex_rgba(hex) {
+                        *dst = Color::from_rgba8(r, g, b, a);
+                    }
+                }
+            };
+            apply_opt(&mut palette.bg_primary, &p.colors.bg_primary);
+            apply_opt(&mut palette.bg_secondary, &p.colors.bg_secondary);
+            apply_opt(&mut palette.bg_titlebar, &p.colors.bg_titlebar);
+            apply_opt(&mut palette.bg_controls, &p.colors.bg_controls);
+            apply_opt(&mut palette.bg_elevated, &p.colors.bg_elevated);
+            apply_opt(&mut palette.bg_input, &p.colors.bg_input);
+            apply_opt(&mut palette.text_primary, &p.colors.text_primary);
+            apply_opt(&mut palette.text_secondary, &p.colors.text_secondary);
+            apply_opt(&mut palette.text_tertiary, &p.colors.text_tertiary);
+            apply_opt(&mut palette.border, &p.colors.border);
+            apply_opt(&mut palette.hover, &p.colors.hover);
+
+            // 存在图片或渐变背景时，按 surface 叠层透明度柔化面板底色以透出底层背景
+            let (panel_op, ctrl_op, title_op) = p.effective_opacities();
+            if panel_op < 0.999 {
+                palette.bg_primary = scale_alpha(palette.bg_primary, panel_op);
+                palette.bg_secondary = scale_alpha(palette.bg_secondary, panel_op);
+            }
+            if ctrl_op < 0.999 {
+                palette.bg_controls = scale_alpha(palette.bg_controls, ctrl_op);
+            }
+            if title_op < 0.999 {
+                palette.bg_titlebar = scale_alpha(palette.bg_titlebar, title_op);
+            }
         }
+
+        palette
     }
 
     /// 构造对应的 Iced 0.13.1 Theme
@@ -312,5 +372,40 @@ mod tests {
         assert!(!light.is_dark);
         assert_eq!(light.bg_primary, hex_to_color("#f5f5fa"));
         assert_eq!(light.accent, hex_to_color("#7c4dea"));
+    }
+
+    #[test]
+    fn appearance_patch_overrides_palette_and_respects_user_accent() {
+        use crate::services::plugins::{AppearanceBackground, AppearanceColors, AppearanceSurface};
+
+        let patch = AppearancePatch {
+            base: Some("dark".to_string()),
+            accent: Some("#22d3ee".to_string()),
+            background: Some(AppearanceBackground::Gradient {
+                from: "#0f172a".to_string(),
+                to: "#1e1b4b".to_string(),
+                via: None,
+                angle: 135.0,
+            }),
+            surface: AppearanceSurface {
+                panel_opacity: Some(0.65),
+                controls_opacity: None,
+                titlebar_opacity: None,
+            },
+            colors: AppearanceColors {
+                bg_primary: Some("#101420".to_string()),
+                ..Default::default()
+            },
+        };
+
+        // 用户使用默认强调色时，采纳外观覆写中的 accent，且面板底色乘以 panel_opacity
+        let p_default = UiPalette::resolve_with_appearance("light", false, "default", Some(&patch));
+        assert!(p_default.is_dark);
+        assert_eq!(p_default.accent, hex_to_color("#22d3ee"));
+        assert!((p_default.bg_primary.a - 0.65).abs() < 0.01);
+
+        // 用户手动选定了强调色时，用户颜色优先
+        let p_custom = UiPalette::resolve_with_appearance("light", false, "#f43f5e", Some(&patch));
+        assert_eq!(p_custom.accent, hex_to_color("#f43f5e"));
     }
 }

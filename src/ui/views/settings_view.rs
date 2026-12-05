@@ -16,9 +16,10 @@ use iced::{
 };
 
 use crate::i18n::Texts;
-use crate::models::EqSettings;
+use crate::models::{EqSettings, PluginsState};
 use crate::services::default_apps::DefaultAppStatus;
 use crate::services::fonts::SystemFontItem;
+use crate::services::plugins::{resolve_plugin_config, Permission, PluginPack};
 use crate::ui::icons::{icon_svg, IconKind};
 use crate::ui::theme::{
     font_regular, font_semibold, hex_to_color, scale_alpha, ui_text as text, with_alpha, UiPalette,
@@ -50,7 +51,7 @@ fn format_gain(gain: f64) -> String {
     }
 }
 
-/// 设置页五个分组
+/// 设置页六个分组
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     General,
@@ -58,6 +59,7 @@ pub enum SettingsTab {
     Library,
     Sound,
     Language,
+    Plugins,
 }
 
 pub fn eq_preset_input_id() -> text_input::Id {
@@ -100,6 +102,8 @@ pub struct SettingsViewProps<'a> {
     pub eq_preset_name: &'a str,
     pub eq_preset_error: Option<&'a str>,
     pub language: &'a str,
+    pub plugin_packs: &'a [PluginPack],
+    pub plugins_state: &'a PluginsState,
     pub scrollbar_visible: bool,
 }
 
@@ -142,6 +146,11 @@ pub struct SettingsViewCallbacks<M> {
     pub on_eq_band_change: fn(usize, f64, bool) -> M,
     pub on_eq_reset_flat: M,
     pub on_set_language: fn(&'static str) -> M,
+    pub on_toggle_plugin: fn(String) -> M,
+    pub on_plugin_config_change: fn(String, String, String) -> M,
+    pub on_pick_plugin_dir: fn(String, String) -> M,
+    pub on_open_plugins_dir: M,
+    pub on_refresh_plugins: M,
     pub on_scroll: M,
 }
 
@@ -854,6 +863,7 @@ pub fn view<'a, M: Clone + 'a>(
         (SettingsTab::Library, t.library),
         (SettingsTab::Sound, t.sound),
         (SettingsTab::Language, t.language),
+        (SettingsTab::Plugins, t.plugins),
     ];
     let mut nav_col = column![].spacing(2).width(Length::Fill);
     for (tab, label) in nav_items {
@@ -899,6 +909,7 @@ pub fn view<'a, M: Clone + 'a>(
         SettingsTab::Library => view_library(&props, &cb),
         SettingsTab::Sound => view_sound(&props, &cb),
         SettingsTab::Language => view_language(&props, &cb),
+        SettingsTab::Plugins => view_plugins(&props, &cb),
     };
 
     let on_scroll_msg = cb.on_scroll;
@@ -2284,4 +2295,325 @@ fn folder_row<'a, M: Clone + 'a>(
         ..Default::default()
     })
     .into()
+}
+
+fn permission_label(t: &Texts, perm: Permission) -> &'static str {
+    match perm {
+        Permission::Appearance => t.perm_appearance,
+        Permission::UiModal => t.perm_ui_modal,
+        Permission::UiToast => t.perm_ui_toast,
+        Permission::LibraryImport => t.perm_library_import,
+        Permission::LyricsWrite => t.perm_lyrics_write,
+        Permission::PlayerControl => t.perm_player_control,
+        Permission::EventsPlayback => t.perm_events_playback,
+    }
+}
+
+/// 第 6 分组：插件管理（完全业务无关，统一管理所有外部插件包）
+fn view_plugins<'a, M: Clone + 'a>(
+    props: &SettingsViewProps<'a>,
+    cb: &SettingsViewCallbacks<M>,
+) -> Element<'a, M> {
+    let p = props.palette;
+    let t = props.texts;
+
+    let mut col = column![row![
+        column![
+            text(t.plugins)
+                .size(13)
+                .font(font_semibold())
+                .color(p.text_primary),
+            text(t.plugins_hint).size(11).color(p.text_tertiary),
+        ]
+        .spacing(3)
+        .width(Length::Fill),
+        outlined_btn(p, t.plugins_open_dir, cb.on_open_plugins_dir.clone()),
+        outlined_btn(p, t.plugins_refresh, cb.on_refresh_plugins.clone()),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center),]
+    .spacing(12)
+    .width(Length::Fill);
+
+    if props.plugin_packs.is_empty() {
+        let empty_card = container(text(t.plugins_empty).size(12).color(p.text_tertiary))
+            .width(Length::Fill)
+            .padding([20, 16])
+            .style(move |_theme: &Theme| container::Style {
+                background: Some(Background::Color(p.bg_secondary)),
+                border: Border {
+                    color: p.border,
+                    width: 1.0,
+                    radius: 8.0.into(),
+                },
+                ..Default::default()
+            });
+        col = col.push(empty_card);
+        return col.into();
+    }
+
+    for pack in props.plugin_packs {
+        let enabled = props
+            .plugins_state
+            .enabled_ids
+            .iter()
+            .any(|id| id == &pack.id);
+        let pid = pack.id.clone();
+
+        let mut title_row = row![
+            text(pack.manifest.name.clone())
+                .size(13)
+                .font(font_semibold())
+                .color(p.text_primary),
+            text(format!("v{}", pack.manifest.version))
+                .size(11)
+                .color(p.text_tertiary),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        if let Some(ref author) = pack.manifest.author {
+            if !author.trim().is_empty() {
+                title_row = title_row.push(
+                    text(format!("· {}", author.trim()))
+                        .size(11)
+                        .color(p.text_tertiary),
+                );
+            }
+        }
+        if !pack.has_command() {
+            title_row = title_row.push(
+                container(text(t.plugins_static_badge).size(10).color(p.accent))
+                    .padding([1, 6])
+                    .style(move |_theme: &Theme| container::Style {
+                        background: Some(Background::Color(p.accent_soft)),
+                        border: Border {
+                            radius: 4.0.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+            );
+        }
+
+        let header = row![
+            container(title_row).width(Length::Fill),
+            text(if enabled {
+                t.plugins_enabled
+            } else {
+                t.plugins_disabled
+            })
+            .size(11)
+            .color(if enabled { p.accent } else { p.text_tertiary }),
+            capsule_switch(p, enabled, (cb.on_toggle_plugin)(pid.clone())),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let mut card_col = column![header].spacing(8).width(Length::Fill);
+
+        if let Some(ref desc) = pack.manifest.description {
+            if !desc.trim().is_empty() {
+                card_col = card_col.push(text(desc.clone()).size(11).color(p.text_secondary));
+            }
+        }
+
+        // 显式权限徽章行
+        if !pack.manifest.permissions.is_empty() {
+            let mut perm_row = row![].spacing(5).align_y(Alignment::Center);
+            for &perm in &pack.manifest.permissions {
+                perm_row = perm_row.push(
+                    container(
+                        text(permission_label(t, perm))
+                            .size(10)
+                            .color(p.text_secondary),
+                    )
+                    .padding([2, 7])
+                    .style(move |_theme: &Theme| container::Style {
+                        background: Some(Background::Color(p.bg_primary)),
+                        border: Border {
+                            color: p.border,
+                            width: 1.0,
+                            radius: 4.0.into(),
+                        },
+                        ..Default::default()
+                    }),
+                );
+            }
+            card_col = card_col.push(perm_row);
+        }
+
+        // 动态配置表单（仅当插件声明了 settings 时渲染）
+        if !pack.manifest.settings.is_empty() {
+            let resolved = resolve_plugin_config(pack, props.plugins_state.configs.get(&pack.id));
+            let mut form_col = column![].spacing(8).width(Length::Fill);
+            for field in &pack.manifest.settings {
+                let current_val = resolved.get(&field.key).cloned().unwrap_or_default();
+                let pid_f = pack.id.clone();
+                let key_f = field.key.clone();
+                let on_cfg = cb.on_plugin_config_change;
+
+                let field_widget: Element<'a, M> = match field.field_type.as_str() {
+                    "toggle" => {
+                        let is_on = current_val == "true" || current_val == "1";
+                        let next_val = if is_on { "false" } else { "true" }.to_string();
+                        row![
+                            text(field.label.clone())
+                                .size(12)
+                                .color(p.text_secondary)
+                                .width(Length::Fill),
+                            capsule_switch(p, is_on, on_cfg(pid_f, key_f, next_val)),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .into()
+                    }
+                    "select" => {
+                        let mut opt_row = row![].spacing(6).align_y(Alignment::Center);
+                        for opt in &field.options {
+                            let sel = opt == &current_val;
+                            let opt_clone = opt.clone();
+                            let pid_opt = pid_f.clone();
+                            let key_opt = key_f.clone();
+                            opt_row = opt_row.push(
+                                button(text(opt.clone()).size(11).color(if sel {
+                                    p.accent
+                                } else {
+                                    p.text_secondary
+                                }))
+                                .padding([4, 10])
+                                .style(move |_theme: &Theme, status: button::Status| {
+                                    let h = matches!(
+                                        status,
+                                        button::Status::Hovered | button::Status::Pressed
+                                    );
+                                    button::Style {
+                                        background: Some(Background::Color(if sel {
+                                            p.accent_soft
+                                        } else if h {
+                                            p.hover
+                                        } else {
+                                            p.bg_primary
+                                        })),
+                                        text_color: if sel { p.accent } else { p.text_secondary },
+                                        border: Border {
+                                            color: if sel { p.accent } else { p.border },
+                                            width: 1.0,
+                                            radius: 5.0.into(),
+                                        },
+                                        shadow: Shadow::default(),
+                                    }
+                                })
+                                .on_press(on_cfg(pid_opt, key_opt, opt_clone)),
+                            );
+                        }
+                        row![
+                            text(field.label.clone())
+                                .size(12)
+                                .color(p.text_secondary)
+                                .width(Length::Fill),
+                            opt_row,
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .into()
+                    }
+                    "dir" => {
+                        let pid_dir = pid_f.clone();
+                        let key_dir = key_f.clone();
+                        let on_pick = cb.on_pick_plugin_dir;
+                        let input = text_input("", &current_val)
+                            .on_input(move |v| on_cfg(pid_f.clone(), key_f.clone(), v))
+                            .size(11)
+                            .padding([5, 8])
+                            .width(Length::Fill)
+                            .style(move |_theme: &Theme, status: text_input::Status| {
+                                let focused = matches!(status, text_input::Status::Focused);
+                                text_input::Style {
+                                    background: Background::Color(p.bg_primary),
+                                    border: Border {
+                                        color: if focused { p.accent } else { p.border },
+                                        width: 1.0,
+                                        radius: 5.0.into(),
+                                    },
+                                    icon: p.text_tertiary,
+                                    placeholder: p.text_tertiary,
+                                    value: p.text_primary,
+                                    selection: p.accent_soft,
+                                }
+                            });
+                        column![
+                            text(field.label.clone()).size(11).color(p.text_secondary),
+                            row![
+                                input,
+                                outlined_btn(p, t.plugins_choose_dir, on_pick(pid_dir, key_dir)),
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                        ]
+                        .spacing(4)
+                        .width(Length::Fill)
+                        .into()
+                    }
+                    _ => {
+                        let is_secret = field.field_type == "password";
+                        let input = text_input("", &current_val)
+                            .secure(is_secret)
+                            .on_input(move |v| on_cfg(pid_f.clone(), key_f.clone(), v))
+                            .size(11)
+                            .padding([5, 8])
+                            .width(Length::Fill)
+                            .style(move |_theme: &Theme, status: text_input::Status| {
+                                let focused = matches!(status, text_input::Status::Focused);
+                                text_input::Style {
+                                    background: Background::Color(p.bg_primary),
+                                    border: Border {
+                                        color: if focused { p.accent } else { p.border },
+                                        width: 1.0,
+                                        radius: 5.0.into(),
+                                    },
+                                    icon: p.text_tertiary,
+                                    placeholder: p.text_tertiary,
+                                    value: p.text_primary,
+                                    selection: p.accent_soft,
+                                }
+                            });
+                        column![
+                            text(field.label.clone()).size(11).color(p.text_secondary),
+                            input,
+                        ]
+                        .spacing(4)
+                        .width(Length::Fill)
+                        .into()
+                    }
+                };
+                form_col = form_col.push(field_widget);
+            }
+
+            let divider = container(Space::with_height(1.0))
+                .width(Length::Fill)
+                .height(1.0)
+                .style(move |_theme: &Theme| container::Style {
+                    background: Some(Background::Color(p.border)),
+                    ..Default::default()
+                });
+            card_col = card_col.push(divider).push(form_col);
+        }
+
+        let card = container(card_col)
+            .width(Length::Fill)
+            .padding([12, 14])
+            .style(move |_theme: &Theme| container::Style {
+                background: Some(Background::Color(p.bg_secondary)),
+                border: Border {
+                    color: if enabled { p.accent } else { p.border },
+                    width: 1.0,
+                    radius: 8.0.into(),
+                },
+                ..Default::default()
+            });
+        col = col.push(card);
+    }
+
+    col.into()
 }

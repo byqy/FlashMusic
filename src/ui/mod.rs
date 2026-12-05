@@ -6,20 +6,30 @@ pub mod views;
 pub mod widgets;
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use iced::event;
 use iced::keyboard::{self, key::Named, Key, Modifiers};
 use iced::mouse;
 use iced::touch;
-use iced::widget::{column, container, mouse_area, row, scrollable, stack, text_input, Space};
-use iced::{window, Alignment, Background, Element, Length, Size, Subscription, Task, Theme};
+use iced::widget::canvas::{self, Canvas, Frame, Geometry, Gradient};
+use iced::widget::{
+    column, container, image as iced_image, mouse_area, row, scrollable, stack, text_input, Space,
+};
+use iced::{
+    window, Alignment, Background, Color, ContentFit, Element, Length, Point, Rectangle, Renderer,
+    Size, Subscription, Task, Theme,
+};
 
 use crate::audio::AudioEngine;
 use crate::i18n::{resolve_language, texts, Texts};
 use crate::services::default_apps::{self, DefaultAppStatus};
 use crate::services::file_ops::{self, RenameError};
 use crate::services::fonts::{self, SystemFontItem};
+use crate::services::plugins::{
+    self, parse_hex_rgba, AppearanceBackground, AppearancePatch, PluginPack,
+};
 use crate::services::scanner;
 use crate::state::{PlayerState, SideContent};
 use crate::storage;
@@ -571,6 +581,18 @@ pub enum Message {
     SettingsEqResetFlat,
     /// 设置页：切换语言
     SettingsSetLanguage(&'static str),
+    /// 设置页：启用或禁用指定插件
+    SettingsTogglePlugin(String),
+    /// 设置页：修改插件通用配置项（plugin_id, key, value）
+    SettingsPluginConfigChanged(String, String, String),
+    /// 设置页：为插件 dir 类型配置项选择文件夹（plugin_id, key）
+    SettingsPickPluginDir(String, String),
+    /// 设置页：插件目录配置项选择完成回调
+    SettingsPluginDirPicked(String, String, Option<String>),
+    /// 设置页：打开插件目录
+    SettingsOpenPluginsDir,
+    /// 设置页：重新扫描插件目录
+    SettingsRefreshPlugins,
     /// 设置页：内容滚动（唤醒自动隐藏滚动条）
     SettingsScrolled,
     /// 全局键盘按键事件
@@ -687,6 +709,57 @@ pub struct App {
     pub system_dark: bool,
     pub anim_started_at: Instant,
     pub anim_elapsed_secs: f32,
+    // 通用低耦合插件状态（不含任何具体业务字段）
+    pub plugin_packs: Vec<PluginPack>,
+    pub appearance_layers: Vec<AppearanceLayer>,
+    pub active_bg_image: Option<(PathBuf, iced_image::Handle)>,
+}
+
+/// 插件外观覆写层（按最近生效优先压栈）
+#[derive(Debug, Clone)]
+pub struct AppearanceLayer {
+    pub plugin_id: String,
+    pub plugin_dir: PathBuf,
+    pub patch: AppearancePatch,
+    pub is_dynamic: bool,
+}
+
+/// 整窗线性渐变背景绘制器
+struct GradientBgCanvas {
+    from: Color,
+    via: Option<Color>,
+    to: Color,
+    angle_deg: f32,
+}
+
+impl canvas::Program<Message> for GradientBgCanvas {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let rad = (self.angle_deg - 90.0).to_radians();
+        let dx = rad.cos();
+        let dy = rad.sin();
+        let cx = bounds.width * 0.5;
+        let cy = bounds.height * 0.5;
+        let half = (bounds.width * dx.abs() + bounds.height * dy.abs()) * 0.5;
+        let start = Point::new(cx - dx * half, cy - dy * half);
+        let end = Point::new(cx + dx * half, cy + dy * half);
+        let mut linear = canvas::gradient::Linear::new(start, end).add_stop(0.0, self.from);
+        if let Some(mid) = self.via {
+            linear = linear.add_stop(0.5, mid);
+        }
+        linear = linear.add_stop(1.0, self.to);
+        frame.fill_rectangle(Point::ORIGIN, bounds.size(), Gradient::Linear(linear));
+        vec![frame.into_geometry()]
+    }
 }
 
 impl App {
@@ -704,7 +777,33 @@ impl App {
         let taskbar_is_dark = win::system_taskbar_is_dark();
         let system_fonts = fonts::list_system_fonts();
         crate::ui::theme::set_active_font(state.font_family.as_deref());
-        let palette = UiPalette::resolve(&state.theme, system_dark, &state.accent_color);
+        let plugin_packs = plugins::scan_plugins();
+        let mut appearance_layers: Vec<AppearanceLayer> = Vec::new();
+        for enabled_id in &state.plugins.enabled_ids {
+            if let Some(pack) = plugin_packs.iter().find(|p| &p.id == enabled_id) {
+                if let Some(patch) = pack.static_appearance() {
+                    appearance_layers.push(AppearanceLayer {
+                        plugin_id: pack.id.clone(),
+                        plugin_dir: pack.dir.clone(),
+                        patch: patch.clone(),
+                        is_dynamic: false,
+                    });
+                }
+            }
+        }
+        let active_bg_image = appearance_layers
+            .last()
+            .and_then(|layer| layer.patch.resolved_bg_image(&layer.plugin_dir))
+            .map(|path| {
+                let handle = iced_image::Handle::from_path(&path);
+                (path, handle)
+            });
+        let palette = UiPalette::resolve_with_appearance(
+            &state.theme,
+            system_dark,
+            &state.accent_color,
+            appearance_layers.last().map(|l| &l.patch),
+        );
         let app_texts = texts(resolve_language(&state.language));
 
         let (tray, tray_rx) = match SystemTray::new(app_texts, state.desktop_lyrics_enabled, false)
@@ -828,6 +927,9 @@ impl App {
             system_dark,
             anim_started_at: Instant::now(),
             anim_elapsed_secs: 0.0,
+            plugin_packs,
+            appearance_layers,
+            active_bg_image,
         };
 
         // 启动时恢复当前曲歌词并同步初始桌面歌词快照（避免暂停态启动时桌面歌词长期停在 "FlashMusic"）
@@ -840,13 +942,161 @@ impl App {
         (app, init_task)
     }
 
-    /// 刷新缓存色板、三语文案、托盘菜单与任务栏缩略图按钮
-    pub fn refresh_visuals(&mut self) {
-        self.palette = UiPalette::resolve(
+    /// 当前栈顶外观覆写层
+    fn active_appearance(&self) -> Option<&AppearanceLayer> {
+        self.appearance_layers.last()
+    }
+
+    /// 按当前配置与栈顶外观覆写解析色板
+    fn resolve_current_palette(&self) -> UiPalette {
+        UiPalette::resolve_with_appearance(
             &self.state.theme,
             self.system_dark,
             &self.state.accent_color,
-        );
+            self.active_appearance().map(|l| &l.patch),
+        )
+    }
+
+    /// 按 `enabled_ids` 顺序同步静态外观覆写层，并清理已禁用插件的动态外观层
+    fn sync_appearance_layers(&mut self) {
+        let enabled = &self.state.plugins.enabled_ids;
+        // 先保留仍处于启用状态的动态覆写层
+        let dynamic_layers: Vec<AppearanceLayer> = self
+            .appearance_layers
+            .iter()
+            .filter(|l| {
+                l.is_dynamic
+                    && enabled.iter().any(|id| id == &l.plugin_id)
+                    && self.plugin_packs.iter().any(|p| p.id == l.plugin_id)
+            })
+            .cloned()
+            .collect();
+
+        let mut layers = Vec::new();
+        for eid in enabled {
+            if let Some(pack) = self.plugin_packs.iter().find(|p| &p.id == eid) {
+                if let Some(patch) = pack.static_appearance() {
+                    layers.push(AppearanceLayer {
+                        plugin_id: pack.id.clone(),
+                        plugin_dir: pack.dir.clone(),
+                        patch: patch.clone(),
+                        is_dynamic: false,
+                    });
+                }
+            }
+        }
+        for dyn_layer in dynamic_layers {
+            layers.retain(|l| l.plugin_id != dyn_layer.plugin_id);
+            layers.push(dyn_layer);
+        }
+        self.appearance_layers = layers;
+        self.sync_active_bg_image();
+    }
+
+    /// 同步当前栈顶外观覆写的背景图句柄（无图片背景时立即释放旧句柄）
+    fn sync_active_bg_image(&mut self) {
+        let wanted = self
+            .active_appearance()
+            .and_then(|layer| layer.patch.resolved_bg_image(&layer.plugin_dir));
+        match wanted {
+            Some(path) => {
+                let same = self
+                    .active_bg_image
+                    .as_ref()
+                    .map(|(p, _)| p == &path)
+                    .unwrap_or(false);
+                if !same {
+                    self.active_bg_image =
+                        Some((path.clone(), iced_image::Handle::from_path(path)));
+                }
+            }
+            None => {
+                self.active_bg_image = None;
+            }
+        }
+    }
+
+    /// 渲染当前外观覆写的底层整窗背景（无外观覆写时返回 None，零额外层级）
+    fn render_appearance_background(&self) -> Option<Element<'_, Message>> {
+        let layer = self.active_appearance()?;
+        let bg = layer.patch.background.as_ref()?;
+        let to_color = |hex: &str| {
+            parse_hex_rgba(hex)
+                .map(|(r, g, b, a)| Color::from_rgba8(r, g, b, a))
+                .unwrap_or(self.palette.bg_primary)
+        };
+        match bg {
+            AppearanceBackground::Solid { color } => {
+                let c = to_color(color);
+                Some(
+                    container(Space::new(Length::Fill, Length::Fill))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .style(move |_theme: &Theme| container::Style {
+                            background: Some(Background::Color(c)),
+                            ..Default::default()
+                        })
+                        .into(),
+                )
+            }
+            AppearanceBackground::Gradient {
+                from,
+                to,
+                via,
+                angle,
+            } => {
+                let canvas_widget = Canvas::new(GradientBgCanvas {
+                    from: to_color(from),
+                    via: via.as_deref().map(to_color),
+                    to: to_color(to),
+                    angle_deg: *angle,
+                })
+                .width(Length::Fill)
+                .height(Length::Fill);
+                Some(canvas_widget.into())
+            }
+            AppearanceBackground::Image {
+                fit,
+                opacity,
+                scrim,
+                ..
+            } => {
+                let (_, handle) = self.active_bg_image.as_ref()?;
+                let content_fit = match fit.as_str() {
+                    "contain" => ContentFit::Contain,
+                    "fill" => ContentFit::Fill,
+                    _ => ContentFit::Cover,
+                };
+                let img = iced_image::Image::new(handle.clone())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .content_fit(content_fit)
+                    .opacity(opacity.clamp(0.05, 1.0));
+                if let Some(scrim_hex) = scrim.as_deref() {
+                    let scrim_col = to_color(scrim_hex);
+                    let overlay = container(Space::new(Length::Fill, Length::Fill))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .style(move |_theme: &Theme| container::Style {
+                            background: Some(Background::Color(scrim_col)),
+                            ..Default::default()
+                        });
+                    Some(
+                        stack![img, overlay]
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .into(),
+                    )
+                } else {
+                    Some(img.into())
+                }
+            }
+        }
+    }
+
+    /// 刷新缓存色板、三语文案、托盘菜单与任务栏缩略图按钮
+    pub fn refresh_visuals(&mut self) {
+        self.palette = self.resolve_current_palette();
         self.texts = texts(resolve_language(&self.state.language));
         self.sync_tray_and_taskbar(true);
     }
@@ -2389,11 +2639,7 @@ impl App {
                 self.color_picker_hex = hex.clone();
                 // 仅实时预览，不落盘；需点击勾选确认后才正式保存
                 self.state.accent_color = hex;
-                self.palette = UiPalette::resolve(
-                    &self.state.theme,
-                    self.system_dark,
-                    &self.state.accent_color,
-                );
+                self.palette = self.resolve_current_palette();
                 self.push_desktop_lyrics_snapshot();
                 Task::none()
             }
@@ -2409,11 +2655,7 @@ impl App {
                 self.color_picker_hex = hex.clone();
                 // 仅实时预览，不落盘；需点击勾选确认后才正式保存
                 self.state.accent_color = hex;
-                self.palette = UiPalette::resolve(
-                    &self.state.theme,
-                    self.system_dark,
-                    &self.state.accent_color,
-                );
+                self.palette = self.resolve_current_palette();
                 self.push_desktop_lyrics_snapshot();
                 Task::none()
             }
@@ -2430,11 +2672,7 @@ impl App {
                     let norm = crate::utils::accent::normalize_accent(&candidate);
                     self.color_picker_hsv = settings_view::hex_to_hsv(&norm);
                     self.state.accent_color = norm;
-                    self.palette = UiPalette::resolve(
-                        &self.state.theme,
-                        self.system_dark,
-                        &self.state.accent_color,
-                    );
+                    self.palette = self.resolve_current_palette();
                     self.push_desktop_lyrics_snapshot();
                 }
                 Task::none()
@@ -2765,6 +3003,68 @@ impl App {
                 self.state.language = lang.to_string();
                 self.refresh_visuals();
                 let _ = storage::save_state(&self.state.to_persisted());
+                Task::none()
+            }
+            Message::SettingsTogglePlugin(plugin_id) => {
+                if let Some(pos) = self
+                    .state
+                    .plugins
+                    .enabled_ids
+                    .iter()
+                    .position(|id| id == &plugin_id)
+                {
+                    self.state.plugins.enabled_ids.remove(pos);
+                } else {
+                    self.state.plugins.enabled_ids.push(plugin_id);
+                }
+                self.sync_appearance_layers();
+                self.refresh_visuals();
+                self.push_desktop_lyrics_snapshot();
+                let _ = storage::save_state(&self.state.to_persisted());
+                Task::none()
+            }
+            Message::SettingsPluginConfigChanged(plugin_id, key, value) => {
+                self.state
+                    .plugins
+                    .configs
+                    .entry(plugin_id)
+                    .or_default()
+                    .insert(key, value);
+                let _ = storage::save_state(&self.state.to_persisted());
+                Task::none()
+            }
+            Message::SettingsPickPluginDir(plugin_id, key) => Task::perform(
+                async move {
+                    let picked = rfd::AsyncFileDialog::new()
+                        .pick_folder()
+                        .await
+                        .map(|h| h.path().to_string_lossy().to_string());
+                    (plugin_id, key, picked)
+                },
+                |(pid, k, dir)| Message::SettingsPluginDirPicked(pid, k, dir),
+            ),
+            Message::SettingsPluginDirPicked(plugin_id, key, Some(dir)) => {
+                self.state
+                    .plugins
+                    .configs
+                    .entry(plugin_id)
+                    .or_default()
+                    .insert(key, dir);
+                let _ = storage::save_state(&self.state.to_persisted());
+                Task::none()
+            }
+            Message::SettingsPluginDirPicked(_, _, None) => Task::none(),
+            Message::SettingsOpenPluginsDir => {
+                if let Ok(dir) = plugins::ensure_plugins_dir() {
+                    let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+                }
+                Task::none()
+            }
+            Message::SettingsRefreshPlugins => {
+                self.plugin_packs = plugins::scan_plugins();
+                self.sync_appearance_layers();
+                self.refresh_visuals();
+                self.push_desktop_lyrics_snapshot();
                 Task::none()
             }
             Message::SettingsScrolled => {
@@ -3273,7 +3573,11 @@ impl App {
         .width(Length::Fill)
         .height(Length::Fill);
 
-        let mut root_layers: Vec<Element<'_, Message>> = vec![main_layout.into()];
+        let mut root_layers: Vec<Element<'_, Message>> = Vec::new();
+        if let Some(bg_layer) = self.render_appearance_background() {
+            root_layers.push(bg_layer);
+        }
+        root_layers.push(main_layout.into());
 
         // 紧凑模式行外纵向悬浮操作条（严格右缘对齐所悬停行右缘，拖拽期间隐藏）
         if !self.show_settings
@@ -3697,6 +4001,8 @@ impl App {
                 eq_preset_name: &self.eq_preset_name,
                 eq_preset_error: self.eq_preset_error,
                 language: &self.state.language,
+                plugin_packs: &self.plugin_packs,
+                plugins_state: &self.state.plugins,
                 scrollbar_visible: scroll_vis,
             },
             settings_view::SettingsViewCallbacks {
@@ -3737,6 +4043,11 @@ impl App {
                 on_eq_band_change: Message::SettingsEqBandChanged,
                 on_eq_reset_flat: Message::SettingsEqResetFlat,
                 on_set_language: Message::SettingsSetLanguage,
+                on_toggle_plugin: Message::SettingsTogglePlugin,
+                on_plugin_config_change: Message::SettingsPluginConfigChanged,
+                on_pick_plugin_dir: Message::SettingsPickPluginDir,
+                on_open_plugins_dir: Message::SettingsOpenPluginsDir,
+                on_refresh_plugins: Message::SettingsRefreshPlugins,
                 on_scroll: Message::SettingsScrolled,
             },
         )

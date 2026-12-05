@@ -10,7 +10,8 @@ use iced::{
 
 use crate::i18n::Texts;
 use crate::ui::icons::{icon_svg, IconKind};
-use crate::ui::theme::{font_semibold, tooltip_container_style, with_alpha, UiPalette};
+use crate::ui::theme::{font_semibold, with_alpha, UiPalette};
+use crate::ui::widgets::app_tooltip;
 
 /// 搜索输入框全局唯一 ID（用于 Ctrl+F 与清空后重新聚焦）
 pub fn search_input_id() -> text_input::Id {
@@ -179,14 +180,12 @@ pub fn view<'a, M: Clone + 'a>(
             })
             .on_press(cb.on_clear_search.clone());
 
-            bar_row = bar_row.push(
-                tooltip(
-                    clear_btn,
-                    container(text(t.clear_search).size(11)).padding([3, 6]),
-                    tooltip::Position::Bottom,
-                )
-                .style(tooltip_container_style(p)),
-            );
+            bar_row = bar_row.push(app_tooltip(
+                p,
+                clear_btn,
+                t.clear_search,
+                tooltip::Position::Bottom,
+            ));
         }
 
         let locate_color = if props.has_current_track {
@@ -223,14 +222,12 @@ pub fn view<'a, M: Clone + 'a>(
             locate_btn = locate_btn.on_press(cb.on_locate_current.clone());
         }
 
-        bar_row = bar_row.push(
-            tooltip(
-                locate_btn,
-                container(text(t.locate_current).size(11)).padding([3, 6]),
-                tooltip::Position::Bottom,
-            )
-            .style(tooltip_container_style(p)),
-        );
+        bar_row = bar_row.push(app_tooltip(
+            p,
+            locate_btn,
+            t.locate_current,
+            tooltip::Position::Bottom,
+        ));
 
         let focused = props.search_focused;
         let search_box = container(bar_row)
@@ -306,12 +303,7 @@ pub fn view<'a, M: Clone + 'a>(
     })
     .on_press(cb.on_toggle_settings);
 
-    let settings_tip = tooltip(
-        settings_btn,
-        container(text(t.settings).size(11)).padding([3, 6]),
-        tooltip::Position::Bottom,
-    )
-    .style(tooltip_container_style(p));
+    let settings_tip = app_tooltip(p, settings_btn, t.settings, tooltip::Position::Bottom);
 
     let divider = container(Space::with_width(1.0))
         .width(1.0)
@@ -434,11 +426,5 @@ fn win_ctrl_button<'a, M: Clone + 'a>(
     })
     .on_press(on_press);
 
-    tooltip(
-        btn,
-        container(text(tip).size(11)).padding([3, 6]),
-        tooltip::Position::Bottom,
-    )
-    .style(tooltip_container_style(p))
-    .into()
+    app_tooltip(p, btn, tip, tooltip::Position::Bottom)
 }

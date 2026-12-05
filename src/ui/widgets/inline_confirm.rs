@@ -1,10 +1,11 @@
 //! 全局唯一内联确认组件 InlineConfirm（5 处内联输入统一复用）
 
-use iced::widget::{button, container, row, text, tooltip};
+use iced::widget::{button, container, row, tooltip};
 use iced::{Alignment, Background, Border, Element, Shadow, Theme};
 
 use crate::ui::icons::{icon_svg, IconKind};
-use crate::ui::theme::{tooltip_container_style, UiPalette};
+use crate::ui::theme::UiPalette;
+use crate::ui::widgets::app_tooltip;
 
 /// 渲染间距 2px 的「叉（取消）+ 勾（保存）」24×24 圆角 5px 按钮对
 pub fn inline_confirm<'a, M: Clone + 'a>(
@@ -70,19 +71,8 @@ pub fn inline_confirm<'a, M: Clone + 'a>(
     })
     .on_press(on_confirm);
 
-    let cancel_with_tip = tooltip(
-        cancel_btn,
-        container(text(cancel_tip).size(11)).padding([3, 6]),
-        tooltip::Position::Top,
-    )
-    .style(tooltip_container_style(palette));
-
-    let confirm_with_tip = tooltip(
-        confirm_btn,
-        container(text(save_tip).size(11)).padding([3, 6]),
-        tooltip::Position::Top,
-    )
-    .style(tooltip_container_style(palette));
+    let cancel_with_tip = app_tooltip(palette, cancel_btn, cancel_tip, tooltip::Position::Top);
+    let confirm_with_tip = app_tooltip(palette, confirm_btn, save_tip, tooltip::Position::Top);
 
     row![cancel_with_tip, confirm_with_tip]
         .spacing(2)

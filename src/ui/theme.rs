@@ -216,21 +216,17 @@ pub fn auto_hide_scrollable_style(
     }
 }
 
-/// 通用悬停气泡提示样式
+/// 通用悬停气泡提示样式（禁用 tiny-skia 模糊阴影以避免叠加黑块伪影）
 pub fn tooltip_container_style(palette: UiPalette) -> impl Fn(&Theme) -> container::Style {
     move |_theme: &Theme| container::Style {
         background: Some(Background::Color(palette.bg_elevated)),
         text_color: Some(palette.text_primary),
         border: Border {
-            color: palette.border,
+            color: palette.border_strong,
             width: 1.0,
             radius: 5.0.into(),
         },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.25),
-            offset: iced::Vector::new(0.0, 2.0),
-            blur_radius: 8.0,
-        },
+        shadow: Shadow::default(),
     }
 }
 

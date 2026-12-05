@@ -11,8 +11,8 @@ use iced::{
 
 use crate::i18n::Texts;
 use crate::ui::icons::{icon_svg, IconKind};
-use crate::ui::theme::{font_semibold, tooltip_container_style, with_alpha, UiPalette};
-use crate::ui::widgets::playing_bars;
+use crate::ui::theme::{font_semibold, with_alpha, UiPalette};
+use crate::ui::widgets::{app_tooltip, playing_bars};
 use crate::utils::playback::{format_time, PlayMode};
 
 /// 底部播放控制栏渲染参数
@@ -528,13 +528,7 @@ pub fn view<'a, M: Clone + 'a>(
         })
         .on_press(cb.on_toggle_full_lyrics);
 
-        tooltip(
-            info_btn,
-            container(text(t.lyrics).size(11)).padding([3, 6]),
-            tooltip::Position::Top,
-        )
-        .style(tooltip_container_style(p))
-        .into()
+        app_tooltip(p, info_btn, t.lyrics, tooltip::Position::Top)
     } else {
         container(text(t.no_songs).size(12).color(p.text_tertiary))
             .height(40.0)
@@ -581,16 +575,11 @@ pub fn view<'a, M: Clone + 'a>(
         if has_track {
             b = b.on_press(msg);
         }
-        tooltip(
-            b,
-            container(text(tip).size(11)).padding([3, 6]),
-            tooltip::Position::Top,
-        )
-        .style(tooltip_container_style(p))
-        .into()
+        app_tooltip(p, b, tip, tooltip::Position::Top)
     };
 
-    let play_circle = tooltip(
+    let play_circle = app_tooltip(
+        p,
         Canvas::new(PlayCircleCanvas {
             palette: p,
             is_playing: props.is_playing,
@@ -598,10 +587,9 @@ pub fn view<'a, M: Clone + 'a>(
         })
         .width(56.0)
         .height(56.0),
-        container(text(if props.is_playing { t.pause } else { t.play }).size(11)).padding([3, 6]),
+        if props.is_playing { t.pause } else { t.play },
         tooltip::Position::Top,
-    )
-    .style(tooltip_container_style(p));
+    );
 
     let center_controls = row![
         skip_btn(IconKind::Prev, t.previous, cb.on_prev),
@@ -618,7 +606,8 @@ pub fn view<'a, M: Clone + 'a>(
         PlayMode::LoopOne => t.mode_loop_one,
         PlayMode::Shuffle => t.mode_shuffle,
     };
-    let mode_btn = tooltip(
+    let mode_btn = app_tooltip(
+        p,
         button(
             container(
                 text(props.mode.icon())
@@ -649,10 +638,9 @@ pub fn view<'a, M: Clone + 'a>(
             }
         })
         .on_press(cb.on_cycle_mode),
-        container(text(mode_tip).size(11)).padding([3, 6]),
+        mode_tip,
         tooltip::Position::Top,
-    )
-    .style(tooltip_container_style(p));
+    );
 
     let vol_icon = if props.volume <= 0.001 {
         IconKind::VolumeMute
@@ -661,7 +649,8 @@ pub fn view<'a, M: Clone + 'a>(
     } else {
         IconKind::VolumeHigh
     };
-    let vol_btn = tooltip(
+    let vol_btn = app_tooltip(
+        p,
         button(
             container(icon_svg(vol_icon, 16.0, p.text_secondary))
                 .width(24.0)
@@ -687,18 +676,13 @@ pub fn view<'a, M: Clone + 'a>(
             }
         })
         .on_press(cb.on_toggle_mute),
-        container(
-            text(if props.volume <= 0.001 {
-                t.volume
-            } else {
-                t.mute
-            })
-            .size(11),
-        )
-        .padding([3, 6]),
+        if props.volume <= 0.001 {
+            t.volume
+        } else {
+            t.mute
+        },
         tooltip::Position::Top,
-    )
-    .style(tooltip_container_style(p));
+    );
 
     let vol_pct_text = if props.volume_hovered || props.volume_dragging {
         format!("{}", (props.volume * 100.0).round() as u32)

@@ -3,9 +3,7 @@
 use iced::event;
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke, Text as CanvasText};
-use iced::widget::{
-    button, column, container, row, scrollable, slider, text, text_input, tooltip, Space,
-};
+use iced::widget::{button, column, container, row, slider, text, text_input, tooltip, Space};
 use iced::{
     Alignment, Background, Border, Color, Element, Font, Length, Padding, Point, Rectangle,
     Renderer, Shadow, Size, Theme,
@@ -15,11 +13,8 @@ use crate::i18n::Texts;
 use crate::models::EqSettings;
 use crate::services::default_apps::DefaultAppStatus;
 use crate::ui::icons::{icon_svg, IconKind};
-use crate::ui::theme::{
-    auto_hide_scrollable_style, font_semibold, hex_to_color, scale_alpha, tooltip_container_style,
-    with_alpha, UiPalette,
-};
-use crate::ui::widgets::inline_confirm;
+use crate::ui::theme::{font_semibold, hex_to_color, scale_alpha, with_alpha, UiPalette};
+use crate::ui::widgets::{app_tooltip, auto_hide_scroll, inline_confirm, nav_item_button};
 use crate::utils::accent::ACCENT_PRESETS;
 use crate::utils::equalizer::{
     gain_to_percent, percent_to_gain, BAND_FREQUENCIES, BUILTIN_PRESETS, MAX_CUSTOM_PRESETS,
@@ -455,34 +450,17 @@ pub fn view<'a, M: Clone + 'a>(
     let mut nav_col = column![].spacing(2).width(Length::Fill);
     for (tab, label) in nav_items {
         let active = props.active_tab == tab;
-        let btn =
-            button(
-                text(label)
-                    .size(12)
-                    .color(if active { p.accent } else { p.text_secondary }),
-            )
-            .width(Length::Fill)
-            .height(32.0)
-            .padding([0, 12])
-            .style(move |_theme: &Theme, status: button::Status| {
-                let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
-                button::Style {
-                    background: if active {
-                        Some(Background::Color(p.accent_soft))
-                    } else if h {
-                        Some(Background::Color(p.hover))
-                    } else {
-                        None
-                    },
-                    text_color: if active { p.accent } else { p.text_secondary },
-                    border: Border {
-                        radius: 6.0.into(),
-                        ..Default::default()
-                    },
-                    shadow: Shadow::default(),
-                }
-            })
-            .on_press((cb.on_select_tab)(tab));
+        let btn = nav_item_button(
+            p,
+            text(label)
+                .size(12)
+                .color(if active { p.accent } else { p.text_secondary }),
+            32.0,
+            12.0,
+            6.0,
+            active,
+            (cb.on_select_tab)(tab),
+        );
         nav_col = nav_col.push(btn);
     }
 
@@ -513,14 +491,13 @@ pub fn view<'a, M: Clone + 'a>(
     };
 
     let on_scroll_msg = cb.on_scroll;
-    let right_scroll = scrollable(container(tab_content).width(Length::Fill).padding([20, 24]))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .on_scroll(move |_| on_scroll_msg.clone())
-        .direction(scrollable::Direction::Vertical(
-            scrollable::Scrollbar::new().width(8).scroller_width(8),
-        ))
-        .style(auto_hide_scrollable_style(p, props.scrollbar_visible));
+    let right_scroll = auto_hide_scroll(
+        p,
+        container(tab_content).width(Length::Fill).padding([20, 24]),
+        props.scrollbar_visible,
+        8.0,
+    )
+    .on_scroll(move |_| on_scroll_msg.clone());
 
     let body = row![left_nav, nav_divider, right_scroll]
         .width(Length::Fill)
@@ -636,18 +613,17 @@ fn view_general<'a, M: Clone + 'a>(
         )
         .on_press((cb.on_set_accent)((*hex).to_string()));
 
-        color_row = color_row.push(
-            tooltip(
-                dot_btn,
-                container(text(preset_names[idx]).size(11)).padding([3, 6]),
-                tooltip::Position::Top,
-            )
-            .style(tooltip_container_style(p)),
-        );
+        color_row = color_row.push(app_tooltip(
+            p,
+            dot_btn,
+            preset_names[idx],
+            tooltip::Position::Top,
+        ));
     }
 
     let is_custom = !is_preset_match && props.accent_color != "default";
-    let custom_ring = tooltip(
+    let custom_ring = app_tooltip(
+        p,
         button(
             Canvas::new(RainbowRingCanvas {
                 inner_bg: p.bg_secondary,
@@ -663,10 +639,9 @@ fn view_general<'a, M: Clone + 'a>(
             ..Default::default()
         })
         .on_press(cb.on_pick_custom_accent.clone()),
-        container(text(t.custom_color).size(11)).padding([3, 6]),
+        t.custom_color,
         tooltip::Position::Top,
-    )
-    .style(tooltip_container_style(p));
+    );
     color_row = color_row.push(custom_ring);
 
     let reset_btn = button(text(t.reset_color).size(11).color(p.text_secondary))
@@ -1066,7 +1041,8 @@ fn view_sound<'a, M: Clone + 'a>(
         })
         .on_press((cb.on_apply_eq_preset)(cp.id.clone()));
 
-        let del_btn = tooltip(
+        let del_btn = app_tooltip(
+            p,
             button(icon_svg(IconKind::Cross, 11.0, p.text_tertiary))
                 .padding([2, 3])
                 .style(|_theme: &Theme, _status: button::Status| button::Style {
@@ -1074,10 +1050,9 @@ fn view_sound<'a, M: Clone + 'a>(
                     ..Default::default()
                 })
                 .on_press((cb.on_delete_eq_preset)(cp.id.clone())),
-            container(text(t.eq_delete_preset).size(11)).padding([3, 6]),
+            t.eq_delete_preset,
             tooltip::Position::Top,
-        )
-        .style(tooltip_container_style(p));
+        );
 
         let pill = container(row![apply_btn, del_btn].align_y(Alignment::Center))
             .padding([0, 4])

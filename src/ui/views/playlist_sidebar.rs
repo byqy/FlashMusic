@@ -1,18 +1,16 @@
 //! 歌单侧栏视图（全部歌曲、收藏虚拟视图、用户歌单、内联新建/重命名、删除 6 秒撤销）
 
-use iced::widget::{
-    button, column, container, mouse_area, row, scrollable, text, text_input, tooltip, Space,
-};
+use iced::widget::{button, column, container, mouse_area, row, text, text_input, tooltip, Space};
 use iced::{Alignment, Background, Border, Element, Length, Padding, Shadow, Theme};
 
 use crate::i18n::Texts;
 use crate::models::Playlist;
 use crate::state::DeletedPlaylistRecord;
 use crate::ui::icons::{icon_svg, IconKind};
-use crate::ui::theme::{
-    auto_hide_scrollable_style, tooltip_container_style, with_alpha, UiPalette,
+use crate::ui::theme::{with_alpha, UiPalette};
+use crate::ui::widgets::{
+    app_tooltip, auto_hide_scroll, inline_confirm, nav_item_button, playing_bars,
 };
-use crate::ui::widgets::{inline_confirm, playing_bars};
 use crate::utils::playback::is_playback_source_view;
 use crate::utils::playlist::FAVORITES_VIEW_ID;
 
@@ -160,40 +158,38 @@ pub fn view<'a, M: Clone + 'a>(
     }
 
     let on_scroll_msg = cb.on_scroll.clone();
-    let pl_scroll = scrollable(pl_col)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .on_scroll(move |_| on_scroll_msg.clone())
-        .direction(scrollable::Direction::Vertical(
-            scrollable::Scrollbar::new().width(8).scroller_width(8),
-        ))
-        .style(auto_hide_scrollable_style(p, props.scrollbar_visible));
+    let pl_scroll = auto_hide_scroll(p, pl_col, props.scrollbar_visible, 8.0)
+        .on_scroll(move |_| on_scroll_msg.clone());
 
     // 5. 底部区：删除 6 秒撤销浮条 + 新建歌单入口
     let mut footer_col = column![].spacing(6).width(Length::Fill);
 
     if let Some(undo_rec) = props.deleted_undo {
         let undo_msg = t.playlist_deleted(&undo_rec.playlist.name);
-        let undo_btn = button(text(t.undo).size(11).color(p.accent))
-            .height(20.0)
-            .padding([0, 6])
-            .style(move |_theme: &Theme, status: button::Status| {
-                let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-                button::Style {
-                    background: Some(Background::Color(if hovered {
-                        p.accent_soft_hover
-                    } else {
-                        p.accent_soft
-                    })),
-                    text_color: p.accent,
-                    border: Border {
-                        radius: 4.0.into(),
-                        ..Default::default()
-                    },
-                    shadow: Shadow::default(),
-                }
-            })
-            .on_press(cb.on_undo_delete.clone());
+        let undo_btn = button(
+            container(text(t.undo).size(11).color(p.accent))
+                .height(Length::Fill)
+                .align_y(Alignment::Center),
+        )
+        .height(20.0)
+        .padding([0, 6])
+        .style(move |_theme: &Theme, status: button::Status| {
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: Some(Background::Color(if hovered {
+                    p.accent_soft_hover
+                } else {
+                    p.accent_soft
+                })),
+                text_color: p.accent,
+                border: Border {
+                    radius: 4.0.into(),
+                    ..Default::default()
+                },
+                shadow: Shadow::default(),
+            }
+        })
+        .on_press(cb.on_undo_delete.clone());
 
         let undo_bar = container(
             row![
@@ -244,7 +240,8 @@ pub fn view<'a, M: Clone + 'a>(
                 text(t.new_playlist).size(12),
             ]
             .spacing(6)
-            .align_y(Alignment::Center),
+            .align_y(Alignment::Center)
+            .height(Length::Fill),
         )
         .width(Length::Fill)
         .height(28.0)
@@ -331,32 +328,10 @@ fn fixed_side_item<'a, M: Clone + 'a>(
         text(count.to_string()).size(10).color(count_color),
     ]
     .spacing(7)
-    .align_y(Alignment::Center);
+    .align_y(Alignment::Center)
+    .height(Length::Fill);
 
-    button(content)
-        .width(Length::Fill)
-        .height(30.0)
-        .padding([0, 7])
-        .style(move |_theme: &Theme, status: button::Status| {
-            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            button::Style {
-                background: if active {
-                    Some(Background::Color(p.accent_soft))
-                } else if hovered {
-                    Some(Background::Color(p.hover))
-                } else {
-                    None
-                },
-                text_color: fg,
-                border: Border {
-                    radius: 6.0.into(),
-                    ..Default::default()
-                },
-                shadow: Shadow::default(),
-            }
-        })
-        .on_press(on_press)
-        .into()
+    nav_item_button(p, content, 30.0, 7.0, 6.0, active, on_press).into()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -457,18 +432,8 @@ fn user_playlist_row<'a, M: Clone + 'a>(
         .on_press((cb.on_delete_playlist)(pl.id.clone()));
 
         row![
-            tooltip(
-                rename_btn,
-                container(text(t.rename).size(11)).padding([3, 6]),
-                tooltip::Position::Top,
-            )
-            .style(tooltip_container_style(p)),
-            tooltip(
-                delete_btn,
-                container(text(t.delete_playlist).size(11)).padding([3, 6]),
-                tooltip::Position::Top,
-            )
-            .style(tooltip_container_style(p)),
+            app_tooltip(p, rename_btn, t.rename, tooltip::Position::Top),
+            app_tooltip(p, delete_btn, t.delete_playlist, tooltip::Position::Top),
         ]
         .spacing(1)
         .align_y(Alignment::Center)

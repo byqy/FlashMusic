@@ -15,10 +15,10 @@ use iced::{
 use crate::i18n::Texts;
 use crate::models::{Playlist, Track};
 use crate::ui::icons::{icon_svg, IconKind};
-use crate::ui::theme::{
-    auto_hide_scrollable_style, scale_alpha, tooltip_container_style, with_alpha, UiPalette,
+use crate::ui::theme::{scale_alpha, with_alpha, UiPalette};
+use crate::ui::widgets::{
+    app_tooltip, auto_hide_scroll, inline_confirm, nav_item_button, playing_bars,
 };
-use crate::ui::widgets::{inline_confirm, playing_bars};
 use crate::utils::marquee::marquee_metrics;
 use crate::utils::playback::{format_time, is_playback_source_view};
 
@@ -328,16 +328,15 @@ pub fn view<'a, 'b, M: Clone + 'a>(
         }
     };
 
-    scrollable(container(rows).width(Length::Fill).padding(list_pad))
-        .id(song_list_scroll_id())
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .on_scroll(move |vp| on_scroll_fn(vp.absolute_offset().y, vp.bounds().height))
-        .direction(scrollable::Direction::Vertical(
-            scrollable::Scrollbar::new().width(8).scroller_width(8),
-        ))
-        .style(auto_hide_scrollable_style(p, props.scrollbar_visible))
-        .into()
+    auto_hide_scroll(
+        p,
+        container(rows).width(Length::Fill).padding(list_pad),
+        props.scrollbar_visible,
+        8.0,
+    )
+    .id(song_list_scroll_id())
+    .on_scroll(move |vp| on_scroll_fn(vp.absolute_offset().y, vp.bounds().height))
+    .into()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -794,57 +793,33 @@ pub fn view_playlist_menu<'a, M: Clone + 'a>(
                 .wrapping(text::Wrapping::None)
                 .width(Length::Fill),]
             .spacing(6)
-            .align_y(Alignment::Center);
+            .align_y(Alignment::Center)
+            .height(Length::Fill);
 
             if contains {
                 item_row = item_row.push(icon_svg(IconKind::Check, 13.0, p.accent));
             }
 
-            let btn = button(item_row)
-                .width(Length::Fill)
-                .height(26.0)
-                .padding([0, 6])
-                .style(move |_theme: &Theme, status: button::Status| {
-                    let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
-                    button::Style {
-                        background: if h {
-                            Some(Background::Color(p.hover))
-                        } else {
-                            None
-                        },
-                        text_color: if contains { p.accent } else { p.text_primary },
-                        border: Border {
-                            radius: 5.0.into(),
-                            ..Default::default()
-                        },
-                        shadow: Shadow::default(),
-                    }
-                })
-                .on_press((on_toggle)(pl.id.clone(), track_id.to_string()));
+            let btn = nav_item_button(
+                p,
+                item_row,
+                26.0,
+                6.0,
+                5.0,
+                false,
+                (on_toggle)(pl.id.clone(), track_id.to_string()),
+            );
 
             let tip = if contains {
                 t.remove_from_playlist
             } else {
                 t.add_to_playlist
             };
-            list_col = list_col.push(
-                tooltip(
-                    btn,
-                    container(text(tip).size(11)).padding([3, 6]),
-                    tooltip::Position::Right,
-                )
-                .style(tooltip_container_style(p)),
-            );
+            list_col = list_col.push(app_tooltip(p, btn, tip, tooltip::Position::Right));
         }
     }
 
-    let scroll_list = scrollable(list_col)
-        .width(Length::Fill)
-        .height(Length::Shrink)
-        .direction(scrollable::Direction::Vertical(
-            scrollable::Scrollbar::new().width(6).scroller_width(6),
-        ))
-        .style(auto_hide_scrollable_style(p, true));
+    let scroll_list = auto_hide_scroll(p, list_col, true, 6.0).height(Length::Shrink);
 
     let footer: Element<'a, M> = if creating {
         let input = text_input(t.playlist_name, create_name)
@@ -886,7 +861,8 @@ pub fn view_playlist_menu<'a, M: Clone + 'a>(
                 text(t.new_playlist).size(11),
             ]
             .spacing(5)
-            .align_y(Alignment::Center),
+            .align_y(Alignment::Center)
+            .height(Length::Fill),
         )
         .width(Length::Fill)
         .height(26.0)
@@ -997,13 +973,7 @@ fn row_action_btn<'a, M: Clone + 'a>(
     })
     .on_press(on_press);
 
-    tooltip(
-        btn,
-        container(text(tip).size(11)).padding([3, 6]),
-        tooltip::Position::Top,
-    )
-    .style(tooltip_container_style(p))
-    .into()
+    app_tooltip(p, btn, tip, tooltip::Position::Top)
 }
 
 #[allow(clippy::too_many_arguments)]

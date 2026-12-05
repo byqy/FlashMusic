@@ -11,7 +11,8 @@ use iced::{
 
 use crate::i18n::Texts;
 use crate::ui::icons::{icon_svg, IconKind};
-use crate::ui::theme::{font_semibold, tooltip_container_style, with_alpha, UiPalette};
+use crate::ui::theme::{font_semibold, with_alpha, UiPalette};
+use crate::ui::widgets::app_tooltip;
 use crate::utils::playback::{format_time, PlayMode};
 
 /// 迷你播放器视图参数
@@ -228,7 +229,8 @@ pub fn view<'a, M: Clone + 'a>(
     )
     .on_press(cb.on_drag);
 
-    let open_main_btn = tooltip(
+    let open_main_btn = app_tooltip(
+        p,
         button(
             container(icon_svg(IconKind::OpenMain, 13.0, p.text_secondary))
                 .width(22.0)
@@ -254,10 +256,9 @@ pub fn view<'a, M: Clone + 'a>(
             }
         })
         .on_press(cb.on_open_main),
-        container(text(t.open_main).size(11)).padding([3, 6]),
+        t.open_main,
         tooltip::Position::Bottom,
-    )
-    .style(tooltip_container_style(p));
+    );
 
     let header = container(row![drag_title, open_main_btn].align_y(Alignment::Center))
         .width(Length::Fill)

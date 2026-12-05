@@ -186,6 +186,7 @@ fn decode_tray_icon() -> Result<tray_icon::Icon, String> {
 /// 系统托盘管理器（持有 TrayIcon 与三语勾选菜单项）
 pub struct SystemTray {
     _tray: tray_icon::TrayIcon,
+    _menu: tray_icon::menu::Menu,
     item_lyrics: tray_icon::menu::CheckMenuItem,
     item_adjust: tray_icon::menu::CheckMenuItem,
     item_quit: tray_icon::menu::MenuItem,
@@ -214,10 +215,11 @@ impl SystemTray {
         menu.append(&item_adjust).map_err(|e| e.to_string())?;
         menu.append(&item_quit).map_err(|e| e.to_string())?;
 
+        // 不绑定 with_menu，彻底禁止 tray-icon 自动弹出默认右键菜单；
+        // 右键菜单完全由下方 show_tray_context_menu_win32 按工作区夹紧后单次弹出。
         let tray = TrayIconBuilder::new()
             .with_tooltip("FlashMusic")
             .with_icon(icon)
-            .with_menu(Box::new(menu.clone()))
             .with_menu_on_left_click(false)
             .build()
             .map_err(|e| e.to_string())?;
@@ -292,6 +294,7 @@ impl SystemTray {
         Ok((
             Self {
                 _tray: tray,
+                _menu: menu,
                 item_lyrics,
                 item_adjust,
                 item_quit,

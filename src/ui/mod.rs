@@ -1470,9 +1470,15 @@ impl App {
             }
             Message::WindowUnfocused(id) => {
                 if Some(id) == self.mini_window {
-                    // 迷你窗失焦 320ms 后自动关闭释放缓冲
-                    self.mini_unfocus_deadline = Some(Instant::now() + Duration::from_millis(320));
-                    return Task::none();
+                    // 迷你窗失焦后 80ms 快速自动关闭（兼顾防瞬间焦点抖动与点击外部干脆收起）
+                    self.mini_unfocus_deadline = Some(Instant::now() + Duration::from_millis(80));
+                    return Task::perform(
+                        async {
+                            tokio::time::sleep(Duration::from_millis(85)).await;
+                            Instant::now()
+                        },
+                        Message::BackgroundEventsTick,
+                    );
                 }
                 self.dragging_track_id = None;
                 self.drop_target_id = None;

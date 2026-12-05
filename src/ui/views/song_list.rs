@@ -216,7 +216,8 @@ pub struct SongListProps<'a, 'b> {
 pub struct SongListCallbacks<M> {
     pub on_scroll: fn(f32, f32) -> M,
     pub on_row_click: fn(String) -> M,
-    pub on_row_hover: fn(Option<(String, usize)>) -> M,
+    pub on_row_enter: fn(String, usize) -> M,
+    pub on_row_exit: fn(String) -> M,
     pub on_start_drag: fn(String) -> M,
     pub on_play_next: fn(String) -> M,
     pub on_toggle_favorite: fn(String) -> M,
@@ -529,8 +530,8 @@ fn song_row<'a, 'b, M: Clone + 'a>(
     };
 
     mouse_area(wrapped)
-        .on_enter((cb.on_row_hover)(Some((track.id.clone(), row_idx))))
-        .on_exit((cb.on_row_hover)(None))
+        .on_enter((cb.on_row_enter)(track.id.clone(), row_idx))
+        .on_exit((cb.on_row_exit)(track.id.clone()))
         .into()
 }
 

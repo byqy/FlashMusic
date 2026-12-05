@@ -361,8 +361,10 @@ pub enum Message {
     ExpandPlaylistsOverSongs,
     /// 侧栏视图单击（350ms 内双击同一项自动触发起播）
     SidebarViewPressed(Option<String>),
-    /// 侧栏歌单项悬停
-    SidebarPlaylistHovered(Option<String>),
+    /// 侧栏歌单项悬停进入
+    SidebarPlaylistEntered(String),
+    /// 侧栏歌单项悬停离开（按 ID 精准匹配，避免从下往上移动时后触发的 on_exit 覆盖新悬停项）
+    SidebarPlaylistExited(String),
     /// 侧栏开始重命名歌单
     SidebarStartRename(String),
     /// 侧栏重命名输入变更
@@ -389,8 +391,10 @@ pub enum Message {
     SongListScrolled(f32, f32),
     /// 歌曲行点击（350ms 内双击起播）
     SongRowClicked(String),
-    /// 歌曲行悬停进入/离开
-    SongRowHovered(Option<(String, usize)>),
+    /// 歌曲行悬停进入
+    SongRowEntered(String, usize),
+    /// 歌曲行悬停离开（按 ID 精准匹配，避免从下往上移动时后触发的 on_exit 覆盖新悬停行）
+    SongRowExited(String),
     /// 紧凑模式行外悬浮条悬停进入/离开
     CompactFloatHovered(bool),
     /// 六点拖拽手柄按下开始拖拽
@@ -1390,8 +1394,14 @@ impl App {
                 }
                 Task::none()
             }
-            Message::SidebarPlaylistHovered(id) => {
-                self.hovered_playlist_id = id;
+            Message::SidebarPlaylistEntered(id) => {
+                self.hovered_playlist_id = Some(id);
+                Task::none()
+            }
+            Message::SidebarPlaylistExited(id) => {
+                if self.hovered_playlist_id.as_deref() == Some(id.as_str()) {
+                    self.hovered_playlist_id = None;
+                }
                 Task::none()
             }
             Message::SidebarStartRename(id) => {
@@ -1533,20 +1543,25 @@ impl App {
                 }
                 Task::none()
             }
-            Message::SongRowHovered(info) => {
-                if let Some((tid, idx)) = info {
-                    self.compact_float_leave_at = None;
-                    let changed = self
-                        .hovered_track
-                        .as_ref()
-                        .map(|(prev, _)| prev != &tid)
-                        .unwrap_or(true);
-                    self.hovered_track = Some((tid, idx));
-                    if changed {
-                        self.marquee_started_at = Some(Instant::now());
-                    }
-                } else if self.state.main_is_lyrics && self.state.side_content == SideContent::Songs
-                {
+            Message::SongRowEntered(tid, idx) => {
+                self.compact_float_leave_at = None;
+                let changed = self
+                    .hovered_track
+                    .as_ref()
+                    .map(|(prev, _)| prev != &tid)
+                    .unwrap_or(true);
+                self.hovered_track = Some((tid, idx));
+                if changed {
+                    self.marquee_started_at = Some(Instant::now());
+                }
+                Task::none()
+            }
+            Message::SongRowExited(tid) => {
+                // 仅当离开的正是当前悬停行时才处理退出，彻底避免从下往上滑动时的同帧覆盖竞态
+                if self.hovered_track.as_ref().map(|(cur, _)| cur.as_str()) != Some(tid.as_str()) {
+                    return Task::none();
+                }
+                if self.state.main_is_lyrics && self.state.side_content == SideContent::Songs {
                     // 紧凑模式：移出行启动 150ms 延迟，给指针移向行外悬浮条留时间
                     if !self.compact_float_hovered {
                         self.compact_float_leave_at =
@@ -2752,7 +2767,8 @@ impl App {
         song_list::SongListCallbacks {
             on_scroll: Message::SongListScrolled,
             on_row_click: Message::SongRowClicked,
-            on_row_hover: Message::SongRowHovered,
+            on_row_enter: Message::SongRowEntered,
+            on_row_exit: Message::SongRowExited,
             on_start_drag: Message::SongDragStart,
             on_play_next: Message::SongPlayNext,
             on_toggle_favorite: Message::SongToggleFavorite,
@@ -2813,7 +2829,8 @@ impl App {
                 },
                 playlist_sidebar::PlaylistSidebarCallbacks {
                     on_select_view: Message::SidebarViewPressed,
-                    on_hover_playlist: Message::SidebarPlaylistHovered,
+                    on_playlist_enter: Message::SidebarPlaylistEntered,
+                    on_playlist_exit: Message::SidebarPlaylistExited,
                     on_start_rename: Message::SidebarStartRename,
                     on_rename_input: Message::SidebarRenameInput,
                     on_rename_confirm: Message::SidebarConfirmRename,

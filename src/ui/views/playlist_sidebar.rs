@@ -48,7 +48,8 @@ pub struct PlaylistSidebarProps<'a> {
 /// 歌单侧栏消息回调
 pub struct PlaylistSidebarCallbacks<M> {
     pub on_select_view: fn(Option<String>) -> M,
-    pub on_hover_playlist: fn(Option<String>) -> M,
+    pub on_playlist_enter: fn(String) -> M,
+    pub on_playlist_exit: fn(String) -> M,
     pub on_start_rename: fn(String) -> M,
     pub on_rename_input: fn(String) -> M,
     pub on_rename_confirm: M,
@@ -472,8 +473,8 @@ fn user_playlist_row<'a, M: Clone + 'a>(
     });
 
     mouse_area(item_box)
-        .on_enter((cb.on_hover_playlist)(Some(pl.id.clone())))
-        .on_exit((cb.on_hover_playlist)(None))
+        .on_enter((cb.on_playlist_enter)(pl.id.clone()))
+        .on_exit((cb.on_playlist_exit)(pl.id.clone()))
         .into()
 }
 

@@ -1,5 +1,7 @@
 //! 五分组设置中心（常规、默认程序、音乐库、音效 10 段均衡器、语言）
 
+use std::collections::HashSet;
+
 use iced::event;
 use iced::mouse;
 use iced::touch;
@@ -124,6 +126,7 @@ pub struct SettingsViewProps<'a> {
     pub language: &'a str,
     pub plugin_packs: &'a [PluginPack],
     pub plugins_state: &'a PluginsState,
+    pub expanded_plugin_ids: &'a HashSet<String>,
     pub auto_check_updates: bool,
     pub update_status: &'a UpdateUiStatus,
     pub scrollbar_visible: bool,
@@ -169,6 +172,7 @@ pub struct SettingsViewCallbacks<M> {
     pub on_eq_reset_flat: M,
     pub on_set_language: fn(&'static str) -> M,
     pub on_toggle_plugin: fn(String) -> M,
+    pub on_toggle_plugin_expanded: fn(String) -> M,
     pub on_plugin_config_change: fn(String, String, String) -> M,
     pub on_pick_plugin_dir: fn(String, String) -> M,
     pub on_import_plugin_zip: M,
@@ -2615,9 +2619,16 @@ fn view_plugins<'a, M: Clone + 'a>(
             .enabled_ids
             .iter()
             .any(|id| id == &pack.id);
+        let expanded = props.expanded_plugin_ids.contains(&pack.id);
         let pid = pack.id.clone();
 
+        let chevron_kind = if expanded {
+            IconKind::ChevronDown
+        } else {
+            IconKind::ChevronRight
+        };
         let mut title_row = row![
+            icon_svg(chevron_kind, 13.0, p.text_tertiary),
             text(pack.manifest.name.clone())
                 .size(13)
                 .font(font_semibold())
@@ -2653,8 +2664,29 @@ fn view_plugins<'a, M: Clone + 'a>(
             );
         }
 
+        let title_toggle_btn = button(title_row)
+            .width(Length::Fill)
+            .padding([2, 4])
+            .style(move |_theme: &Theme, status: button::Status| {
+                let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: if h {
+                        Some(Background::Color(p.hover))
+                    } else {
+                        None
+                    },
+                    text_color: p.text_primary,
+                    border: Border {
+                        radius: 5.0.into(),
+                        ..Default::default()
+                    },
+                    shadow: Shadow::default(),
+                }
+            })
+            .on_press((cb.on_toggle_plugin_expanded)(pid.clone()));
+
         let header = row![
-            container(title_row).width(Length::Fill),
+            title_toggle_btn,
             text(if enabled {
                 t.plugins_enabled
             } else {
@@ -2688,197 +2720,208 @@ fn view_plugins<'a, M: Clone + 'a>(
 
         let mut card_col = column![header].spacing(8).width(Length::Fill);
 
-        if let Some(ref desc) = pack.manifest.description {
-            if !desc.trim().is_empty() {
-                card_col = card_col.push(text(desc.clone()).size(11).color(p.text_secondary));
+        if expanded {
+            if let Some(ref desc) = pack.manifest.description {
+                if !desc.trim().is_empty() {
+                    card_col = card_col.push(text(desc.clone()).size(11).color(p.text_secondary));
+                }
             }
-        }
 
-        // 显式权限徽章行
-        if !pack.manifest.permissions.is_empty() {
-            let mut perm_row = row![].spacing(5).align_y(Alignment::Center);
-            for &perm in &pack.manifest.permissions {
-                perm_row = perm_row.push(
-                    container(
-                        text(permission_label(t, perm))
-                            .size(10)
-                            .color(p.text_secondary),
-                    )
-                    .padding([2, 7])
-                    .style(move |_theme: &Theme| container::Style {
-                        background: Some(Background::Color(p.bg_primary)),
-                        border: Border {
-                            color: p.border,
-                            width: 1.0,
-                            radius: 4.0.into(),
-                        },
-                        ..Default::default()
-                    }),
-                );
+            // 显式权限徽章行
+            if !pack.manifest.permissions.is_empty() {
+                let mut perm_row = row![].spacing(5).align_y(Alignment::Center);
+                for &perm in &pack.manifest.permissions {
+                    perm_row = perm_row.push(
+                        container(
+                            text(permission_label(t, perm))
+                                .size(10)
+                                .color(p.text_secondary),
+                        )
+                        .padding([2, 7])
+                        .style(move |_theme: &Theme| container::Style {
+                            background: Some(Background::Color(p.bg_primary)),
+                            border: Border {
+                                color: p.border,
+                                width: 1.0,
+                                radius: 4.0.into(),
+                            },
+                            ..Default::default()
+                        }),
+                    );
+                }
+                card_col = card_col.push(perm_row);
             }
-            card_col = card_col.push(perm_row);
-        }
 
-        // 动态配置表单（仅当插件声明了 settings 时渲染）
-        if !pack.manifest.settings.is_empty() {
-            let resolved = resolve_plugin_config(pack, props.plugins_state.configs.get(&pack.id));
-            let mut form_col = column![].spacing(8).width(Length::Fill);
-            for field in &pack.manifest.settings {
-                let current_val = resolved.get(&field.key).cloned().unwrap_or_default();
-                let pid_f = pack.id.clone();
-                let key_f = field.key.clone();
-                let on_cfg = cb.on_plugin_config_change;
+            // 动态配置表单（仅当插件声明了 settings 时渲染）
+            if !pack.manifest.settings.is_empty() {
+                let resolved =
+                    resolve_plugin_config(pack, props.plugins_state.configs.get(&pack.id));
+                let mut form_col = column![].spacing(8).width(Length::Fill);
+                for field in &pack.manifest.settings {
+                    let current_val = resolved.get(&field.key).cloned().unwrap_or_default();
+                    let pid_f = pack.id.clone();
+                    let key_f = field.key.clone();
+                    let on_cfg = cb.on_plugin_config_change;
 
-                let field_widget: Element<'a, M> = match field.field_type.as_str() {
-                    "toggle" => {
-                        let is_on = current_val == "true" || current_val == "1";
-                        let next_val = if is_on { "false" } else { "true" }.to_string();
-                        row![
-                            text(field.label.clone())
-                                .size(12)
-                                .color(p.text_secondary)
-                                .width(Length::Fill),
-                            capsule_switch(p, is_on, on_cfg(pid_f, key_f, next_val)),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center)
-                        .into()
-                    }
-                    "select" => {
-                        let mut opt_row = row![].spacing(6).align_y(Alignment::Center);
-                        for opt in &field.options {
-                            let sel = opt == &current_val;
-                            let opt_clone = opt.clone();
-                            let pid_opt = pid_f.clone();
-                            let key_opt = key_f.clone();
-                            opt_row = opt_row.push(
-                                button(text(opt.clone()).size(11).color(if sel {
-                                    p.accent
-                                } else {
-                                    p.text_secondary
-                                }))
-                                .padding([4, 10])
-                                .style(move |_theme: &Theme, status: button::Status| {
-                                    let h = matches!(
-                                        status,
-                                        button::Status::Hovered | button::Status::Pressed
-                                    );
-                                    button::Style {
-                                        background: Some(Background::Color(if sel {
-                                            p.accent_soft
-                                        } else if h {
-                                            p.hover
-                                        } else {
-                                            p.bg_primary
-                                        })),
-                                        text_color: if sel { p.accent } else { p.text_secondary },
+                    let field_widget: Element<'a, M> = match field.field_type.as_str() {
+                        "toggle" => {
+                            let is_on = current_val == "true" || current_val == "1";
+                            let next_val = if is_on { "false" } else { "true" }.to_string();
+                            row![
+                                text(field.label.clone())
+                                    .size(12)
+                                    .color(p.text_secondary)
+                                    .width(Length::Fill),
+                                capsule_switch(p, is_on, on_cfg(pid_f, key_f, next_val)),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center)
+                            .into()
+                        }
+                        "select" => {
+                            let mut opt_row = row![].spacing(6).align_y(Alignment::Center);
+                            for opt in &field.options {
+                                let sel = opt == &current_val;
+                                let opt_clone = opt.clone();
+                                let pid_opt = pid_f.clone();
+                                let key_opt = key_f.clone();
+                                opt_row = opt_row.push(
+                                    button(text(opt.clone()).size(11).color(if sel {
+                                        p.accent
+                                    } else {
+                                        p.text_secondary
+                                    }))
+                                    .padding([4, 10])
+                                    .style(move |_theme: &Theme, status: button::Status| {
+                                        let h = matches!(
+                                            status,
+                                            button::Status::Hovered | button::Status::Pressed
+                                        );
+                                        button::Style {
+                                            background: Some(Background::Color(if sel {
+                                                p.accent_soft
+                                            } else if h {
+                                                p.hover
+                                            } else {
+                                                p.bg_primary
+                                            })),
+                                            text_color: if sel {
+                                                p.accent
+                                            } else {
+                                                p.text_secondary
+                                            },
+                                            border: Border {
+                                                color: if sel { p.accent } else { p.border },
+                                                width: 1.0,
+                                                radius: 5.0.into(),
+                                            },
+                                            shadow: Shadow::default(),
+                                        }
+                                    })
+                                    .on_press(on_cfg(pid_opt, key_opt, opt_clone)),
+                                );
+                            }
+                            row![
+                                text(field.label.clone())
+                                    .size(12)
+                                    .color(p.text_secondary)
+                                    .width(Length::Fill),
+                                opt_row,
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center)
+                            .into()
+                        }
+                        "dir" => {
+                            let pid_dir = pid_f.clone();
+                            let key_dir = key_f.clone();
+                            let on_pick = cb.on_pick_plugin_dir;
+                            let input = text_input("", &current_val)
+                                .on_input(move |v| on_cfg(pid_f.clone(), key_f.clone(), v))
+                                .size(11)
+                                .padding([5, 8])
+                                .width(Length::Fill)
+                                .style(move |_theme: &Theme, status: text_input::Status| {
+                                    let focused = matches!(status, text_input::Status::Focused);
+                                    text_input::Style {
+                                        background: Background::Color(p.bg_primary),
                                         border: Border {
-                                            color: if sel { p.accent } else { p.border },
+                                            color: if focused { p.accent } else { p.border },
                                             width: 1.0,
                                             radius: 5.0.into(),
                                         },
-                                        shadow: Shadow::default(),
+                                        icon: p.text_tertiary,
+                                        placeholder: p.text_tertiary,
+                                        value: p.text_primary,
+                                        selection: p.accent_soft,
                                     }
-                                })
-                                .on_press(on_cfg(pid_opt, key_opt, opt_clone)),
-                            );
-                        }
-                        row![
-                            text(field.label.clone())
-                                .size(12)
-                                .color(p.text_secondary)
-                                .width(Length::Fill),
-                            opt_row,
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center)
-                        .into()
-                    }
-                    "dir" => {
-                        let pid_dir = pid_f.clone();
-                        let key_dir = key_f.clone();
-                        let on_pick = cb.on_pick_plugin_dir;
-                        let input = text_input("", &current_val)
-                            .on_input(move |v| on_cfg(pid_f.clone(), key_f.clone(), v))
-                            .size(11)
-                            .padding([5, 8])
-                            .width(Length::Fill)
-                            .style(move |_theme: &Theme, status: text_input::Status| {
-                                let focused = matches!(status, text_input::Status::Focused);
-                                text_input::Style {
-                                    background: Background::Color(p.bg_primary),
-                                    border: Border {
-                                        color: if focused { p.accent } else { p.border },
-                                        width: 1.0,
-                                        radius: 5.0.into(),
-                                    },
-                                    icon: p.text_tertiary,
-                                    placeholder: p.text_tertiary,
-                                    value: p.text_primary,
-                                    selection: p.accent_soft,
-                                }
-                            });
-                        column![
-                            text(field.label.clone()).size(11).color(p.text_secondary),
-                            row![
-                                input,
-                                outlined_btn(p, t.plugins_choose_dir, on_pick(pid_dir, key_dir)),
+                                });
+                            column![
+                                text(field.label.clone()).size(11).color(p.text_secondary),
+                                row![
+                                    input,
+                                    outlined_btn(
+                                        p,
+                                        t.plugins_choose_dir,
+                                        on_pick(pid_dir, key_dir)
+                                    ),
+                                ]
+                                .spacing(6)
+                                .align_y(Alignment::Center),
                             ]
-                            .spacing(6)
-                            .align_y(Alignment::Center),
-                        ]
-                        .spacing(4)
-                        .width(Length::Fill)
-                        .into()
-                    }
-                    _ => {
-                        let is_secret = field.field_type == "password";
-                        let input = text_input("", &current_val)
-                            .secure(is_secret)
-                            .on_input(move |v| on_cfg(pid_f.clone(), key_f.clone(), v))
-                            .size(11)
-                            .padding([5, 8])
+                            .spacing(4)
                             .width(Length::Fill)
-                            .style(move |_theme: &Theme, status: text_input::Status| {
-                                let focused = matches!(status, text_input::Status::Focused);
-                                text_input::Style {
-                                    background: Background::Color(p.bg_primary),
-                                    border: Border {
-                                        color: if focused { p.accent } else { p.border },
-                                        width: 1.0,
-                                        radius: 5.0.into(),
-                                    },
-                                    icon: p.text_tertiary,
-                                    placeholder: p.text_tertiary,
-                                    value: p.text_primary,
-                                    selection: p.accent_soft,
-                                }
-                            });
-                        column![
-                            text(field.label.clone()).size(11).color(p.text_secondary),
-                            input,
-                        ]
-                        .spacing(4)
-                        .width(Length::Fill)
-                        .into()
-                    }
-                };
-                form_col = form_col.push(field_widget);
-            }
+                            .into()
+                        }
+                        _ => {
+                            let is_secret = field.field_type == "password";
+                            let input = text_input("", &current_val)
+                                .secure(is_secret)
+                                .on_input(move |v| on_cfg(pid_f.clone(), key_f.clone(), v))
+                                .size(11)
+                                .padding([5, 8])
+                                .width(Length::Fill)
+                                .style(move |_theme: &Theme, status: text_input::Status| {
+                                    let focused = matches!(status, text_input::Status::Focused);
+                                    text_input::Style {
+                                        background: Background::Color(p.bg_primary),
+                                        border: Border {
+                                            color: if focused { p.accent } else { p.border },
+                                            width: 1.0,
+                                            radius: 5.0.into(),
+                                        },
+                                        icon: p.text_tertiary,
+                                        placeholder: p.text_tertiary,
+                                        value: p.text_primary,
+                                        selection: p.accent_soft,
+                                    }
+                                });
+                            column![
+                                text(field.label.clone()).size(11).color(p.text_secondary),
+                                input,
+                            ]
+                            .spacing(4)
+                            .width(Length::Fill)
+                            .into()
+                        }
+                    };
+                    form_col = form_col.push(field_widget);
+                }
 
-            let divider = container(Space::with_height(1.0))
-                .width(Length::Fill)
-                .height(1.0)
-                .style(move |_theme: &Theme| container::Style {
-                    background: Some(Background::Color(p.border)),
-                    ..Default::default()
-                });
-            card_col = card_col.push(divider).push(form_col);
+                let divider = container(Space::with_height(1.0))
+                    .width(Length::Fill)
+                    .height(1.0)
+                    .style(move |_theme: &Theme| container::Style {
+                        background: Some(Background::Color(p.border)),
+                        ..Default::default()
+                    });
+                card_col = card_col.push(divider).push(form_col);
+            }
         }
 
         let card = container(card_col)
             .width(Length::Fill)
-            .padding([12, 14])
+            .padding(if expanded { [12, 14] } else { [9, 14] })
             .style(move |_theme: &Theme| container::Style {
                 background: Some(Background::Color(p.bg_secondary)),
                 border: Border {

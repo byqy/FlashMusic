@@ -603,6 +603,8 @@ pub enum Message {
     SettingsPluginImportFinished(Option<Result<plugins::PluginInstallResult, String>>),
     /// 设置页：卸载指定插件
     SettingsUninstallPlugin(String),
+    /// 设置页：展开/折叠指定插件卡片详情
+    SettingsTogglePluginExpanded(String),
     /// 设置页：重新扫描插件目录
     SettingsRefreshPlugins,
     /// 设置页：切换启动时自动检查更新开关
@@ -787,6 +789,8 @@ pub struct App {
     pub update_download_rx: Option<std::sync::mpsc::Receiver<DownloadEvent>>,
     /// 单实例命名管道接收端（接收双击 `.fmplugin` / 音频文件或再次启动唤起事件）
     pub ipc_rx: Option<tokio::sync::mpsc::UnboundedReceiver<Vec<String>>>,
+    /// 设置页当前已展开的插件 ID 集合（默认全部折叠，只显示标题行）
+    pub expanded_plugin_ids: HashSet<String>,
 }
 
 /// 通用插件模态弹窗运行时状态
@@ -1049,6 +1053,7 @@ impl App {
             update_status: settings_view::UpdateUiStatus::Idle,
             update_download_rx: None,
             ipc_rx: None,
+            expanded_plugin_ids: HashSet::new(),
         };
 
         let (initial_external_files, ipc_rx) = single_instance::take_startup_context();
@@ -3830,6 +3835,7 @@ impl App {
                     Ok(()) => {
                         self.state.plugins.enabled_ids.retain(|id| id != &plugin_id);
                         self.state.plugins.configs.remove(&plugin_id);
+                        self.expanded_plugin_ids.remove(&plugin_id);
                         self.plugin_packs = plugins::scan_plugins();
                         self.sync_appearance_layers();
                         self.refresh_visuals();
@@ -3840,6 +3846,12 @@ impl App {
                     Err(err) => {
                         self.show_toast(err, "error");
                     }
+                }
+                Task::none()
+            }
+            Message::SettingsTogglePluginExpanded(plugin_id) => {
+                if !self.expanded_plugin_ids.remove(&plugin_id) {
+                    self.expanded_plugin_ids.insert(plugin_id);
                 }
                 Task::none()
             }
@@ -5335,6 +5347,7 @@ impl App {
                 language: &self.state.language,
                 plugin_packs: &self.plugin_packs,
                 plugins_state: &self.state.plugins,
+                expanded_plugin_ids: &self.expanded_plugin_ids,
                 auto_check_updates: self.state.auto_check_updates,
                 update_status: &self.update_status,
                 scrollbar_visible: scroll_vis,
@@ -5378,6 +5391,7 @@ impl App {
                 on_eq_reset_flat: Message::SettingsEqResetFlat,
                 on_set_language: Message::SettingsSetLanguage,
                 on_toggle_plugin: Message::SettingsTogglePlugin,
+                on_toggle_plugin_expanded: Message::SettingsTogglePluginExpanded,
                 on_plugin_config_change: Message::SettingsPluginConfigChanged,
                 on_pick_plugin_dir: Message::SettingsPickPluginDir,
                 on_import_plugin_zip: Message::SettingsImportPluginZip,

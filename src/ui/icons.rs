@@ -36,6 +36,7 @@ pub enum IconKind {
     VolumeMute,
     ChevronLeft,
     ChevronRight,
+    ChevronDown,
     BackArrow,
     OpenMain,
     EmptyMusic,
@@ -44,7 +45,7 @@ pub enum IconKind {
 }
 
 impl IconKind {
-    const COUNT: usize = 33;
+    const COUNT: usize = 34;
 
     const fn index(self) -> usize {
         self as usize
@@ -136,6 +137,9 @@ impl IconKind {
             IconKind::ChevronRight => {
                 r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg>"##
             }
+            IconKind::ChevronDown => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>"##
+            }
             IconKind::BackArrow => {
                 r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>"##
             }
@@ -208,6 +212,7 @@ mod tests {
             IconKind::VolumeMute,
             IconKind::ChevronLeft,
             IconKind::ChevronRight,
+            IconKind::ChevronDown,
             IconKind::BackArrow,
             IconKind::OpenMain,
             IconKind::EmptyMusic,

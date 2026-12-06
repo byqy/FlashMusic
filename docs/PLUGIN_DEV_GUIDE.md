@@ -1,0 +1,521 @@
+# FlashMusic 插件开发指南（开发者 & AI 编码助手通用规范）
+
+> **用途**：本文档是 **FlashMusic（`xyz.byqy.flashmusic`）插件协议 `api_version = 1`** 的唯一权威外部开发契约。你可以直接将本文件复制到独立的插件仓库（如 `README` 或 `AGENTS.md` / `docs/`），供人类开发者或 AI 助手对照开发，无需阅读 FlashMusic 宿主源码。
+
+---
+
+## 1. 一分钟速览（核心约定）
+
+- **安装目录**：`%APPDATA%\xyz.byqy.flashmusic\plugins\<plugin-id>\`
+- **插件 ID 规则**：仅允许 ASCII 字母、数字、`-`、`_`，长度 `1..=64`（同时作为目录名与 `plugin.json` 中的 `id`）。
+- **两种插件形态**：
+  1. **纯声明式插件（零代码、零进程）**：省略 `command`，通过 `plugin.json` 中的 `appearance` 静态覆写界面配色与整窗背景。
+  2. **跨语言可执行插件（任意语言）**：配置 `command`（推荐 Rust / Go 编译为独立单文件 `.exe` 免环境分发，或使用 Python / Node.js 等脚本）。宿主按需启动短生命周期子进程，通过 **`stdin` 单行 JSON → `stdout` NDJSON** 通信。
+- **硬性安全与资源红线**：
+  - `stdout` **只能输出合法 JSON 行**（严禁 `print` 调试日志到 `stdout`，日志请写 `stderr` 或插件目录内的日志文件）。
+  - 单次调用累计 `stdout` 上限 **`4 MB`**，超限会被宿主立即强杀。
+  - `lyrics.save` 歌词文本上限 **`2 MB`**，禁止包含空字节 `\0`。
+  - 外观背景图仅允许位于插件自身目录内（严禁 `..` 路径穿越），单文件上限 **`10 MB`**，格式支持 `png / jpg / jpeg / webp / bmp`。
+  - `library.import_file` 仅允许导入位于「插件目录」、「插件 `dir` 类型配置目录」或「宿主监控音乐文件夹」之内的 `mp3 / flac / wav / m4a / ogg` 文件。
+  - **Windows UTF-8 必做**：脚本语言（尤其是 Python）在 Windows 管道模式下默认可能使用系统代码页（GBK），入口处务必强制 `stdin`/`stdout` 使用 UTF-8。
+
+---
+
+## 2. `plugin.json` 清单完整规范
+
+每个插件目录根目录必须包含 `plugin.json`（UTF-8 编码）：
+
+```json
+{
+  "api_version": 1,
+  "id": "my-plugin",
+  "name": "我的插件",
+  "version": "1.0.0",
+  "author": "your-name",
+  "description": "一句话描述插件功能",
+  "permissions": [
+    "ui.modal",
+    "ui.toast",
+    "lyrics.write",
+    "events.playback"
+  ],
+  "command": ["my-plugin.exe"],
+  "timeout_ms": 30000,
+  "slots": [
+    {
+      "id": "open_main",
+      "mount": "titlebar.action",
+      "label": "打开工具",
+      "tooltip": "打开我的插件"
+    },
+    {
+      "id": "download_lyric",
+      "mount": "lyrics.empty",
+      "label": "下载歌词"
+    },
+    {
+      "id": "replace_lyric",
+      "mount": "lyrics.context_menu",
+      "label": "搜索 / 更换歌词"
+    }
+  ],
+  "hooks": [
+    "on_startup",
+    "on_enable",
+    "on_disable",
+    "on_track_change",
+    "on_play_state_change"
+  ],
+  "settings": [
+    {
+      "key": "auto_download",
+      "label": "无歌词时自动下载",
+      "type": "toggle",
+      "default": "true"
+    },
+    {
+      "key": "source",
+      "label": "默认数据源",
+      "type": "select",
+      "options": ["all", "source_a", "source_b"],
+      "default": "all"
+    },
+    {
+      "key": "save_dir",
+      "label": "保存目录",
+      "type": "dir",
+      "default": ""
+    },
+    {
+      "key": "api_key",
+      "label": "凭据（可选）",
+      "type": "password",
+      "default": ""
+    },
+    {
+      "key": "prefix",
+      "label": "自定义前缀",
+      "type": "text",
+      "default": ""
+    }
+  ],
+  "appearance": null
+}
+```
+
+### 2.1 `command` 解析规则
+- 宿主先检查 `<plugin-dir>/<command[0]>` 是否为存在的文件；若存在则直接执行该相对路径可执行文件（例如 `["my-plugin.exe"]`），否则交由系统 `PATH` 查找（例如 `["python", "main.py"]`）。
+- 子进程工作目录固定为 `<plugin-dir>`，Windows 下自动附带 `CREATE_NO_WINDOW`（不会闪现黑框）。
+- `timeout_ms` 合法范围 `1000..=300000`（默认 `30000`）；后台 `hooks` 调用的超时会被宿主额外收紧至 `<= 5000ms`。
+
+### 2.2 `permissions` 权限一览（未声明的指令会被宿主拒绝）
+
+| 权限名 | 允许使用的能力 |
+| --- | --- |
+| `appearance` | 静态 `appearance` 声明，以及运行时 `appearance.apply` / `appearance.reset` |
+| `ui.modal` | `ui.open_modal` / `ui.update_modal` / `ui.close_modal` |
+| `ui.toast` | `ui.toast` 底部轻提示 |
+| `library.import` | `library.import_file`（将本地音频文件导入曲库） |
+| `lyrics.write` | `lyrics.save`（保存 `.lrc` 并实时刷新主歌词与桌面歌词） |
+| `player.control` | `player.play_track` / `player.pause` / `player.toggle` / `player.next` / `player.prev` |
+| `events.playback` | 订阅 `on_track_change`、`on_play_state_change` 钩子 |
+
+### 2.3 `slots` 宿主匿名挂载点一览
+
+| `mount` | 显示位置 | 备注 |
+| --- | --- | --- |
+| `titlebar.action` | 标题栏右侧（设置按钮左侧） | 悬停显示 `tooltip`（缺省为 `label`） |
+| `sidebar.footer` | 歌单侧栏底部（「新建歌单」下方） | 显示 `label` |
+| `track.action` | 歌曲行 hover 操作区统一扩展菜单 | 触发时 `context.target_track` 为被点击歌曲 |
+| `lyrics.empty` | 歌词面板「暂无歌词」提示下方按钮组 | 仅无歌词时可见 |
+| `lyrics.context_menu` | 歌词面板已有歌词时的右键扩展菜单 | 仅已有歌词且右键点击歌词区时弹出 |
+
+### 2.4 `hooks` 生命周期与播放钩子一览
+
+| `hook` | 触发时机 | 并发与防抖规则 |
+| --- | --- | --- |
+| `on_startup` | 软件启动完成时触发一次 | 单插件互斥 |
+| `on_enable` | 用户在设置页开启该插件开关时 | 单插件互斥 |
+| `on_disable` | 用户在设置页关闭该插件开关时 | 会先中止该插件其他进行中的钩子 |
+| `on_track_change` | 当前曲目切换时（需 `events.playback`） | **300ms 尾随防抖**；新切歌到来时若旧进程仍在跑，宿主会**中止旧进程并立即派发新曲目**，防止连切丢事件 |
+| `on_play_state_change` | 播放/暂停状态变更时（需 `events.playback`） | **300ms 尾随防抖**；同上支持中止旧进程替换为最新态 |
+
+---
+
+## 3. 通信协议详解
+
+### 3.1 宿主 → 插件（`stdin` 单行 JSON）
+
+宿主向 `stdin` 写入一行完整 JSON 并立即关闭 `stdin`：
+
+```json
+{
+  "api_version": 1,
+  "event": "slot_click",
+  "payload": {
+    "slot_id": "open_main"
+  },
+  "config": {
+    "auto_download": "true",
+    "source": "all"
+  },
+  "context": {
+    "language": "zh",
+    "is_dark": true,
+    "accent_color": "#8b5cf6",
+    "is_playing": true,
+    "position_secs": 42.5,
+    "has_lyrics": false,
+    "current_track": {
+      "id": "a1b2c3d4e5f60708",
+      "title": "云の泣 - 青玉案",
+      "path": "D:\\Music\\云の泣 - 青玉案.flac",
+      "duration": 248
+    },
+    "target_track": null,
+    "watched_folders": ["D:\\Music"],
+    "lyric_folders": [],
+    "plugin_dir": "C:\\Users\\user\\AppData\\Roaming\\xyz.byqy.flashmusic\\plugins\\my-plugin"
+  }
+}
+```
+
+#### 三种 `event` 的 `payload` 格式
+
+1. **点击挂载点（`event = "slot_click"`）**
+   ```json
+   { "slot_id": "download_lyric" }
+   ```
+2. **弹窗交互（`event = "ui_action"`）**
+   ```json
+   {
+     "modal_id": "lyric-search",
+     "action_id": "apply_lyric",
+     "item_id": "netease:123456",
+     "form": {
+       "source": "all",
+       "query": "青玉案"
+     },
+     "state": { "track_id": "a1b2c3d4e5f60708" }
+   }
+   ```
+   > 提示：弹窗 Schema 中的 `state` 可存任意 JSON，宿主会在下次 `ui_action` 时原样回传，便于无状态短生命周期进程保存上下文（例如发起弹窗时的 `track_id`、分页号、缓存候选数据）。
+3. **后台事件钩子（`event = "hook"`）**
+   ```json
+   { "name": "on_track_change" }
+   ```
+
+### 3.2 插件 → 宿主（`stdout` NDJSON）
+
+- **可选中间进度行**（仅前台 `slot_click` / `ui_action` 实时刷新弹窗进度条与状态文案）：
+  ```json
+  {"progress": 0.45, "message": "正在搜索歌词 (45%)..."}
+  ```
+- **必填最终响应行（成功）**：
+  ```json
+  {"ok": true, "effects": [ ... ]}
+  ```
+- **必填最终响应行（失败）**：
+  ```json
+  {"ok": false, "error": "人类可读的错误提示"}
+  ```
+
+---
+
+## 4. 受控宿主指令（`effects`）全集
+
+`effects` 数组按顺序执行。每条指令必须具备对应权限：
+
+```json
+// 1. 打开通用弹窗（需 ui.modal）
+{ "type": "ui.open_modal", "modal": { /* 见第 5 节 */ } }
+
+// 2. 更新当前已打开的弹窗（需 ui.modal）
+{ "type": "ui.update_modal", "modal": { /* 见第 5 节 */ } }
+
+// 3. 关闭当前弹窗（需 ui.modal）
+{ "type": "ui.close_modal" }
+
+// 4. 底部轻量 Toast，3.5 秒自动消失（需 ui.toast）；level: "info" | "success" | "error"
+{ "type": "ui.toast", "message": "已保存歌词", "level": "success" }
+
+// 5. 动态应用外观覆写（需 appearance）；patch 格式见第 6 节
+{ "type": "appearance.apply", "patch": { ... } }
+
+// 6. 撤销本插件的外观覆写（需 appearance）
+{ "type": "appearance.reset" }
+
+// 7. 导入本地音频文件入库（需 library.import）
+{ "type": "library.import_file", "file_path": "D:\\Music\\song.flac", "auto_play": false }
+
+// 8. 写入 .lrc 歌词并刷新（需 lyrics.write）
+// 强烈建议始终显式传入 track_id（切歌时防串台：只写入目标曲目，仅当其仍为当前曲时才刷新界面）
+{ "type": "lyrics.save", "track_id": "a1b2c3d4e5f60708", "lrc": "[00:00.00]第一句\n[00:05.20]第二句\n" }
+
+// 9~13. 播放控制（需 player.control）
+{ "type": "player.play_track", "track_id": "a1b2c3d4e5f60708" }
+{ "type": "player.pause" }
+{ "type": "player.toggle" }
+{ "type": "player.next" }
+{ "type": "player.prev" }
+```
+
+---
+
+## 5. 通用声明式 UI Schema（`PluginModalSchema`）
+
+宿主自带通用原生弹窗渲染器，自动适配当前深浅色、自定义强调色、系统字体、滚动条与 Windows 中文输入法：
+
+```json
+{
+  "id": "main",
+  "title": "窗口标题",
+  "subtitle": "可选副标题",
+  "width": 520,
+  "height": 420,
+  "state": { "track_id": "a1b2c3d4e5f60708" },
+  "body": [
+    { "type": "text", "content": "小标题", "variant": "title" },
+    { "type": "text", "content": "正文说明", "variant": "body" },
+    { "type": "text", "content": "弱化提示", "variant": "muted" },
+    { "type": "alert", "content": "提示框文案", "level": "info" },
+    { "type": "divider" },
+    {
+      "type": "chips",
+      "key": "source",
+      "value": "all",
+      "action_id": "change_source",
+      "options": [
+        { "value": "all", "label": "全部" },
+        { "value": "netease", "label": "网易云" },
+        { "value": "lrclib", "label": "LRCLIB" }
+      ]
+    },
+    {
+      "type": "search_bar",
+      "key": "query",
+      "placeholder": "输入歌名或歌手...",
+      "value": "青玉案",
+      "button_label": "搜索",
+      "action_id": "do_search"
+    },
+    {
+      "type": "input",
+      "key": "offset",
+      "label": "时间偏移 (ms)",
+      "placeholder": "例如 -500",
+      "value": "0",
+      "secret": false
+    },
+    {
+      "type": "select",
+      "key": "format",
+      "label": "格式",
+      "options": ["lrc", "txt"],
+      "value": "lrc"
+    },
+    {
+      "type": "progress",
+      "value": 0.6,
+      "label": "下载进度 60%"
+    },
+    {
+      "type": "button_row",
+      "buttons": [
+        { "id": "btn_a", "label": "主要按钮", "style": "primary", "disabled": false },
+        { "id": "btn_b", "label": "危险按钮", "style": "danger", "disabled": false }
+      ]
+    },
+    {
+      "type": "list",
+      "empty_text": "暂无匹配结果",
+      "items": [
+        {
+          "id": "cand_1",
+          "title": "青玉案 - 云の泣",
+          "subtitle": "04:08 · 网易云",
+          "badge": "LRC",
+          "action_label": "应用",
+          "action_id": "apply_item",
+          "disabled": false
+        }
+      ]
+    }
+  ],
+  "footer": {
+    "status": "共找到 12 条结果",
+    "status_level": "info",
+    "actions": [
+      { "id": "close", "label": "关闭", "style": "secondary" }
+    ]
+  }
+}
+```
+
+- `width` 自动钳制在 `320..=760`，`height` 自动钳制在 `220..=560`。
+- 点击列表项右侧按钮触发 `ui_action`，其中 `action_id = item.action_id`、`item_id = item.id`。
+- 点击遮罩、右上角叉号或按 `Esc` 会直接关闭弹窗并中止正在运行的子进程。
+
+---
+
+## 6. 零代码静态外观插件规范（`AppearancePatch`）
+
+只需一个 `plugin.json`（+ 可选背景图）即可发布皮肤插件，无需 `command`：
+
+```json
+{
+  "api_version": 1,
+  "id": "aurora-night",
+  "name": "极光夜空",
+  "version": "1.0.0",
+  "author": "your-name",
+  "description": "极光渐变与通透面板",
+  "permissions": ["appearance"],
+  "appearance": {
+    "base": "dark",
+    "accent": "#22d3ee",
+    "background": {
+      "type": "gradient",
+      "from": "#0b1120",
+      "via": "#172554",
+      "to": "#1e1b4b",
+      "angle": 135
+    },
+    "surface": {
+      "panel_opacity": 0.72,
+      "controls_opacity": 0.84,
+      "titlebar_opacity": 0.80
+    },
+    "colors": {
+      "bg_primary": "#0e1525",
+      "bg_secondary": "#131c31",
+      "bg_titlebar": "#0c1220",
+      "bg_controls": "#10182b",
+      "bg_elevated": "#1c2742",
+      "bg_input": "#162038",
+      "text_primary": "#f1f5f9",
+      "text_secondary": "#94a3b8",
+      "text_tertiary": "#64748b",
+      "border": "#ffffff1a",
+      "hover": "#ffffff14"
+    }
+  }
+}
+```
+
+- `background.type` 三选一：
+  - `"solid"`：`{ "type": "solid", "color": "#101420" }`
+  - `"gradient"`：`{ "type": "gradient", "from": "#...", "via": "#...", "to": "#...", "angle": 135 }`
+  - `"image"`：`{ "type": "image", "image": "bg.jpg", "fit": "cover" | "contain" | "fill", "opacity": 0.92, "scrim": "#0d0f18a8" }`
+- `base`（`"dark"` / `"light"`）省略时跟随宿主当前深浅色；`accent` 仅在用户未手动改过自定义主题色时作为默认色生效。
+
+---
+
+## 7. 最小可运行模板
+
+### 7.1 Python 3（零外部依赖，注意 Windows UTF-8 配置）
+
+```python
+#!/usr/bin/env python3
+import json
+import sys
+
+# Windows 管道下强制 UTF-8，防止中文歌名/歌词乱码
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
+
+def emit(obj: dict) -> None:
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def main() -> None:
+    raw = sys.stdin.readline()
+    if not raw.strip():
+        emit({"ok": False, "error": "empty request"})
+        return
+    req = json.loads(raw)
+    event = req.get("event")
+    payload = req.get("payload") or {}
+    context = req.get("context") or {}
+
+    if event == "hook" and payload.get("name") == "on_track_change":
+        if context.get("has_lyrics"):
+            emit({"ok": True, "effects": []})
+            return
+        # 无歌词时执行自动匹配，保存时务必带上 context["current_track"]["id"]
+        emit({"ok": True, "effects": []})
+        return
+
+    emit({"ok": True, "effects": [{"type": "ui.toast", "message": "Hello from plugin!", "level": "info"}]})
+
+
+if __name__ == "__main__":
+    main()
+```
+
+### 7.2 Rust（推荐对外分发：单文件免环境 `.exe`）
+
+```rust
+use serde_json::{json, Value};
+use std::io::{self, BufRead, Write};
+
+fn emit(val: &Value) {
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "{val}");
+    let _ = out.flush();
+}
+
+fn main() {
+    let mut line = String::new();
+    if io::stdin().lock().read_line(&mut line).is_err() || line.trim().is_empty() {
+        emit(&json!({ "ok": false, "error": "empty request" }));
+        return;
+    }
+    let req: Value = match serde_json::from_str(&line) {
+        Ok(v) => v,
+        Err(e) => {
+            emit(&json!({ "ok": false, "error": format!("invalid json: {e}") }));
+            return;
+        }
+    };
+    let _event = req["event"].as_str().unwrap_or("");
+    emit(&json!({
+        "ok": true,
+        "effects": [
+            { "type": "ui.toast", "message": "Hello from Rust plugin!", "level": "success" }
+        ]
+    }));
+}
+```
+
+---
+
+## 8. 本地命令行单测与实机联调
+
+### 8.1 脱离播放器直接命令行调试（PowerShell）
+
+```powershell
+$req = '{"api_version":1,"event":"slot_click","payload":{"slot_id":"open_main"},"config":{},"context":{"language":"zh","is_dark":true,"accent_color":"#8b5cf6","is_playing":false,"position_secs":0,"has_lyrics":false,"current_track":{"id":"1122334455667788","title":"歌手 - 歌名","path":"D:\\Music\\歌手 - 歌名.mp3","duration":240},"target_track":null,"watched_folders":[],"lyric_folders":[],"plugin_dir":"."}}'
+$req | python .\main.py
+```
+
+检查最后一行是否为合法 JSON 且包含 `"ok": true` 或 `"ok": false`。
+
+### 8.2 装入 FlashMusic 实机联调
+1. 打开 FlashMusic → 设置 → **插件** → 点击「打开插件目录」（`%APPDATA%\xyz.byqy.flashmusic\plugins\`）。
+2. 将你的插件文件夹（含 `plugin.json` 与可执行文件/脚本）复制到该目录（开发期也可使用 `mklink /J` 建立目录联接直接指向你的插件源码目录，改代码即生效）。
+3. 回到设置页点击「刷新」，开启该插件开关即可立即测试。
+
+---
+
+## 9. 常见避坑清单（写插件前必查）
+
+1. **切歌防串台**：在 `on_track_change` 或弹窗异步下载歌词时，调用 `lyrics.save` **务必显式传入发起请求时记录的 `track_id`**（不要省略），否则若期间用户切了歌会导致写入错误曲目。
+2. **后台 Hook 超时限制**：`on_track_change` 等后台钩子超时上限为 **5 秒**，网络请求务必设置较短的连接/读取超时（建议 `<= 3.5s`），避免被宿主强杀。
+3. **静默防重复请求**：对于 `on_track_change` 自动下载歌词，建议在插件目录内记录短期失败缓存（如某 `track_id` 24 小时内未匹配到歌词则直接返回空 `effects`），避免纯音乐反复切回时重复联网。
+4. **文件名即标题**：FlashMusic 的 `current_track.title` 恒等于音频文件名去扩展名（不含 ID3 歌手/专辑字段），解析歌名与歌手时请兼容 `歌手 - 歌名`、`歌名 - 歌手`、`歌名` 及 `[FLAC]` / `(Live)` 等常见后缀。
+5. **严禁污染 `stdout`**：第三方库或运行时若向 `stdout` 打印非 JSON 内容会被忽略，但若输出过大可能触发 `4 MB` 上限拦截；调试日志一律输出到 `stderr` 或文件。

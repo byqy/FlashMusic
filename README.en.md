@@ -54,7 +54,7 @@ FlashMusic provides an open, **host-agnostic plugin system** with zero hardcoded
 
 ## Installation
 
-Download the latest NSIS installer `FlashMusic_x.x.x_x64-setup.exe` (~2.5 MB, Windows 10 1809+ / Windows 11 x64, zero runtime dependencies) from Releases and double-click to install per-user without admin privileges.
+Download the latest NSIS installer `FlashMusic_x.x.x_x64-setup.exe` (~3.1 MB, Windows 10 1809+ / Windows 11 x64, zero runtime dependencies) from Releases and double-click to install per-user without admin privileges.
 
 To upgrade, simply install over the existing version without losing data. During uninstallation, checking "Delete application data" will remove playlists, playback progress, and all settings.
 

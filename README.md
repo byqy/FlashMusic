@@ -54,7 +54,7 @@ FlashMusic 内置一套**宿主零业务硬编码**的开放插件系统，未�
 
 ## 安装
 
-从 Releases 下载最新的 NSIS 安装包 `FlashMusic_x.x.x_x64-setup.exe`（约 2.5 MB，支持 Windows 10 1809+ / Windows 11 x64，免外部运行时依赖），双击用户级免提权安装即可。
+从 Releases 下载最新的 NSIS 安装包 `FlashMusic_x.x.x_x64-setup.exe`（约 3.1 MB，支持 Windows 10 1809+ / Windows 11 x64，免外部运行时依赖），双击用户级免提权安装即可。
 
 升级请直接覆盖安装，不会丢失数据；卸载时勾选「同时删除应用数据」会清除歌单、播放进度等全部数据。
 

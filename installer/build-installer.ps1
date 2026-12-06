@@ -4,6 +4,14 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Push-Location $Root
 try {
+    # 从 Cargo.toml 自动解析当前版本号，避免打包脚本与清单版本号脱节
+    $CargoToml = Get-Content (Join-Path $Root "Cargo.toml") -Raw
+    if ($CargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+        throw "无法从 Cargo.toml 解析 version 字段"
+    }
+    $AppVersion = $Matches[1]
+    Write-Host "目标发布版本：v$AppVersion" -ForegroundColor Cyan
+
     Write-Host "[1/3] 运行单元测试..." -ForegroundColor Cyan
     cargo test
     if ($LASTEXITCODE -ne 0) { throw "cargo test 失败" }
@@ -36,10 +44,10 @@ try {
         New-Item -ItemType Directory -Path $DistDir | Out-Null
     }
 
-    & $MakeNsis /INPUTCHARSET UTF8 (Join-Path $Root "installer\flash-music.nsi")
+    & $MakeNsis /INPUTCHARSET UTF8 "/DAPP_VERSION=$AppVersion" (Join-Path $Root "installer\flash-music.nsi")
     if ($LASTEXITCODE -ne 0) { throw "makensis 打包失败" }
 
-    $SetupPath = Join-Path $DistDir "FlashMusic_1.0.0_x64-setup.exe"
+    $SetupPath = Join-Path $DistDir "FlashMusic_${AppVersion}_x64-setup.exe"
     $SetupSizeMB = [Math]::Round((Get-Item $SetupPath).Length / 1MB, 2)
     Write-Host "打包完成：$SetupPath ($SetupSizeMB MB)" -ForegroundColor Green
 }

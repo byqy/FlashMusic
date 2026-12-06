@@ -42,10 +42,29 @@ pub enum IconKind {
     EmptyMusic,
     Plus,
     Plug,
+    Download,
+    Sparkles,
 }
 
 impl IconKind {
-    const COUNT: usize = 34;
+    const COUNT: usize = 36;
+
+    /// 将插件槽位声明的可选 `icon` 名称安全映射到内置矢量图标白名单（未知/缺省回退 `Plug`）
+    pub fn from_slot_name(name: Option<&str>) -> Self {
+        match name.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("download") => Self::Download,
+            Some("search") => Self::Search,
+            Some("music" | "note") => Self::MusicNote,
+            Some("sparkles" | "star") => Self::Sparkles,
+            Some("folder") => Self::OpenFolder,
+            Some("heart") => Self::HeartOutline,
+            Some("bookmark" | "playlist") => Self::Bookmark,
+            Some("settings" | "gear") => Self::SettingsGear,
+            Some("plus" | "add") => Self::Plus,
+            Some("locate") => Self::Locate,
+            _ => Self::Plug,
+        }
+    }
 
     const fn index(self) -> usize {
         self as usize
@@ -155,6 +174,12 @@ impl IconKind {
             IconKind::Plug => {
                 r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg>"##
             }
+            IconKind::Download => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 20h16"/></svg>"##
+            }
+            IconKind::Sparkles => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z"/></svg>"##
+            }
         }
     }
 }
@@ -218,6 +243,8 @@ mod tests {
             IconKind::EmptyMusic,
             IconKind::Plus,
             IconKind::Plug,
+            IconKind::Download,
+            IconKind::Sparkles,
         ];
         assert_eq!(all.len(), IconKind::COUNT);
         for kind in all {

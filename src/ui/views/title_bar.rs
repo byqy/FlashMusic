@@ -364,8 +364,9 @@ pub fn view<'a, M: Clone + 'a>(
             let pid = slot.plugin_id.clone();
             let sid = slot.slot_id.clone();
             let tip_text: &str = slot.tooltip.as_deref().unwrap_or(&slot.label);
+            let icon_kind = IconKind::from_slot_name(slot.icon.as_deref());
             let btn = button(
-                container(icon_svg(IconKind::Plug, 14.0, p.text_secondary))
+                container(icon_svg(icon_kind, 14.0, p.text_secondary))
                     .width(28.0)
                     .height(28.0)
                     .align_x(Alignment::Center)

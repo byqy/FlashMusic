@@ -5,7 +5,10 @@
 
 use std::collections::HashMap;
 
-use iced::widget::{button, column, container, mouse_area, row, stack, text_input, Space};
+use iced::overlay::menu;
+use iced::widget::{
+    button, column, container, mouse_area, opaque, pick_list, row, stack, text_input, Space,
+};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Shadow, Theme};
 
 use crate::i18n::Texts;
@@ -109,7 +112,19 @@ pub fn view_plugin_modal<'a, M: Clone + 'a>(
         body_col = body_col.push(render_ui_node(node, &props, &cb));
     }
 
-    // 若当前处于忙碌态，在底部展示实时进度条与取消按钮
+    let scroll_body = container(touch_scroll(auto_hide_scroll(p, body_col, true, 6.0), true))
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+    let card_w = schema.width.clamp(320.0, 760.0);
+    let card_h = schema.height.clamp(220.0, 560.0);
+
+    let mut card_col = column![header, scroll_body]
+        .spacing(12)
+        .width(card_w)
+        .height(card_h);
+
+    // 若当前处于忙碌态，固定置底展示实时进度条、状态文案与取消按钮（不受列表滚动遮挡）
     if props.busy {
         let label = props.progress_msg.unwrap_or(t.scanning);
         let prog_bar = render_progress_bar(p, props.progress, Some(label));
@@ -130,7 +145,7 @@ pub fn view_plugin_modal<'a, M: Clone + 'a>(
             })
             .on_press(cb.on_cancel_busy.clone());
 
-        body_col = body_col.push(
+        card_col = card_col.push(
             row![container(prog_bar).width(Length::Fill), cancel_btn]
                 .spacing(8)
                 .align_y(Alignment::Center),
@@ -138,20 +153,8 @@ pub fn view_plugin_modal<'a, M: Clone + 'a>(
     }
 
     if let Some(err) = props.error {
-        body_col = body_col.push(render_alert(p, err, Some("error")));
+        card_col = card_col.push(render_alert(p, err, Some("error")));
     }
-
-    let scroll_body = container(touch_scroll(auto_hide_scroll(p, body_col, true, 6.0), true))
-        .width(Length::Fill)
-        .height(Length::Fill);
-
-    let card_w = schema.width.clamp(320.0, 760.0);
-    let card_h = schema.height.clamp(220.0, 560.0);
-
-    let mut card_col = column![header, scroll_body]
-        .spacing(12)
-        .width(card_w)
-        .height(card_h);
 
     // 3. 可选页脚（状态文案 + 动作按钮）
     if let Some(ref footer) = schema.footer {
@@ -200,16 +203,17 @@ pub fn view_plugin_modal<'a, M: Clone + 'a>(
     )
     .on_press(cb.on_close);
 
-    let centered = container(card)
+    let centered = container(opaque(card))
         .width(Length::Fill)
         .height(Length::Fill)
         .align_x(Alignment::Center)
         .align_y(Alignment::Center);
 
-    stack![backdrop, centered]
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+    opaque(
+        stack![backdrop, centered]
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
 }
 
 fn render_ui_node<'a, M: Clone + 'a>(
@@ -399,54 +403,67 @@ fn render_ui_node<'a, M: Clone + 'a>(
             options,
             value,
         } => {
-            let cur = props.form.get(key).map(String::as_str).unwrap_or(value);
-            let mut opt_row = row![].spacing(6).align_y(Alignment::Center);
-            for opt in options {
-                let sel = opt == cur;
-                let k = key.clone();
-                let v = opt.clone();
-                opt_row = opt_row.push(
-                    button(text(opt.clone()).size(11).color(if sel {
-                        p.accent
-                    } else {
-                        p.text_secondary
-                    }))
-                    .padding([4, 10])
-                    .style(move |_theme: &Theme, status: button::Status| {
-                        let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
-                        button::Style {
-                            background: Some(Background::Color(if sel {
-                                p.accent_soft
-                            } else if h {
-                                p.hover
-                            } else {
-                                p.bg_secondary
-                            })),
-                            text_color: if sel { p.accent } else { p.text_secondary },
-                            border: Border {
-                                color: if sel { p.accent } else { p.border },
-                                width: 1.0,
-                                radius: 5.0.into(),
-                            },
-                            shadow: Shadow::default(),
-                        }
-                    })
-                    .on_press((cb.on_input)(k, v)),
-                );
-            }
+            let cur = props
+                .form
+                .get(key)
+                .map(String::as_str)
+                .unwrap_or(value)
+                .to_string();
+            let selected = if options.iter().any(|o| o == &cur) {
+                Some(cur)
+            } else {
+                options.first().cloned()
+            };
+            let k = key.clone();
+            let on_input = cb.on_input;
+            let dropdown = pick_list(options.clone(), selected, move |v| (on_input)(k.clone(), v))
+                .text_size(11.0)
+                .padding([5, 10])
+                .style(move |_theme: &Theme, status: pick_list::Status| {
+                    let active = matches!(
+                        status,
+                        pick_list::Status::Hovered | pick_list::Status::Opened
+                    );
+                    pick_list::Style {
+                        text_color: p.text_primary,
+                        placeholder_color: p.text_tertiary,
+                        handle_color: p.text_secondary,
+                        background: Background::Color(if active {
+                            p.hover
+                        } else {
+                            p.bg_secondary
+                        }),
+                        border: Border {
+                            color: if active { p.accent } else { p.border },
+                            width: 1.0,
+                            radius: 6.0.into(),
+                        },
+                    }
+                })
+                .menu_style(move |_theme: &Theme| menu::Style {
+                    text_color: p.text_primary,
+                    background: Background::Color(p.bg_elevated),
+                    border: Border {
+                        color: p.border_strong,
+                        width: 1.0,
+                        radius: 6.0.into(),
+                    },
+                    selected_text_color: p.accent,
+                    selected_background: Background::Color(p.accent_soft),
+                });
             if let Some(ref lbl) = label {
                 row![
                     text(lbl.clone())
                         .size(12)
                         .color(p.text_secondary)
                         .width(Length::Fill),
-                    opt_row,
+                    dropdown,
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center)
                 .into()
             } else {
-                opt_row.into()
+                dropdown.into()
             }
         }
         UiNode::ButtonRow { buttons } => {

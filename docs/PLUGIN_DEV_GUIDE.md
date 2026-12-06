@@ -66,7 +66,8 @@
       "id": "open_main",
       "mount": "titlebar.action",
       "label": "打开工具",
-      "tooltip": "打开我的插件"
+      "tooltip": "打开我的插件",
+      "icon": "download"
     },
     {
       "id": "download_lyric",
@@ -144,7 +145,7 @@
 
 | `mount` | 显示位置 | 备注 |
 | --- | --- | --- |
-| `titlebar.action` | 标题栏右侧（设置按钮左侧） | 悬停显示 `tooltip`（缺省为 `label`） |
+| `titlebar.action` | 标题栏右侧（设置按钮左侧） | 悬停显示 `tooltip`（缺省为 `label`）；支持可选 `icon` 字段指定内置图标：`plug`（默认）、`download`、`search`、`music`/`note`、`sparkles`/`star`、`folder`、`heart`、`bookmark`/`playlist`、`settings`/`gear`、`plus`/`add`、`locate` |
 | `sidebar.footer` | 歌单侧栏底部（「新建歌单」下方） | 显示 `label` |
 | `track.action` | 歌曲行 hover 操作区统一扩展菜单 | 触发时 `context.target_track` 为被点击歌曲 |
 | `lyrics.empty` | 歌词面板「暂无歌词」提示下方按钮组 | 仅无歌词时可见 |
@@ -334,6 +335,7 @@
       "options": ["lrc", "txt"],
       "value": "lrc"
     },
+    // 注：select 渲染为折叠式下拉选框（适合选项较多时节省空间）；少量快捷选项请用 chips。
     {
       "type": "progress",
       "value": 0.6,

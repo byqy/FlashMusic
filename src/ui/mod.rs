@@ -791,6 +791,8 @@ pub struct App {
     pub ipc_rx: Option<tokio::sync::mpsc::UnboundedReceiver<Vec<String>>>,
     /// 设置页当前已展开的插件 ID 集合（默认全部折叠，只显示标题行）
     pub expanded_plugin_ids: HashSet<String>,
+    /// 插件卸载二次确认倒计时（plugin_id, 截止时间，4 秒内二次点击才执行卸载）
+    pub uninstall_confirm: Option<(String, Instant)>,
 }
 
 /// 通用插件模态弹窗运行时状态
@@ -1054,6 +1056,7 @@ impl App {
             update_download_rx: None,
             ipc_rx: None,
             expanded_plugin_ids: HashSet::new(),
+            uninstall_confirm: None,
         };
 
         let (initial_external_files, ipc_rx) = single_instance::take_startup_context();
@@ -3809,6 +3812,17 @@ impl App {
             }
             Message::SettingsPluginImportFinished(None) => Task::none(),
             Message::SettingsUninstallPlugin(plugin_id) => {
+                let now = Instant::now();
+                let is_armed = self
+                    .uninstall_confirm
+                    .as_ref()
+                    .is_some_and(|(id, deadline)| id == &plugin_id && now < *deadline);
+                if !is_armed {
+                    self.uninstall_confirm = Some((plugin_id, now + Duration::from_secs(4)));
+                    return Task::none();
+                }
+                self.uninstall_confirm = None;
+
                 let display_name = self
                     .plugin_packs
                     .iter()
@@ -4446,6 +4460,15 @@ impl App {
                         }
                     }
                 }
+                // 清理过期的插件卸载二次确认状态
+                if self
+                    .uninstall_confirm
+                    .as_ref()
+                    .is_some_and(|(_, deadline)| Instant::now() >= *deadline)
+                {
+                    self.uninstall_confirm = None;
+                }
+
                 // 消费单实例 IPC 事件（双击 .fmplugin / 音频文件或重复启动唤起主窗）
                 let mut ipc_batches = Vec::new();
                 if let Some(rx) = &mut self.ipc_rx {
@@ -5313,6 +5336,11 @@ impl App {
             .map(|deadline| Instant::now() < deadline)
             .unwrap_or(false);
 
+        let uninstall_confirm_plugin_id = self
+            .uninstall_confirm
+            .as_ref()
+            .filter(|(_, deadline)| Instant::now() < *deadline)
+            .map(|(id, _)| id.as_str());
         settings_view::view(
             settings_view::SettingsViewProps {
                 palette: self.palette,
@@ -5348,6 +5376,7 @@ impl App {
                 plugin_packs: &self.plugin_packs,
                 plugins_state: &self.state.plugins,
                 expanded_plugin_ids: &self.expanded_plugin_ids,
+                uninstall_confirm_plugin_id,
                 auto_check_updates: self.state.auto_check_updates,
                 update_status: &self.update_status,
                 scrollbar_visible: scroll_vis,

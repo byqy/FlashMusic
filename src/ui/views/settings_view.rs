@@ -127,6 +127,7 @@ pub struct SettingsViewProps<'a> {
     pub plugin_packs: &'a [PluginPack],
     pub plugins_state: &'a PluginsState,
     pub expanded_plugin_ids: &'a HashSet<String>,
+    pub uninstall_confirm_plugin_id: Option<&'a str>,
     pub auto_check_updates: bool,
     pub update_status: &'a UpdateUiStatus,
     pub scrollbar_visible: bool,
@@ -2620,6 +2621,7 @@ fn view_plugins<'a, M: Clone + 'a>(
             .iter()
             .any(|id| id == &pack.id);
         let expanded = props.expanded_plugin_ids.contains(&pack.id);
+        let uninstall_armed = props.uninstall_confirm_plugin_id == Some(pack.id.as_str());
         let pid = pack.id.clone();
 
         let chevron_kind = if expanded {
@@ -2695,25 +2697,49 @@ fn view_plugins<'a, M: Clone + 'a>(
             .size(11)
             .color(if enabled { p.accent } else { p.text_tertiary }),
             capsule_switch(p, enabled, (cb.on_toggle_plugin)(pid.clone())),
-            button(text(t.plugins_uninstall).size(11))
-                .padding([3, 7])
-                .style(move |_theme: &Theme, status: button::Status| {
-                    let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
-                    button::Style {
-                        background: if h {
-                            Some(Background::Color(with_alpha(p.danger, 0.14)))
-                        } else {
-                            None
-                        },
-                        text_color: if h { p.danger } else { p.text_tertiary },
-                        border: Border {
-                            radius: 4.0.into(),
-                            ..Default::default()
-                        },
-                        shadow: Shadow::default(),
-                    }
+            button(
+                text(if uninstall_armed {
+                    t.plugins_uninstall_confirm
+                } else {
+                    t.plugins_uninstall
                 })
-                .on_press((cb.on_uninstall_plugin)(pid.clone())),
+                .size(11)
+                .color(if uninstall_armed {
+                    Color::WHITE
+                } else {
+                    p.text_tertiary
+                }),
+            )
+            .padding([3, 8])
+            .style(move |_theme: &Theme, status: button::Status| {
+                let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: if uninstall_armed {
+                        Some(Background::Color(if h {
+                            with_alpha(p.danger, 0.85)
+                        } else {
+                            p.danger
+                        }))
+                    } else if h {
+                        Some(Background::Color(with_alpha(p.danger, 0.14)))
+                    } else {
+                        None
+                    },
+                    text_color: if uninstall_armed {
+                        Color::WHITE
+                    } else if h {
+                        p.danger
+                    } else {
+                        p.text_tertiary
+                    },
+                    border: Border {
+                        radius: 4.0.into(),
+                        ..Default::default()
+                    },
+                    shadow: Shadow::default(),
+                }
+            })
+            .on_press((cb.on_uninstall_plugin)(pid.clone())),
         ]
         .spacing(8)
         .align_y(Alignment::Center);

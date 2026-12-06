@@ -9,12 +9,13 @@ use flash_music::ui::App;
 use flash_music::win;
 
 pub fn main() -> iced::Result {
-    // 1. 单实例互斥锁检查：若已有实例运行，则将外部打开的音频路径转发给主实例后退出
+    // 1. 单实例互斥锁检查：若已有实例运行，则将外部打开的音频或 .fmplugin 路径转发给主实例后退出
     let args: Vec<String> = std::env::args().collect();
-    let (_instance_guard, _ipc_rx) = match single_instance::acquire_or_forward(&args) {
+    let (_instance_guard, ipc_rx) = match single_instance::acquire_or_forward(&args) {
         InstanceAcquireResult::Primary { guard, rx } => (guard, rx),
         InstanceAcquireResult::SecondaryForwarded => return Ok(()),
     };
+    single_instance::set_startup_context(single_instance::openable_paths_from_args(&args), ipc_rx);
 
     // 2. 主线程初始化 COM STA（供 ITaskbarList3 与 rfd 原生对话框复用）
     win::init_com_sta();

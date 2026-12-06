@@ -12,6 +12,7 @@ Unicode True
 !endif
 !define APP_ID "xyz.byqy.flashmusic"
 !define APP_PROGID "xyz.byqy.flashmusic.audio"
+!define APP_PLUGIN_PROGID "xyz.byqy.flashmusic.plugin"
 !define APP_CAP_KEY "Software\Classes\xyz.byqy.flashmusic.Capabilities"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}"
 !define EXE_NAME "flash-music.exe"
@@ -109,6 +110,13 @@ Section "Install"
   WriteRegStr HKCU "Software\Classes\${APP_PROGID}\DefaultIcon" "" "$INSTDIR\${EXE_NAME},0"
   WriteRegStr HKCU "Software\Classes\${APP_PROGID}\shell\open\command" "" '"$INSTDIR\${EXE_NAME}" "%1"'
 
+  ; 注册插件包 ProgID（xyz.byqy.flashmusic.plugin）与 .fmplugin 双击打开关联
+  WriteRegStr HKCU "Software\Classes\${APP_PLUGIN_PROGID}" "" "FlashMusic Plugin Package"
+  WriteRegStr HKCU "Software\Classes\${APP_PLUGIN_PROGID}\DefaultIcon" "" "$INSTDIR\${EXE_NAME},0"
+  WriteRegStr HKCU "Software\Classes\${APP_PLUGIN_PROGID}\shell\open\command" "" '"$INSTDIR\${EXE_NAME}" "%1"'
+  WriteRegStr HKCU "Software\Classes\.fmplugin" "" "${APP_PLUGIN_PROGID}"
+  WriteRegStr HKCU "Software\Classes\.fmplugin\OpenWithProgids" "${APP_PLUGIN_PROGID}" ""
+
   ; 注册 Windows 默认应用 Capabilities 与 RegisteredApplications（严禁写 UserChoice）
   WriteRegStr HKCU "${APP_CAP_KEY}" "ApplicationName" "${APP_NAME}"
   WriteRegStr HKCU "${APP_CAP_KEY}" "ApplicationDescription" "FlashMusic local music player"
@@ -160,6 +168,8 @@ Section "Uninstall"
   ; 清理所有 xyz.byqy.flashmusic 注册表项
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
   DeleteRegKey HKCU "Software\Classes\${APP_PROGID}"
+  DeleteRegKey HKCU "Software\Classes\${APP_PLUGIN_PROGID}"
+  DeleteRegKey HKCU "Software\Classes\.fmplugin"
   DeleteRegKey HKCU "${APP_CAP_KEY}"
   DeleteRegValue HKCU "Software\RegisteredApplications" "${APP_ID}"
   DeleteRegValue HKCU "Software\Classes\.mp3\OpenWithProgids" "${APP_PROGID}"

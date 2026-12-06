@@ -1,8 +1,37 @@
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use tokio::sync::mpsc;
 
 /// 支持的音频扩展名（与扫描器和默认应用检测保持一致）
 pub const AUDIO_EXTENSIONS: [&str; 5] = ["mp3", "flac", "wav", "m4a", "ogg"];
+
+/// 支持的插件包扩展名
+pub const PLUGIN_EXTENSION: &str = "fmplugin";
+
+type StartupContext = (Vec<String>, Option<mpsc::UnboundedReceiver<Vec<String>>>);
+static STARTUP_CONTEXT: OnceLock<Mutex<Option<StartupContext>>> = OnceLock::new();
+
+/// 保存主进程启动时传入的外部文件参数与单实例 IPC 接收端，供 `App::new` 一次性接管
+pub fn set_startup_context(
+    initial_files: Vec<String>,
+    ipc_rx: mpsc::UnboundedReceiver<Vec<String>>,
+) {
+    let lock = STARTUP_CONTEXT.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((initial_files, Some(ipc_rx)));
+    }
+}
+
+/// 取出启动时的外部文件参数与单实例 IPC 接收端
+pub fn take_startup_context() -> StartupContext {
+    let Some(lock) = STARTUP_CONTEXT.get() else {
+        return (Vec::new(), None);
+    };
+    lock.lock()
+        .ok()
+        .and_then(|mut g| g.take())
+        .unwrap_or_else(|| (Vec::new(), None))
+}
 
 /// 单实例互斥量名与命名管道路径（严格使用新包名 xyz.byqy.flashmusic）
 const MUTEX_NAME: &str = "Local\\xyz.byqy.flashmusic.instance";
@@ -16,12 +45,29 @@ pub fn is_audio_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// 判断路径扩展名是否为 `.fmplugin` 插件包（大小写不敏感）
+pub fn is_plugin_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(PLUGIN_EXTENSION))
+}
+
 /// 从命令行参数中筛选真实存在的受支持音频文件；args[0] 是 exe 路径，必须跳过
 pub fn audio_paths_from_args(args: &[String]) -> Vec<String> {
     args.iter()
         .skip(1)
         .map(PathBuf::from)
         .filter(|path| path.is_file() && is_audio_file(path))
+        .map(|path| path.to_string_lossy().to_string())
+        .collect()
+}
+
+/// 从命令行参数中筛选所有可由 FlashMusic 打开的外部文件（受支持音频 + `.fmplugin` 插件包）
+pub fn openable_paths_from_args(args: &[String]) -> Vec<String> {
+    args.iter()
+        .skip(1)
+        .map(PathBuf::from)
+        .filter(|path| path.is_file() && (is_audio_file(path) || is_plugin_file(path)))
         .map(|path| path.to_string_lossy().to_string())
         .collect()
 }
@@ -88,7 +134,7 @@ pub fn acquire_or_forward(args: &[String]) -> InstanceAcquireResult {
         unsafe {
             let _ = windows::Win32::Foundation::CloseHandle(handle);
         }
-        let files = audio_paths_from_args(args);
+        let files = openable_paths_from_args(args);
         forward_to_primary(&files);
         return InstanceAcquireResult::SecondaryForwarded;
     }
@@ -227,6 +273,30 @@ mod tests {
             vec![
                 mp3.to_string_lossy().to_string(),
                 flac.to_string_lossy().to_string(),
+            ]
+        );
+
+        let plugin = dir.join("demo.fmplugin");
+        let plugin_upper = dir.join("theme.FMPLUGIN");
+        let plain_zip = dir.join("archive.zip");
+        fs::write(&plugin, b"fake").unwrap();
+        fs::write(&plugin_upper, b"fake").unwrap();
+        fs::write(&plain_zip, b"fake").unwrap();
+
+        let open_args = vec![
+            "flash-music.exe".to_string(),
+            mp3.to_string_lossy().to_string(),
+            plugin.to_string_lossy().to_string(),
+            plugin_upper.to_string_lossy().to_string(),
+            plain_zip.to_string_lossy().to_string(),
+            txt.to_string_lossy().to_string(),
+        ];
+        assert_eq!(
+            openable_paths_from_args(&open_args),
+            vec![
+                mp3.to_string_lossy().to_string(),
+                plugin.to_string_lossy().to_string(),
+                plugin_upper.to_string_lossy().to_string(),
             ]
         );
 

@@ -34,6 +34,7 @@ use crate::services::plugins::{
     PluginTrackContext, SlotMount, UiNode, PLUGIN_API_VERSION,
 };
 use crate::services::scanner;
+use crate::services::single_instance;
 use crate::services::updater::{self, DownloadEvent, UpdateCheckOutcome};
 use crate::state::{PlayerState, SideContent};
 use crate::storage;
@@ -617,6 +618,8 @@ pub enum Message {
     SettingsStartUpdateDownload,
     /// 设置页：浏览器打开 Release 更新日志页
     SettingsOpenReleaseNotes,
+    /// 双击外部 `.fmplugin` 文件自动安装完成回调
+    ExternalPluginsInstallFinished(Vec<Result<plugins::PluginInstallResult, String>>),
     /// 点击匿名槽位按钮（plugin_id, slot_id）
     PluginSlotClicked(String, String),
     /// 点击歌曲行扩展菜单中的插件动作（plugin_id, slot_id, track_id）
@@ -782,6 +785,8 @@ pub struct App {
     pub update_status: settings_view::UpdateUiStatus,
     /// 应用内安装包下载流式事件接收端
     pub update_download_rx: Option<std::sync::mpsc::Receiver<DownloadEvent>>,
+    /// 单实例命名管道接收端（接收双击 `.fmplugin` / 音频文件或再次启动唤起事件）
+    pub ipc_rx: Option<tokio::sync::mpsc::UnboundedReceiver<Vec<String>>>,
 }
 
 /// 通用插件模态弹窗运行时状态
@@ -1043,7 +1048,11 @@ impl App {
             startup_hooks_dispatched: false,
             update_status: settings_view::UpdateUiStatus::Idle,
             update_download_rx: None,
+            ipc_rx: None,
         };
+
+        let (initial_external_files, ipc_rx) = single_instance::take_startup_context();
+        app.ipc_rx = ipc_rx;
 
         // 启动时恢复当前曲歌词并同步初始桌面歌词快照（避免暂停态启动时桌面歌词长期停在 "FlashMusic"）
         if let Some(path) = app.state.current_path.clone() {
@@ -1052,9 +1061,12 @@ impl App {
         app.push_desktop_lyrics_snapshot();
 
         app.refresh_mounted_slots();
-        let open_msg_task = open_task.map(Message::MainWindowOpened);
-        let init_task = if app.state.auto_check_updates {
-            let silent_update_task = Task::perform(
+        let mut init_tasks = vec![open_task.map(Message::MainWindowOpened)];
+        if !initial_external_files.is_empty() {
+            init_tasks.push(app.handle_external_paths(initial_external_files));
+        }
+        if app.state.auto_check_updates {
+            init_tasks.push(Task::perform(
                 async move {
                     tokio::task::spawn_blocking(updater::check_for_updates)
                         .await
@@ -1064,12 +1076,79 @@ impl App {
                     silent: true,
                     result,
                 },
+            ));
+        }
+        (app, Task::batch(init_tasks))
+    }
+
+    /// 处理通过命令行或单实例 IPC 传入的外部文件路径（支持 `.fmplugin` 自动安装与音频播放）
+    fn handle_external_paths(&mut self, paths: Vec<String>) -> Task<Message> {
+        let mut plugin_paths = Vec::new();
+        let mut audio_paths = Vec::new();
+        for p in paths {
+            let pb = PathBuf::from(&p);
+            if !pb.is_file() {
+                continue;
+            }
+            if single_instance::is_plugin_file(&pb) {
+                plugin_paths.push(pb);
+            } else if single_instance::is_audio_file(&pb) {
+                audio_paths.push(pb);
+            }
+        }
+
+        // 外部打开音频文件：若曲库不存在则自动加入并显式起播第一首
+        if !audio_paths.is_empty() {
+            let mut first_index: Option<usize> = None;
+            let mut added_any = false;
+            for pb in audio_paths {
+                let path_str = pb.to_string_lossy().to_string();
+                let idx = if let Some(existing) = self
+                    .state
+                    .tracks
+                    .iter()
+                    .position(|t| t.path.eq_ignore_ascii_case(&path_str))
+                {
+                    existing
+                } else {
+                    let track = scanner::track_from_path(&pb);
+                    self.state.tracks.push(track);
+                    added_any = true;
+                    self.state.tracks.len() - 1
+                };
+                if first_index.is_none() {
+                    first_index = Some(idx);
+                }
+            }
+            if added_any {
+                let _ = storage::save_state(&self.state.to_persisted());
+            }
+            if let Some(idx) = first_index {
+                self.state.playing_from_playlist_id = None;
+                self.state.next_up_id = None;
+                self.state.next_up_view_id = None;
+                self.play_track_at(idx, true, false);
+            }
+        }
+
+        // 双击 `.fmplugin` 插件包：后台校验解压安装
+        if !plugin_paths.is_empty() {
+            return Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        plugin_paths
+                            .into_iter()
+                            .map(|path| plugins::install_plugin_from_zip(&path))
+                            .collect::<Vec<_>>()
+                    })
+                    .await
+                    .unwrap_or_else(|e| vec![Err(format!("安装任务异常中断: {e}"))])
+                },
+                Message::ExternalPluginsInstallFinished,
             );
-            Task::batch([open_msg_task, silent_update_task])
-        } else {
-            open_msg_task
-        };
-        (app, init_task)
+        }
+
+        Task::none()
     }
 
     /// 当前栈顶外观覆写层
@@ -3860,6 +3939,41 @@ impl App {
                 updater::open_url_in_browser(url);
                 Task::none()
             }
+            Message::ExternalPluginsInstallFinished(results) => {
+                let mut any_ok = false;
+                let mut last_ok_msg: Option<String> = None;
+                let mut last_err: Option<String> = None;
+                for res in results {
+                    match res {
+                        Ok(info) => {
+                            any_ok = true;
+                            let msg = if info.upgraded {
+                                self.texts.plugin_upgraded(&info.plugin_name)
+                            } else {
+                                self.texts.plugin_installed(&info.plugin_name)
+                            };
+                            last_ok_msg = Some(msg);
+                        }
+                        Err(err) => {
+                            last_err = Some(err);
+                        }
+                    }
+                }
+                if any_ok {
+                    self.plugin_packs = plugins::scan_plugins();
+                    self.sync_appearance_layers();
+                    self.refresh_visuals();
+                    self.push_desktop_lyrics_snapshot();
+                    self.show_settings = true;
+                    self.settings_tab = SettingsTab::Plugins;
+                }
+                if let Some(err) = last_err {
+                    self.show_toast(err, "error");
+                } else if let Some(msg) = last_ok_msg {
+                    self.show_toast(msg, "info");
+                }
+                Task::none()
+            }
             Message::PluginSlotClicked(plugin_id, slot_id) => {
                 self.track_slot_menu = None;
                 self.lyrics_ctx_menu = None;
@@ -4320,6 +4434,20 @@ impl App {
                         }
                     }
                 }
+                // 消费单实例 IPC 事件（双击 .fmplugin / 音频文件或重复启动唤起主窗）
+                let mut ipc_batches = Vec::new();
+                if let Some(rx) = &mut self.ipc_rx {
+                    while let Ok(files) = rx.try_recv() {
+                        ipc_batches.push(files);
+                    }
+                }
+                for files in ipc_batches {
+                    tasks.push(self.open_or_focus_main_window());
+                    if !files.is_empty() {
+                        tasks.push(self.handle_external_paths(files));
+                    }
+                }
+
                 // 消费应用内安装包下载流式事件
                 let mut dl_events = Vec::new();
                 let mut dl_disconnected = false;

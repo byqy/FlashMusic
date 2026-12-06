@@ -35,6 +35,8 @@ encoding_rs = "0.8"
 # 序列化与持久化
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# 插件压缩包（.zip / .fmplugin）解压安装（仅启用 deflate，复用已有 flate2/crc32fast）
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 # 系统托盘、菜单与原生文件夹/对话框
 tray-icon = "0.25"

@@ -147,6 +147,8 @@ pub struct SettingsViewCallbacks<M> {
     pub on_toggle_plugin: fn(String) -> M,
     pub on_plugin_config_change: fn(String, String, String) -> M,
     pub on_pick_plugin_dir: fn(String, String) -> M,
+    pub on_import_plugin_zip: M,
+    pub on_uninstall_plugin: fn(String) -> M,
     pub on_open_plugins_dir: M,
     pub on_refresh_plugins: M,
     pub on_scroll: M,
@@ -2326,6 +2328,21 @@ fn view_plugins<'a, M: Clone + 'a>(
         ]
         .spacing(3)
         .width(Length::Fill),
+        button(text(t.plugins_import).size(12).color(Color::WHITE))
+            .padding([6, 12])
+            .style(move |_theme: &Theme, status: button::Status| {
+                let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: Some(Background::Color(if h { p.brand_from } else { p.accent })),
+                    text_color: Color::WHITE,
+                    border: Border {
+                        radius: 6.0.into(),
+                        ..Default::default()
+                    },
+                    shadow: Shadow::default(),
+                }
+            })
+            .on_press(cb.on_import_plugin_zip.clone()),
         outlined_btn(p, t.plugins_open_dir, cb.on_open_plugins_dir.clone()),
         outlined_btn(p, t.plugins_refresh, cb.on_refresh_plugins.clone()),
     ]
@@ -2405,6 +2422,25 @@ fn view_plugins<'a, M: Clone + 'a>(
             .size(11)
             .color(if enabled { p.accent } else { p.text_tertiary }),
             capsule_switch(p, enabled, (cb.on_toggle_plugin)(pid.clone())),
+            button(text(t.plugins_uninstall).size(11))
+                .padding([3, 7])
+                .style(move |_theme: &Theme, status: button::Status| {
+                    let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                    button::Style {
+                        background: if h {
+                            Some(Background::Color(with_alpha(p.danger, 0.14)))
+                        } else {
+                            None
+                        },
+                        text_color: if h { p.danger } else { p.text_tertiary },
+                        border: Border {
+                            radius: 4.0.into(),
+                            ..Default::default()
+                        },
+                        shadow: Shadow::default(),
+                    }
+                })
+                .on_press((cb.on_uninstall_plugin)(pid.clone())),
         ]
         .spacing(8)
         .align_y(Alignment::Center);

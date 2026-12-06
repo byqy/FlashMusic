@@ -10,9 +10,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc::UnboundedSender;
@@ -31,6 +32,10 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 pub const MAX_TIMEOUT_MS: u64 = 300_000;
 /// 后台事件钩子最大超时（5 秒）
 pub const HOOK_MAX_TIMEOUT_MS: u64 = 5_000;
+/// 插件压缩包解压总大小上限（100 MB），防止解压炸弹
+pub const MAX_ARCHIVE_UNCOMPRESSED_BYTES: u64 = 100 * 1024 * 1024;
+/// 插件压缩包最大条目数上限
+pub const MAX_ARCHIVE_ENTRIES: usize = 1_000;
 
 /// Windows 创建隐藏控制台子进程标志（CREATE_NO_WINDOW）
 #[cfg(target_os = "windows")]
@@ -1081,7 +1086,262 @@ pub async fn invoke_plugin_hook_streaming(
 }
 
 // ============================================================================
-// 8. 单元测试
+// 8. 压缩包安全解压安装与卸载（.zip / .fmplugin）
+// ============================================================================
+
+/// 插件压缩包安装/升级结果
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginInstallResult {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub upgraded: bool,
+}
+
+/// 校验并安全归一化压缩包条目相对路径（严防 `..` 路径穿越与绝对路径）
+fn sanitize_archive_rel_path(raw: &str) -> Result<PathBuf, String> {
+    let normalized = raw.replace('\\', "/");
+    let path = Path::new(&normalized);
+    if path.is_absolute() {
+        return Err(format!("安全拦截：压缩包包含绝对路径 ({raw})"));
+    }
+    let mut clean = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(seg) => clean.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("安全拦截：压缩包包含非法越界路径 ({raw})"));
+            }
+        }
+    }
+    Ok(clean)
+}
+
+/// 从 `.zip` / `.fmplugin` 压缩包安全安装或覆盖升级插件到指定根目录
+///
+/// 兼容两种打包层级：
+/// 1. 压缩包根目录直接包含 `plugin.json`
+/// 2. 压缩包内包含唯一顶层目录 `<dir>/plugin.json`
+pub fn install_plugin_archive(
+    zip_path: &Path,
+    plugins_root: &Path,
+) -> Result<PluginInstallResult, String> {
+    let file = fs::File::open(zip_path).map_err(|e| format!("无法打开插件压缩包: {e}"))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("无效的 ZIP 插件压缩包: {e}"))?;
+
+    if archive.is_empty() {
+        return Err("插件压缩包为空".to_string());
+    }
+    if archive.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(format!(
+            "安全拦截：插件压缩包条目数超过 {MAX_ARCHIVE_ENTRIES} 上限"
+        ));
+    }
+
+    // 1. 第一遍扫描：校验全部路径合法性、查找 plugin.json 与可选顶层目录前缀
+    let mut manifest_candidates: Vec<(usize, Option<String>)> = Vec::new();
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| format!("读取压缩包条目失败: {e}"))?;
+        let rel = sanitize_archive_rel_path(entry.name())?;
+        if entry.is_dir() {
+            continue;
+        }
+        let comps: Vec<String> = rel
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => s.to_str().map(str::to_string),
+                _ => None,
+            })
+            .collect();
+        if comps.len() == 1 && comps[0].eq_ignore_ascii_case("plugin.json") {
+            manifest_candidates.push((i, None));
+        } else if comps.len() == 2 && comps[1].eq_ignore_ascii_case("plugin.json") {
+            manifest_candidates.push((i, Some(comps[0].clone())));
+        }
+    }
+
+    if manifest_candidates.is_empty() {
+        return Err("压缩包内未找到有效的 plugin.json（需位于根目录或单层子目录内）".to_string());
+    }
+    // 若根目录已有 plugin.json 则优先采用，否则要求仅存在一个单层目录 plugin.json
+    let (manifest_idx, root_prefix) =
+        if let Some(root_entry) = manifest_candidates.iter().find(|(_, p)| p.is_none()) {
+            (root_entry.0, None)
+        } else if manifest_candidates.len() == 1 {
+            manifest_candidates[0].clone()
+        } else {
+            return Err("压缩包包含多个插件清单，请每次仅导入单个插件包".to_string());
+        };
+
+    // 2. 读取并严格校验 plugin.json
+    let mut manifest: PluginManifest = {
+        let mut entry = archive
+            .by_index(manifest_idx)
+            .map_err(|e| format!("读取 plugin.json 失败: {e}"))?;
+        if entry.size() > 1024 * 1024 {
+            return Err("plugin.json 体积超过 1 MB 上限".to_string());
+        }
+        let mut raw = String::new();
+        entry
+            .read_to_string(&mut raw)
+            .map_err(|e| format!("plugin.json 不是有效的 UTF-8 文本: {e}"))?;
+        let clean = raw.trim_start_matches('\u{feff}');
+        serde_json::from_str::<PluginManifest>(clean)
+            .map_err(|e| format!("解析 plugin.json 失败: {e}"))?
+    };
+
+    if manifest.api_version != PLUGIN_API_VERSION {
+        return Err(format!(
+            "不兼容的插件协议版本 api_version={}（当前支持 {}）",
+            manifest.api_version, PLUGIN_API_VERSION
+        ));
+    }
+    if manifest.name.trim().is_empty() {
+        return Err("plugin.json 缺少有效的 name 字段".to_string());
+    }
+    let has_static_appearance =
+        manifest.appearance.is_some() && manifest.permissions.contains(&Permission::Appearance);
+    if manifest.command.is_empty() && !has_static_appearance {
+        return Err("无效插件：需配置 command 或声明 appearance 静态外观".to_string());
+    }
+
+    // 确定合法 plugin_id（清单 id -> 顶层目录名 -> 压缩包文件名 stem）
+    let fallback_id = root_prefix.clone().or_else(|| {
+        zip_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+    });
+    let plugin_id = if is_valid_plugin_id(&manifest.id) {
+        manifest.id.clone()
+    } else if let Some(fb) = fallback_id.filter(|id| is_valid_plugin_id(id)) {
+        manifest.id = fb.clone();
+        fb
+    } else {
+        return Err("plugin.json 缺少合法的 id（仅允许 ASCII 字母数字与 - / _）".to_string());
+    };
+
+    // 3. 安全解压至临时 staging 目录（实时累计解压字节数，严防 Zip Bomb）
+    fs::create_dir_all(plugins_root).map_err(|e| format!("创建插件根目录失败: {e}"))?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let staging_dir = plugins_root.join(format!(".staging-{plugin_id}-{nanos}"));
+    fs::create_dir_all(&staging_dir).map_err(|e| format!("创建临时解压目录失败: {e}"))?;
+
+    let extract_res = (|| -> Result<(), String> {
+        let mut total_written: u64 = 0;
+        let mut buf = [0u8; 8192];
+
+        for i in 0..archive.len() {
+            let mut entry = archive
+                .by_index(i)
+                .map_err(|e| format!("读取压缩包条目失败: {e}"))?;
+            let rel = sanitize_archive_rel_path(entry.name())?;
+            let stripped = match root_prefix.as_deref() {
+                Some(prefix) => match rel.strip_prefix(prefix) {
+                    Ok(sub) => sub.to_path_buf(),
+                    Err(_) => continue,
+                },
+                None => rel,
+            };
+            if stripped.as_os_str().is_empty() {
+                continue;
+            }
+            let out_path = staging_dir.join(&stripped);
+            if entry.is_dir() {
+                fs::create_dir_all(&out_path).map_err(|e| format!("创建插件子目录失败: {e}"))?;
+                continue;
+            }
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("创建插件父目录失败: {e}"))?;
+            }
+            let mut out_file =
+                fs::File::create(&out_path).map_err(|e| format!("写入插件文件失败: {e}"))?;
+            loop {
+                let n = entry
+                    .read(&mut buf)
+                    .map_err(|e| format!("解压插件文件失败: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                total_written = total_written.saturating_add(n as u64);
+                if total_written > MAX_ARCHIVE_UNCOMPRESSED_BYTES {
+                    return Err("安全拦截：插件解压总体积超过 100 MB 上限".to_string());
+                }
+                io::Write::write_all(&mut out_file, &buf[..n])
+                    .map_err(|e| format!("写入解压数据失败: {e}"))?;
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = extract_res {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(err);
+    }
+
+    // 4. 原子替换目标目录（覆盖升级时先备份原目录，失败自动回滚）
+    let target_dir = plugins_root.join(&plugin_id);
+    let upgraded = target_dir.exists();
+    let backup_dir = plugins_root.join(format!(".backup-{plugin_id}-{nanos}"));
+
+    if upgraded {
+        if let Err(e) = fs::rename(&target_dir, &backup_dir) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(format!("无法替换现有插件目录（可能文件正被占用）: {e}"));
+        }
+    }
+
+    if let Err(e) = fs::rename(&staging_dir, &target_dir) {
+        let _ = fs::remove_dir_all(&staging_dir);
+        if upgraded {
+            let _ = fs::rename(&backup_dir, &target_dir);
+        }
+        return Err(format!("安装插件目录失败: {e}"));
+    }
+
+    if upgraded {
+        let _ = fs::remove_dir_all(&backup_dir);
+    }
+
+    Ok(PluginInstallResult {
+        plugin_id,
+        plugin_name: manifest.name,
+        upgraded,
+    })
+}
+
+/// 安装 `.zip` / `.fmplugin` 到默认 `%APPDATA%\xyz.byqy.flashmusic\plugins\` 目录
+pub fn install_plugin_from_zip(zip_path: &Path) -> Result<PluginInstallResult, String> {
+    let root = ensure_plugins_dir()?;
+    install_plugin_archive(zip_path, &root)
+}
+
+/// 从指定插件根目录卸载插件
+pub fn uninstall_plugin_in(plugins_root: &Path, plugin_id: &str) -> Result<(), String> {
+    if !is_valid_plugin_id(plugin_id) {
+        return Err("非法的插件 ID".to_string());
+    }
+    let dir = plugins_root.join(plugin_id);
+    if dir.exists() {
+        fs::remove_dir_all(&dir).map_err(|e| format!("卸载插件失败: {e}"))?;
+    }
+    Ok(())
+}
+
+/// 从默认插件目录卸载插件
+pub fn uninstall_plugin(plugin_id: &str) -> Result<(), String> {
+    let root = plugins_dir()?;
+    uninstall_plugin_in(&root, plugin_id)
+}
+
+// ============================================================================
+// 9. 单元测试
 // ============================================================================
 
 #[cfg(test)]
@@ -1309,5 +1569,92 @@ mod tests {
         assert_eq!(sample.manifest.slots.len(), 3);
         assert!(sample.has_permission(Permission::UiModal));
         assert!(sample.has_permission(Permission::LyricsWrite));
+    }
+
+    fn write_test_zip(path: &Path, files: &[(&str, &[u8])]) {
+        let file = fs::File::create(path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, data) in files {
+            writer.start_file(*name, opts).unwrap();
+            io::Write::write_all(&mut writer, data).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn install_archive_supports_flat_nested_upgrade_and_uninstall() {
+        let root = unique_temp_dir("fm-plugin-zip");
+        let plugins_root = root.join("plugins");
+
+        // 1. 根目录直接放 plugin.json（纯声明式插件）
+        let flat_zip = root.join("flat.zip");
+        write_test_zip(
+            &flat_zip,
+            &[(
+                "plugin.json",
+                br#"{"api_version":1,"id":"flat-theme","name":"Flat Theme","permissions":["appearance"],"appearance":{"base":"dark"}}"#,
+            )],
+        );
+        let res1 = install_plugin_archive(&flat_zip, &plugins_root).unwrap();
+        assert_eq!(res1.plugin_id, "flat-theme");
+        assert!(!res1.upgraded);
+        assert!(plugins_root
+            .join("flat-theme")
+            .join("plugin.json")
+            .is_file());
+
+        // 2. 单层文件夹包裹 + 覆盖升级
+        let nested_zip = root.join("nested.fmplugin");
+        write_test_zip(
+            &nested_zip,
+            &[
+                (
+                    "flat-theme/plugin.json",
+                    br#"{"api_version":1,"id":"flat-theme","name":"Flat Theme v2","version":"2.0.0","permissions":["appearance"],"appearance":{"base":"light"}}"#,
+                ),
+                ("flat-theme/README.txt", b"hello"),
+            ],
+        );
+        let res2 = install_plugin_archive(&nested_zip, &plugins_root).unwrap();
+        assert!(res2.upgraded);
+        assert_eq!(res2.plugin_name, "Flat Theme v2");
+        assert!(plugins_root.join("flat-theme").join("README.txt").is_file());
+
+        // 3. 卸载与非法 ID 拦截
+        assert!(uninstall_plugin_in(&plugins_root, "../escape").is_err());
+        uninstall_plugin_in(&plugins_root, "flat-theme").unwrap();
+        assert!(!plugins_root.join("flat-theme").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_archive_blocks_zip_slip_and_invalid_manifest() {
+        let root = unique_temp_dir("fm-plugin-zip-sec");
+        let plugins_root = root.join("plugins");
+
+        // Zip Slip 越界路径必须被拦截
+        let evil_zip = root.join("evil.zip");
+        write_test_zip(
+            &evil_zip,
+            &[
+                (
+                    "plugin.json",
+                    br#"{"api_version":1,"id":"evil","name":"Evil","permissions":["appearance"],"appearance":{"base":"dark"}}"#,
+                ),
+                ("../pwned.txt", b"bad"),
+            ],
+        );
+        assert!(install_plugin_archive(&evil_zip, &plugins_root).is_err());
+        assert!(!root.join("pwned.txt").exists());
+
+        // 缺少 plugin.json 的压缩包必须被拒绝
+        let empty_zip = root.join("no-manifest.zip");
+        write_test_zip(&empty_zip, &[("hello.txt", b"world")]);
+        assert!(install_plugin_archive(&empty_zip, &plugins_root).is_err());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -171,6 +171,11 @@ pub struct Texts {
     pub plugins: &'static str,
     pub plugins_hint: &'static str,
     pub plugins_open_dir: &'static str,
+    pub plugins_import: &'static str,
+    pub plugins_uninstall: &'static str,
+    pub plugins_installed_tpl: &'static str,
+    pub plugins_upgraded_tpl: &'static str,
+    pub plugins_uninstalled_tpl: &'static str,
     pub plugins_refresh: &'static str,
     pub plugins_empty: &'static str,
     pub plugins_enabled: &'static str,
@@ -203,6 +208,18 @@ impl Texts {
     pub fn import_success(&self, count: usize) -> String {
         self.import_success_tpl
             .replace("{count}", &count.to_string())
+    }
+
+    pub fn plugin_installed(&self, name: &str) -> String {
+        self.plugins_installed_tpl.replace("{name}", name)
+    }
+
+    pub fn plugin_upgraded(&self, name: &str) -> String {
+        self.plugins_upgraded_tpl.replace("{name}", name)
+    }
+
+    pub fn plugin_uninstalled(&self, name: &str) -> String {
+        self.plugins_uninstalled_tpl.replace("{name}", name)
     }
 
     pub fn accent_preset_label(&self, key: &str) -> &'static str {
@@ -367,6 +384,11 @@ pub const ZH: Texts = Texts {
     plugins: "插件",
     plugins_hint: "管理外部插件包；未启用插件时软件保持纯净本地播放器形态",
     plugins_open_dir: "打开插件目录",
+    plugins_import: "导入插件",
+    plugins_uninstall: "卸载",
+    plugins_installed_tpl: "已安装插件「{name}」",
+    plugins_upgraded_tpl: "已升级插件「{name}」",
+    plugins_uninstalled_tpl: "已卸载插件「{name}」",
     plugins_refresh: "刷新",
     plugins_empty: "暂未发现插件。点击「打开插件目录」放入包含 plugin.json 的插件文件夹后刷新。",
     plugins_enabled: "已启用",
@@ -519,6 +541,11 @@ pub const EN: Texts = Texts {
     plugins: "Plugins",
     plugins_hint: "Manage external plugin packs; without plugins the player stays purely local",
     plugins_open_dir: "Open Plugins Folder",
+    plugins_import: "Import Plugin",
+    plugins_uninstall: "Uninstall",
+    plugins_installed_tpl: "Installed plugin \"{name}\"",
+    plugins_upgraded_tpl: "Upgraded plugin \"{name}\"",
+    plugins_uninstalled_tpl: "Uninstalled plugin \"{name}\"",
     plugins_refresh: "Refresh",
     plugins_empty: "No plugins found. Open the plugins folder, place a folder containing plugin.json, then refresh.",
     plugins_enabled: "Enabled",
@@ -671,6 +698,11 @@ pub const RU: Texts = Texts {
     plugins: "Плагины",
     plugins_hint: "Управление внешними плагинами; без плагинов плеер остаётся полностью локальным",
     plugins_open_dir: "Папка плагинов",
+    plugins_import: "Импорт плагина",
+    plugins_uninstall: "Удалить",
+    plugins_installed_tpl: "Плагин «{name}» установлен",
+    plugins_upgraded_tpl: "Плагин «{name}» обновлён",
+    plugins_uninstalled_tpl: "Плагин «{name}» удалён",
     plugins_refresh: "Обновить",
     plugins_empty: "Плагины не найдены. Откройте папку плагинов, добавьте папку с plugin.json и нажмите «Обновить».",
     plugins_enabled: "Включён",

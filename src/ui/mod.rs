@@ -595,6 +595,12 @@ pub enum Message {
     SettingsPluginDirPicked(String, String, Option<String>),
     /// 设置页：打开插件目录
     SettingsOpenPluginsDir,
+    /// 设置页：导入插件压缩包（.zip / .fmplugin）
+    SettingsImportPluginZip,
+    /// 设置页：插件压缩包导入完成回调
+    SettingsPluginImportFinished(Option<Result<plugins::PluginInstallResult, String>>),
+    /// 设置页：卸载指定插件
+    SettingsUninstallPlugin(String),
     /// 设置页：重新扫描插件目录
     SettingsRefreshPlugins,
     /// 点击匿名槽位按钮（plugin_id, slot_id）
@@ -3643,6 +3649,85 @@ impl App {
                 }
                 Task::none()
             }
+            Message::SettingsImportPluginZip => Task::perform(
+                async move {
+                    let picked = rfd::AsyncFileDialog::new()
+                        .add_filter("FlashMusic Plugin", &["zip", "fmplugin"])
+                        .pick_file()
+                        .await
+                        .map(|h| h.path().to_path_buf());
+                    match picked {
+                        Some(path) => {
+                            let res = tokio::task::spawn_blocking(move || {
+                                plugins::install_plugin_from_zip(&path)
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("安装任务异常中断: {e}")));
+                            Some(res)
+                        }
+                        None => None,
+                    }
+                },
+                Message::SettingsPluginImportFinished,
+            ),
+            Message::SettingsPluginImportFinished(Some(Ok(info))) => {
+                self.plugin_packs = plugins::scan_plugins();
+                self.sync_appearance_layers();
+                self.refresh_visuals();
+                self.push_desktop_lyrics_snapshot();
+                let msg = if info.upgraded {
+                    self.texts.plugin_upgraded(&info.plugin_name)
+                } else {
+                    self.texts.plugin_installed(&info.plugin_name)
+                };
+                self.show_toast(msg, "success");
+                Task::none()
+            }
+            Message::SettingsPluginImportFinished(Some(Err(err))) => {
+                self.show_toast(err, "error");
+                Task::none()
+            }
+            Message::SettingsPluginImportFinished(None) => Task::none(),
+            Message::SettingsUninstallPlugin(plugin_id) => {
+                let display_name = self
+                    .plugin_packs
+                    .iter()
+                    .find(|p| p.id == plugin_id)
+                    .map(|p| p.manifest.name.clone())
+                    .unwrap_or_else(|| plugin_id.clone());
+                self.running_hooks.retain(|(pid, _), (_, abort)| {
+                    if pid == &plugin_id {
+                        abort.abort();
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if self
+                    .plugin_modal
+                    .as_ref()
+                    .is_some_and(|m| m.plugin_id == plugin_id)
+                {
+                    self.cancel_active_plugin_request();
+                    self.plugin_modal = None;
+                }
+                match plugins::uninstall_plugin(&plugin_id) {
+                    Ok(()) => {
+                        self.state.plugins.enabled_ids.retain(|id| id != &plugin_id);
+                        self.state.plugins.configs.remove(&plugin_id);
+                        self.plugin_packs = plugins::scan_plugins();
+                        self.sync_appearance_layers();
+                        self.refresh_visuals();
+                        self.push_desktop_lyrics_snapshot();
+                        let _ = storage::save_state(&self.state.to_persisted());
+                        self.show_toast(self.texts.plugin_uninstalled(&display_name), "info");
+                    }
+                    Err(err) => {
+                        self.show_toast(err, "error");
+                    }
+                }
+                Task::none()
+            }
             Message::SettingsRefreshPlugins => {
                 self.plugin_packs = plugins::scan_plugins();
                 self.sync_appearance_layers();
@@ -4953,6 +5038,8 @@ impl App {
                 on_toggle_plugin: Message::SettingsTogglePlugin,
                 on_plugin_config_change: Message::SettingsPluginConfigChanged,
                 on_pick_plugin_dir: Message::SettingsPickPluginDir,
+                on_import_plugin_zip: Message::SettingsImportPluginZip,
+                on_uninstall_plugin: Message::SettingsUninstallPlugin,
                 on_open_plugins_dir: Message::SettingsOpenPluginsDir,
                 on_refresh_plugins: Message::SettingsRefreshPlugins,
                 on_scroll: Message::SettingsScrolled,

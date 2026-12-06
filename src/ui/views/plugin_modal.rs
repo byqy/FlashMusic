@@ -789,3 +789,82 @@ pub fn view_track_slot_menu<'a, M: Clone + 'a>(
         .height(Length::Fill)
         .into()
 }
+
+/// 通用右键扩展槽位弹出菜单（用于 `lyrics.context_menu` 等匿名右键挂载点）
+pub fn view_context_slot_menu<'a, M: Clone + 'a>(
+    p: UiPalette,
+    slots: &'a [MountedSlotItem],
+    x: f32,
+    y: f32,
+    on_pick: fn(String, String) -> M,
+    on_close: M,
+) -> Element<'a, M> {
+    let mut items_col = column![].spacing(2).width(168.0);
+    for slot in slots {
+        let pid = slot.plugin_id.clone();
+        let sid = slot.slot_id.clone();
+        items_col = items_col.push(
+            button(
+                row![
+                    icon_svg(IconKind::Plug, 12.0, p.text_secondary),
+                    text(slot.label.clone()).size(12).color(p.text_primary),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([6, 10])
+            .style(move |_theme: &Theme, status: button::Status| {
+                let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: if h {
+                        Some(Background::Color(p.hover))
+                    } else {
+                        None
+                    },
+                    text_color: p.text_primary,
+                    border: Border {
+                        radius: 5.0.into(),
+                        ..Default::default()
+                    },
+                    shadow: Shadow::default(),
+                }
+            })
+            .on_press(on_pick(pid, sid)),
+        );
+    }
+
+    let menu_card = container(items_col)
+        .padding(5)
+        .style(move |_theme: &Theme| container::Style {
+            background: Some(Background::Color(p.bg_elevated)),
+            border: Border {
+                color: p.border_strong,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..Default::default()
+        });
+
+    let backdrop = mouse_area(
+        container(Space::new(Length::Fill, Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .on_press(on_close);
+
+    let positioned = container(menu_card)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(Padding {
+            top: y.max(8.0),
+            right: 0.0,
+            bottom: 0.0,
+            left: x.max(8.0),
+        });
+
+    stack![backdrop, positioned]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}

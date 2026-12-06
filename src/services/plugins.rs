@@ -84,6 +84,8 @@ pub enum SlotMount {
     TrackAction,
     #[serde(rename = "lyrics.empty")]
     LyricsEmpty,
+    #[serde(rename = "lyrics.context_menu")]
+    LyricsContextMenu,
 }
 
 /// 插件声明的槽位入口
@@ -496,6 +498,7 @@ pub struct PluginHostContext {
     pub accent_color: String,
     pub is_playing: bool,
     pub position_secs: f64,
+    pub has_lyrics: bool,
     pub current_track: Option<PluginTrackContext>,
     pub target_track: Option<PluginTrackContext>,
     pub watched_folders: Vec<String>,
@@ -525,6 +528,12 @@ pub enum PluginStreamEvent {
     Finished {
         request_id: u64,
         plugin_id: String,
+        result: Result<Vec<HostEffect>, String>,
+    },
+    HookFinished {
+        hook_seq: u64,
+        plugin_id: String,
+        hook: PluginHook,
         result: Result<Vec<HostEffect>, String>,
     },
 }
@@ -1051,6 +1060,24 @@ pub async fn invoke_plugin_hook(
 ) -> Result<Vec<HostEffect>, String> {
     let timeout_ms = plugin.effective_timeout_ms().min(HOOK_MAX_TIMEOUT_MS);
     run_plugin_process(&plugin, &request, timeout_ms, None).await
+}
+
+/// 可取消的后台钩子流式调用：完成后通过 `tx` 推送 `PluginStreamEvent::HookFinished`
+pub async fn invoke_plugin_hook_streaming(
+    hook_seq: u64,
+    plugin: PluginPack,
+    hook: PluginHook,
+    request: PluginRequest,
+    tx: UnboundedSender<PluginStreamEvent>,
+) {
+    let plugin_id = plugin.id.clone();
+    let result = invoke_plugin_hook(plugin, request).await;
+    let _ = tx.send(PluginStreamEvent::HookFinished {
+        hook_seq,
+        plugin_id,
+        hook,
+        result,
+    });
 }
 
 // ============================================================================

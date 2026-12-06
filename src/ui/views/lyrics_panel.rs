@@ -34,6 +34,7 @@ pub struct LyricsPanelProps<'a> {
     pub scroll_y: f32,
     pub position: f64,
     pub plugin_slots: &'a [MountedSlotItem],
+    pub has_context_menu_slots: bool,
 }
 
 /// 歌词主体自绘 Canvas（含双色硬边界裁剪扫描、点击跳转、滚轮滚动与上下 18% 渐隐遮罩）
@@ -47,6 +48,8 @@ struct LyricsCanvas<'a, M> {
     position: f64,
     on_seek: fn(f64) -> M,
     on_wheel: fn(f32) -> M,
+    has_context_menu_slots: bool,
+    on_context_menu: fn(f32, f32) -> M,
 }
 
 #[derive(Default)]
@@ -115,6 +118,18 @@ impl<M: Clone> canvas::Program<M> for LyricsCanvas<'_, M> {
                                 Some((self.on_seek)(self.lyrics[idx].time)),
                             );
                         }
+                    }
+                }
+            }
+            canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right))
+                if self.has_context_menu_slots =>
+            {
+                if let Some(pos) = cursor.position() {
+                    if bounds.contains(pos) {
+                        return (
+                            event::Status::Captured,
+                            Some((self.on_context_menu)(pos.x, pos.y)),
+                        );
                     }
                 }
             }
@@ -360,6 +375,7 @@ pub fn view<'a, M: Clone + 'a>(
     on_wheel: fn(f32) -> M,
     on_add_lyrics_folder: M,
     on_plugin_slot: fn(String, String) -> M,
+    on_context_menu: fn(f32, f32) -> M,
 ) -> Element<'a, M> {
     let p = props.palette;
     let t = props.texts;
@@ -452,6 +468,8 @@ pub fn view<'a, M: Clone + 'a>(
             position: props.position,
             on_seek,
             on_wheel,
+            has_context_menu_slots: props.has_context_menu_slots,
+            on_context_menu,
         })
         .width(Length::Fill)
         .height(Length::Fill)

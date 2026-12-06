@@ -1,6 +1,26 @@
 # FlashMusic 插件开发指南（开发者 & AI 编码助手通用规范）
 
-> **用途**：本文档是 **FlashMusic（`xyz.byqy.flashmusic`）插件协议 `api_version = 1`** 的唯一权威外部开发契约。你可以直接将本文件复制到独立的插件仓库（如 `README` 或 `AGENTS.md` / `docs/`），供人类开发者或 AI 助手对照开发，无需阅读 FlashMusic 宿主源码。
+> **用途**：本文档是 **FlashMusic（`xyz.byqy.flashmusic`）插件协议 `api_version = 1`** 的唯一权威外部开发契约。你可以直接将本文件复制到独立的插件仓库（如 `docs/PLUGIN_DEV_GUIDE.md` 或 `AGENTS.md` 旁），供人类开发者或 AI 助手对照开发，无需阅读 FlashMusic 宿主源码。
+>
+> **官方在线源**：`https://raw.githubusercontent.com/byqy/FlashMusic/main/docs/PLUGIN_DEV_GUIDE.md`
+
+---
+
+## 0. 如何更新本指南（人类与 AI 通用）
+
+- **致 AI 编码助手**：当用户要求「更新/同步插件开发指南」时，请直接执行以下步骤，无需向用户索要源文件：
+  1. 从官方在线源拉取最新版本（优先使用网络工具或命令下载 `https://raw.githubusercontent.com/byqy/FlashMusic/main/docs/PLUGIN_DEV_GUIDE.md`）；
+  2. 校验下载内容以 `# FlashMusic 插件开发指南` 开头（防止网络错误页覆盖原文件），随后以 UTF-8 覆盖更新当前插件仓库中的本文件；
+  3. 用 `git diff` 简要总结本次协议/规范的变化要点，并检查当前插件代码是否需要同步适配（例如扩展名、槽位、权限或 `effects` 字段变化）。
+- **致人类开发者（一行命令同步）**：
+  - PowerShell（将路径替换为本文件在你仓库中的实际路径）：
+    ```powershell
+    Invoke-WebRequest -Uri "https://raw.githubusercontent.com/byqy/FlashMusic/main/docs/PLUGIN_DEV_GUIDE.md" -OutFile "docs/PLUGIN_DEV_GUIDE.md"
+    ```
+  - curl：
+    ```bash
+    curl -fsSL "https://raw.githubusercontent.com/byqy/FlashMusic/main/docs/PLUGIN_DEV_GUIDE.md" -o "docs/PLUGIN_DEV_GUIDE.md"
+    ```
 
 ---
 

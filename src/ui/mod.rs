@@ -595,7 +595,7 @@ pub enum Message {
     SettingsPluginDirPicked(String, String, Option<String>),
     /// 设置页：打开插件目录
     SettingsOpenPluginsDir,
-    /// 设置页：导入插件压缩包（.zip / .fmplugin）
+    /// 设置页：导入插件包（仅限 .fmplugin）
     SettingsImportPluginZip,
     /// 设置页：插件压缩包导入完成回调
     SettingsPluginImportFinished(Option<Result<plugins::PluginInstallResult, String>>),
@@ -3652,7 +3652,7 @@ impl App {
             Message::SettingsImportPluginZip => Task::perform(
                 async move {
                     let picked = rfd::AsyncFileDialog::new()
-                        .add_filter("FlashMusic Plugin", &["zip", "fmplugin"])
+                        .add_filter("FlashMusic Plugin", &["fmplugin"])
                         .pick_file()
                         .await
                         .map(|h| h.path().to_path_buf());

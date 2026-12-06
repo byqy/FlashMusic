@@ -37,7 +37,7 @@ A compact, polished native local music player for Windows. Built with pure Rust 
 - System tray mini player & taskbar thumbnail controls
 - Touchscreen gesture support
 - Light / dark / custom accent themes, system font picker, Chinese / English / Russian UI, and default player registration
-- Low-coupling plugin system (`.zip` / `.fmplugin` package import, declarative theme overrides, and cross-language subprocess extensions)
+- Low-coupling plugin system (`.fmplugin` package import, declarative theme overrides, and cross-language subprocess extensions)
 
 ## Plugin System
 
@@ -46,7 +46,7 @@ FlashMusic provides an open, **host-agnostic plugin system** with zero hardcoded
 - **Two plugin types**:
   - **Declarative plugins (zero code, zero subprocess)**: override UI colors and window background images directly via `appearance` in `plugin.json`.
   - **Cross-language executable plugins**: written in any language (Rust, Go, Python, Node.js, etc.), launched on demand as short-lived subprocesses communicating over `stdin` JSON → `stdout` NDJSON with explicit permissions and timeout protection.
-- **Install & manage**: In **Settings → Plugins**, import `.zip` / `.fmplugin` packages with safety validation and overwrite upgrades, toggle enable/disable, edit plugin settings, or uninstall with one click. Plugins live in `%APPDATA%\xyz.byqy.flashmusic\plugins\`.
+- **Install & manage**: In **Settings → Plugins**, import `.fmplugin` packages with safety validation and overwrite upgrades, toggle enable/disable, edit plugin settings, or uninstall with one click. Plugins live in `%APPDATA%\xyz.byqy.flashmusic\plugins\`.
 - **Developer docs & examples**:
   - External contract & AI coding guide: [Plugin Developer Guide](docs/PLUGIN_DEV_GUIDE.md)
   - Architecture & protocol spec: [Plugin Architecture](docs/PLUGIN_ARCHITECTURE.md)

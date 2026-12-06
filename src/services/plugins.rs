@@ -1086,7 +1086,7 @@ pub async fn invoke_plugin_hook_streaming(
 }
 
 // ============================================================================
-// 8. 压缩包安全解压安装与卸载（.zip / .fmplugin）
+// 8. 压缩包安全解压安装与卸载（仅限 .fmplugin）
 // ============================================================================
 
 /// 插件压缩包安装/升级结果
@@ -1117,7 +1117,7 @@ fn sanitize_archive_rel_path(raw: &str) -> Result<PathBuf, String> {
     Ok(clean)
 }
 
-/// 从 `.zip` / `.fmplugin` 压缩包安全安装或覆盖升级插件到指定根目录
+/// 从 `.fmplugin` 插件包（ZIP 封装）安全安装或覆盖升级插件到指定根目录
 ///
 /// 兼容两种打包层级：
 /// 1. 压缩包根目录直接包含 `plugin.json`
@@ -1126,9 +1126,17 @@ pub fn install_plugin_archive(
     zip_path: &Path,
     plugins_root: &Path,
 ) -> Result<PluginInstallResult, String> {
-    let file = fs::File::open(zip_path).map_err(|e| format!("无法打开插件压缩包: {e}"))?;
+    let is_fmplugin = zip_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("fmplugin"));
+    if !is_fmplugin {
+        return Err("仅支持导入 .fmplugin 格式的插件包".to_string());
+    }
+
+    let file = fs::File::open(zip_path).map_err(|e| format!("无法打开插件包: {e}"))?;
     let mut archive =
-        zip::ZipArchive::new(file).map_err(|e| format!("无效的 ZIP 插件压缩包: {e}"))?;
+        zip::ZipArchive::new(file).map_err(|e| format!("无效的 .fmplugin 插件包: {e}"))?;
 
     if archive.is_empty() {
         return Err("插件压缩包为空".to_string());
@@ -1316,7 +1324,7 @@ pub fn install_plugin_archive(
     })
 }
 
-/// 安装 `.zip` / `.fmplugin` 到默认 `%APPDATA%\xyz.byqy.flashmusic\plugins\` 目录
+/// 安装 `.fmplugin` 插件包到默认 `%APPDATA%\xyz.byqy.flashmusic\plugins\` 目录
 pub fn install_plugin_from_zip(zip_path: &Path) -> Result<PluginInstallResult, String> {
     let root = ensure_plugins_dir()?;
     install_plugin_archive(zip_path, &root)
@@ -1589,15 +1597,15 @@ mod tests {
         let plugins_root = root.join("plugins");
 
         // 1. 根目录直接放 plugin.json（纯声明式插件）
-        let flat_zip = root.join("flat.zip");
+        let flat_pkg = root.join("flat.fmplugin");
         write_test_zip(
-            &flat_zip,
+            &flat_pkg,
             &[(
                 "plugin.json",
                 br#"{"api_version":1,"id":"flat-theme","name":"Flat Theme","permissions":["appearance"],"appearance":{"base":"dark"}}"#,
             )],
         );
-        let res1 = install_plugin_archive(&flat_zip, &plugins_root).unwrap();
+        let res1 = install_plugin_archive(&flat_pkg, &plugins_root).unwrap();
         assert_eq!(res1.plugin_id, "flat-theme");
         assert!(!res1.upgraded);
         assert!(plugins_root
@@ -1605,10 +1613,10 @@ mod tests {
             .join("plugin.json")
             .is_file());
 
-        // 2. 单层文件夹包裹 + 覆盖升级
-        let nested_zip = root.join("nested.fmplugin");
+        // 2. 单层文件夹包裹 + 覆盖升级（大写扩展名亦应兼容）
+        let nested_pkg = root.join("nested.FMPLUGIN");
         write_test_zip(
-            &nested_zip,
+            &nested_pkg,
             &[
                 (
                     "flat-theme/plugin.json",
@@ -1617,7 +1625,7 @@ mod tests {
                 ("flat-theme/README.txt", b"hello"),
             ],
         );
-        let res2 = install_plugin_archive(&nested_zip, &plugins_root).unwrap();
+        let res2 = install_plugin_archive(&nested_pkg, &plugins_root).unwrap();
         assert!(res2.upgraded);
         assert_eq!(res2.plugin_name, "Flat Theme v2");
         assert!(plugins_root.join("flat-theme").join("README.txt").is_file());
@@ -1635,10 +1643,21 @@ mod tests {
         let root = unique_temp_dir("fm-plugin-zip-sec");
         let plugins_root = root.join("plugins");
 
-        // Zip Slip 越界路径必须被拦截
-        let evil_zip = root.join("evil.zip");
+        // 非 .fmplugin 扩展名（如 .zip）必须被拒绝
+        let plain_zip = root.join("plain.zip");
         write_test_zip(
-            &evil_zip,
+            &plain_zip,
+            &[(
+                "plugin.json",
+                br#"{"api_version":1,"id":"plain","name":"Plain","permissions":["appearance"],"appearance":{"base":"dark"}}"#,
+            )],
+        );
+        assert!(install_plugin_archive(&plain_zip, &plugins_root).is_err());
+
+        // Zip Slip 越界路径必须被拦截
+        let evil_pkg = root.join("evil.fmplugin");
+        write_test_zip(
+            &evil_pkg,
             &[
                 (
                     "plugin.json",
@@ -1647,13 +1666,13 @@ mod tests {
                 ("../pwned.txt", b"bad"),
             ],
         );
-        assert!(install_plugin_archive(&evil_zip, &plugins_root).is_err());
+        assert!(install_plugin_archive(&evil_pkg, &plugins_root).is_err());
         assert!(!root.join("pwned.txt").exists());
 
         // 缺少 plugin.json 的压缩包必须被拒绝
-        let empty_zip = root.join("no-manifest.zip");
-        write_test_zip(&empty_zip, &[("hello.txt", b"world")]);
-        assert!(install_plugin_archive(&empty_zip, &plugins_root).is_err());
+        let empty_pkg = root.join("no-manifest.fmplugin");
+        write_test_zip(&empty_pkg, &[("hello.txt", b"world")]);
+        assert!(install_plugin_archive(&empty_pkg, &plugins_root).is_err());
 
         let _ = fs::remove_dir_all(&root);
     }

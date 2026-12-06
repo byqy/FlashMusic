@@ -26,7 +26,8 @@ use crate::ui::theme::{
     font_regular, font_semibold, hex_to_color, scale_alpha, ui_text as text, with_alpha, UiPalette,
 };
 use crate::ui::widgets::{
-    app_tooltip, auto_hide_scroll, gradient_text, inline_confirm, nav_item_button, touch_scroll,
+    app_tooltip, auto_hide_scroll, gradient_text, inline_confirm, nav_item_button, pointer_blocker,
+    touch_scroll,
 };
 use crate::utils::accent::ACCENT_PRESETS;
 use crate::utils::equalizer::{
@@ -965,10 +966,12 @@ pub fn view<'a, M: Clone + 'a>(
         .width(Length::Fill)
         .height(Length::Fill);
 
-    let base_page: Element<'a, M> = column![header, body]
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into();
+    let base_page: Element<'a, M> = pointer_blocker(
+        column![header, body]
+            .width(Length::Fill)
+            .height(Length::Fill),
+        props.color_picker_open || props.font_picker_open,
+    );
 
     if props.color_picker_open {
         let (h, s, v) = props.color_picker_hsv;

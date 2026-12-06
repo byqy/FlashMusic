@@ -1159,6 +1159,14 @@ impl App {
         Task::none()
     }
 
+    /// 当前是否存在需要阻断底层主界面指针事件与悬停态的模态/弹出菜单浮层
+    fn has_blocking_overlay(&self) -> bool {
+        self.plugin_modal.is_some()
+            || self.playlist_menu.is_some()
+            || self.lyrics_ctx_menu.is_some()
+            || self.track_slot_menu.is_some()
+    }
+
     /// 当前栈顶外观覆写层
     fn active_appearance(&self) -> Option<&AppearanceLayer> {
         self.appearance_layers.last()
@@ -4873,7 +4881,7 @@ impl App {
         .width(Length::Fill)
         .height(Length::Fill);
 
-        let modal_blocking = self.plugin_modal.is_some();
+        let modal_blocking = self.has_blocking_overlay();
         let mut root_layers: Vec<Element<'_, Message>> = Vec::new();
         if let Some(bg_layer) = self.render_appearance_background() {
             root_layers.push(bg_layer);

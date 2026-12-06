@@ -215,7 +215,7 @@ impl<M: Clone> canvas::Program<M> for LyricsCanvas<'_, M> {
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
-        _cursor: mouse::Cursor,
+        cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         if bounds.width <= 1.0 || bounds.height <= 1.0 {
             return Vec::new();
@@ -250,7 +250,8 @@ impl<M: Clone> canvas::Program<M> for LyricsCanvas<'_, M> {
             let is_active = i as isize == self.active_index;
             let is_prev =
                 i as isize == self.prev_active_index && self.prev_active_index != self.active_index;
-            let is_hovered = state.hovered_line == Some(i) && !is_active;
+            let is_hovered =
+                cursor.position().is_some() && state.hovered_line == Some(i) && !is_active;
 
             let font_size = if is_active {
                 15.0 + 6.0 * ease

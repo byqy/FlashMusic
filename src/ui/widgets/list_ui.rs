@@ -322,3 +322,148 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TouchScroll<'_, Message
             .overlay(&mut tree.children[0], layout, renderer, translation)
     }
 }
+
+/// 当上层模态弹窗打开时彻底隔离底层内容的所有鼠标/触摸事件、悬停态与提示气泡，杜绝任何穿透
+pub fn pointer_blocker<'a, M: 'a>(
+    content: impl Into<Element<'a, M>>,
+    blocked: bool,
+) -> Element<'a, M> {
+    Element::new(PointerBlocker {
+        content: content.into(),
+        blocked,
+    })
+}
+
+struct PointerBlocker<'a, M> {
+    content: Element<'a, M>,
+    blocked: bool,
+}
+
+impl<'a, M> Widget<M, Theme, iced::Renderer> for PointerBlocker<'a, M> {
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn layout(
+        &self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content
+            .as_widget()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let eff_cursor = if self.blocked {
+            mouse::Cursor::Unavailable
+        } else {
+            cursor
+        };
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            eff_cursor,
+            viewport,
+        );
+    }
+
+    fn on_event(
+        &mut self,
+        tree: &mut Tree,
+        event: Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        viewport: &Rectangle,
+    ) -> event::Status {
+        if self.blocked && matches!(event, Event::Mouse(_) | Event::Touch(_)) {
+            return event::Status::Ignored;
+        }
+        let eff_cursor = if self.blocked {
+            mouse::Cursor::Unavailable
+        } else {
+            cursor
+        };
+        self.content.as_widget_mut().on_event(
+            &mut tree.children[0],
+            event,
+            layout,
+            eff_cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        )
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        if self.blocked {
+            return mouse::Interaction::None;
+        }
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn operate(
+        &self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content
+            .as_widget()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        translation: iced::Vector,
+    ) -> Option<overlay::Element<'b, M, Theme, iced::Renderer>> {
+        if self.blocked {
+            return None;
+        }
+        self.content
+            .as_widget_mut()
+            .overlay(&mut tree.children[0], layout, renderer, translation)
+    }
+}

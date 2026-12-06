@@ -4873,14 +4873,19 @@ impl App {
         .width(Length::Fill)
         .height(Length::Fill);
 
+        let modal_blocking = self.plugin_modal.is_some();
         let mut root_layers: Vec<Element<'_, Message>> = Vec::new();
         if let Some(bg_layer) = self.render_appearance_background() {
             root_layers.push(bg_layer);
         }
-        root_layers.push(main_layout.into());
+        root_layers.push(crate::ui::widgets::pointer_blocker(
+            main_layout,
+            modal_blocking,
+        ));
 
-        // 紧凑模式行外纵向悬浮操作条（严格右缘对齐所悬停行右缘，拖拽期间隐藏）
+        // 紧凑模式行外纵向悬浮操作条（严格右缘对齐所悬停行右缘，拖拽或弹窗打开期间隐藏）
         if !self.show_settings
+            && !modal_blocking
             && self.dragging_track_id.is_none()
             && self.state.main_is_lyrics
             && self.state.side_content == SideContent::Songs

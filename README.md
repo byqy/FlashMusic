@@ -46,7 +46,7 @@ FlashMusic 内置一套**宿主零业务硬编码**的开放插件系统，未�
 - **两种插件形态**：
   - **纯声明式插件（零代码、零进程）**：仅通过 `plugin.json` 的 `appearance` 字段覆写配色与整窗背景图。
   - **跨语言可执行插件**：支持 Rust / Go / Python / Node.js 等任意语言，按需启动短生命周期子进程，通过 `stdin` JSON → `stdout` NDJSON 协议通信，显式声明权限、超时强杀，异常绝不影响主程序播放。
-- **安装与管理**：在「设置 → 插件」中支持直接导入 `.fmplugin` 插件包（自动安全校验、覆盖升级）、开关启停、可视化参数配置与一键卸载；插件统一存放于 `%APPDATA%\xyz.byqy.flashmusic\plugins\`。
+- **安装与管理**：支持直接**双击 `.fmplugin` 插件包**一键安装或覆盖升级，也可在「设置 → 插件」中导入 `.fmplugin`、开关启停、可视化参数配置与一键卸载；插件统一存放于 `%APPDATA%\xyz.byqy.flashmusic\plugins\`。
 - **开发与示例**：
   - 独立开发契约与 AI 编程规范：[插件开发指南](docs/PLUGIN_DEV_GUIDE.md)
   - 架构与协议设计：[插件系统架构设计](docs/PLUGIN_ARCHITECTURE.md)

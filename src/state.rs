@@ -72,6 +72,7 @@ pub struct PlayerState {
     pub desktop_lyrics_enabled: bool,
     pub desktop_lyrics_font_size: u32,
     pub desktop_lyrics_position: Option<LyricPosition>,
+    pub auto_check_updates: bool,
     pub window_size: WindowState,
     pub plugins: PluginsState,
 
@@ -189,6 +190,7 @@ impl PlayerState {
             desktop_lyrics_font_size: normalize_desktop_lyrics_font_size(
                 p.desktop_lyrics_font_size,
             ),
+            auto_check_updates: p.auto_check_updates,
             desktop_lyrics_position: p.desktop_lyrics_position,
             window_size: p.window,
             plugins: p.plugins,
@@ -241,6 +243,7 @@ impl PlayerState {
             desktop_lyrics_font_size: normalize_desktop_lyrics_font_size(
                 self.desktop_lyrics_font_size,
             ),
+            auto_check_updates: self.auto_check_updates,
             desktop_lyrics_position: self.desktop_lyrics_position,
             window: self.window_size,
             plugins: self.plugins.clone(),

@@ -125,6 +125,9 @@ fn default_accent_color() -> String {
 fn default_desktop_lyrics_font_size() -> u32 {
     DEFAULT_DESKTOP_LYRICS_FONT_SIZE
 }
+fn default_auto_check_updates() -> bool {
+    true
+}
 
 /// 插件通用持久化状态（业务无关：仅记录启用顺序与各插件通用 KV 配置）
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -187,6 +190,8 @@ pub struct PersistedState {
     pub window: WindowState,
     #[serde(default)]
     pub plugins: PluginsState,
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
 }
 
 impl Default for PersistedState {
@@ -216,6 +221,7 @@ impl Default for PersistedState {
             desktop_lyrics_position: None,
             window: WindowState::default(),
             plugins: PluginsState::default(),
+            auto_check_updates: default_auto_check_updates(),
         }
     }
 }

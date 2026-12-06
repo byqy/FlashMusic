@@ -189,6 +189,18 @@ pub struct Texts {
     pub perm_lyrics_write: &'static str,
     pub perm_player_control: &'static str,
     pub perm_events_playback: &'static str,
+    pub check_updates: &'static str,
+    pub checking_updates: &'static str,
+    pub update_up_to_date: &'static str,
+    pub update_available_tpl: &'static str,
+    pub update_now: &'static str,
+    pub update_release_notes: &'static str,
+    pub update_downloading_tpl: &'static str,
+    pub update_downloading_unknown: &'static str,
+    pub update_launching: &'static str,
+    pub update_failed_tpl: &'static str,
+    pub update_download_failed_tpl: &'static str,
+    pub auto_check_updates: &'static str,
 }
 
 impl Texts {
@@ -220,6 +232,23 @@ impl Texts {
 
     pub fn plugin_uninstalled(&self, name: &str) -> String {
         self.plugins_uninstalled_tpl.replace("{name}", name)
+    }
+
+    pub fn update_available(&self, version: &str) -> String {
+        self.update_available_tpl.replace("{version}", version)
+    }
+
+    pub fn update_downloading(&self, percent: u32) -> String {
+        self.update_downloading_tpl
+            .replace("{percent}", &percent.to_string())
+    }
+
+    pub fn update_failed(&self, err: &str) -> String {
+        self.update_failed_tpl.replace("{err}", err)
+    }
+
+    pub fn update_download_failed(&self, err: &str) -> String {
+        self.update_download_failed_tpl.replace("{err}", err)
     }
 
     pub fn accent_preset_label(&self, key: &str) -> &'static str {
@@ -402,6 +431,18 @@ pub const ZH: Texts = Texts {
     perm_lyrics_write: "歌词写入",
     perm_player_control: "播放控制",
     perm_events_playback: "播放事件",
+    check_updates: "检查更新",
+    checking_updates: "检查中...",
+    update_up_to_date: "已是最新版本",
+    update_available_tpl: "发现新版本 v{version}",
+    update_now: "立即更新",
+    update_release_notes: "更新日志",
+    update_downloading_tpl: "正在下载安装包... {percent}%",
+    update_downloading_unknown: "正在下载安装包...",
+    update_launching: "下载完成，正在启动安装程序...",
+    update_failed_tpl: "检查更新失败：{err}",
+    update_download_failed_tpl: "下载失败：{err}",
+    auto_check_updates: "启动时自动检查更新",
 };
 
 pub const EN: Texts = Texts {
@@ -559,6 +600,18 @@ pub const EN: Texts = Texts {
     perm_lyrics_write: "Lyrics",
     perm_player_control: "Playback",
     perm_events_playback: "Events",
+    check_updates: "Check for Updates",
+    checking_updates: "Checking...",
+    update_up_to_date: "You're up to date",
+    update_available_tpl: "New version v{version} available",
+    update_now: "Update Now",
+    update_release_notes: "Release Notes",
+    update_downloading_tpl: "Downloading installer... {percent}%",
+    update_downloading_unknown: "Downloading installer...",
+    update_launching: "Download complete, launching installer...",
+    update_failed_tpl: "Update check failed: {err}",
+    update_download_failed_tpl: "Download failed: {err}",
+    auto_check_updates: "Check for updates on startup",
 };
 
 pub const RU: Texts = Texts {
@@ -716,6 +769,18 @@ pub const RU: Texts = Texts {
     perm_lyrics_write: "Тексты",
     perm_player_control: "Управление",
     perm_events_playback: "События",
+    check_updates: "Проверить обновления",
+    checking_updates: "Проверка...",
+    update_up_to_date: "Установлена последняя версия",
+    update_available_tpl: "Доступна версия v{version}",
+    update_now: "Обновить",
+    update_release_notes: "Изменения",
+    update_downloading_tpl: "Загрузка установщика... {percent}%",
+    update_downloading_unknown: "Загрузка установщика...",
+    update_launching: "Загрузка завершена, запуск установщика...",
+    update_failed_tpl: "Ошибка проверки: {err}",
+    update_download_failed_tpl: "Ошибка загрузки: {err}",
+    auto_check_updates: "Проверять обновления при запуске",
 };
 
 pub fn texts(lang: ResolvedLang) -> &'static Texts {

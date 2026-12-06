@@ -34,6 +34,7 @@ use crate::services::plugins::{
     PluginTrackContext, SlotMount, UiNode, PLUGIN_API_VERSION,
 };
 use crate::services::scanner;
+use crate::services::updater::{self, DownloadEvent, UpdateCheckOutcome};
 use crate::state::{PlayerState, SideContent};
 use crate::storage;
 use crate::ui::theme::UiPalette;
@@ -603,6 +604,19 @@ pub enum Message {
     SettingsUninstallPlugin(String),
     /// 设置页：重新扫描插件目录
     SettingsRefreshPlugins,
+    /// 设置页：切换启动时自动检查更新开关
+    SettingsToggleAutoCheckUpdates,
+    /// 检查更新（silent=true 时静默检查，仅发现新版本时提示）
+    SettingsCheckUpdates { silent: bool },
+    /// 检查更新完成回调
+    UpdateCheckFinished {
+        silent: bool,
+        result: Result<UpdateCheckOutcome, String>,
+    },
+    /// 设置页：开始应用内下载新版安装包
+    SettingsStartUpdateDownload,
+    /// 设置页：浏览器打开 Release 更新日志页
+    SettingsOpenReleaseNotes,
     /// 点击匿名槽位按钮（plugin_id, slot_id）
     PluginSlotClicked(String, String),
     /// 点击歌曲行扩展菜单中的插件动作（plugin_id, slot_id, track_id）
@@ -764,6 +778,10 @@ pub struct App {
     pub pending_track_hook_at: Option<Instant>,
     pub pending_play_state_hook_at: Option<Instant>,
     pub startup_hooks_dispatched: bool,
+    /// 检查更新与安装包下载 UI 状态
+    pub update_status: settings_view::UpdateUiStatus,
+    /// 应用内安装包下载流式事件接收端
+    pub update_download_rx: Option<std::sync::mpsc::Receiver<DownloadEvent>>,
 }
 
 /// 通用插件模态弹窗运行时状态
@@ -1023,6 +1041,8 @@ impl App {
             pending_track_hook_at: None,
             pending_play_state_hook_at: None,
             startup_hooks_dispatched: false,
+            update_status: settings_view::UpdateUiStatus::Idle,
+            update_download_rx: None,
         };
 
         // 启动时恢复当前曲歌词并同步初始桌面歌词快照（避免暂停态启动时桌面歌词长期停在 "FlashMusic"）
@@ -1032,7 +1052,23 @@ impl App {
         app.push_desktop_lyrics_snapshot();
 
         app.refresh_mounted_slots();
-        let init_task = open_task.map(Message::MainWindowOpened);
+        let open_msg_task = open_task.map(Message::MainWindowOpened);
+        let init_task = if app.state.auto_check_updates {
+            let silent_update_task = Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(updater::check_for_updates)
+                        .await
+                        .unwrap_or_else(|e| Err(format!("检查更新任务异常: {e}")))
+                },
+                |result| Message::UpdateCheckFinished {
+                    silent: true,
+                    result,
+                },
+            );
+            Task::batch([open_msg_task, silent_update_task])
+        } else {
+            open_msg_task
+        };
         (app, init_task)
     }
 
@@ -3735,6 +3771,95 @@ impl App {
                 self.push_desktop_lyrics_snapshot();
                 Task::none()
             }
+            Message::SettingsToggleAutoCheckUpdates => {
+                self.state.auto_check_updates = !self.state.auto_check_updates;
+                let _ = storage::save_state(&self.state.to_persisted());
+                Task::none()
+            }
+            Message::SettingsCheckUpdates { silent } => {
+                if matches!(
+                    self.update_status,
+                    settings_view::UpdateUiStatus::Checking
+                        | settings_view::UpdateUiStatus::Downloading { .. }
+                        | settings_view::UpdateUiStatus::Launching
+                ) {
+                    return Task::none();
+                }
+                if !silent {
+                    self.update_status = settings_view::UpdateUiStatus::Checking;
+                }
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(updater::check_for_updates)
+                            .await
+                            .unwrap_or_else(|e| Err(format!("检查更新任务异常: {e}")))
+                    },
+                    move |result| Message::UpdateCheckFinished { silent, result },
+                )
+            }
+            Message::UpdateCheckFinished { silent, result } => {
+                match result {
+                    Ok(UpdateCheckOutcome::UpdateAvailable(info)) => {
+                        let toast_msg = self.texts.update_available(&info.version);
+                        self.update_status = settings_view::UpdateUiStatus::Available(info);
+                        if silent {
+                            self.show_toast(toast_msg, "info");
+                        }
+                    }
+                    Ok(UpdateCheckOutcome::UpToDate { .. }) => {
+                        if !silent {
+                            self.update_status = settings_view::UpdateUiStatus::UpToDate;
+                        }
+                    }
+                    Err(err) => {
+                        if !silent {
+                            self.update_status = settings_view::UpdateUiStatus::CheckFailed(err);
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::SettingsStartUpdateDownload => {
+                let info = match &self.update_status {
+                    settings_view::UpdateUiStatus::Available(info)
+                    | settings_view::UpdateUiStatus::DownloadFailed { info, .. } => info.clone(),
+                    _ => return Task::none(),
+                };
+                let Some(url) = info.download_url.clone() else {
+                    updater::open_url_in_browser(&info.html_url);
+                    return Task::none();
+                };
+                let asset_name = info.asset_name.clone();
+                let asset_size = info.asset_size;
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.update_download_rx = Some(rx);
+                self.update_status = settings_view::UpdateUiStatus::Downloading {
+                    info,
+                    downloaded: 0,
+                    total: asset_size,
+                };
+                std::thread::spawn(move || {
+                    updater::download_installer_streaming(
+                        &url,
+                        asset_name.as_deref(),
+                        asset_size,
+                        &tx,
+                    );
+                });
+                Task::none()
+            }
+            Message::SettingsOpenReleaseNotes => {
+                let url = match &self.update_status {
+                    settings_view::UpdateUiStatus::Available(info)
+                    | settings_view::UpdateUiStatus::Downloading { info, .. }
+                    | settings_view::UpdateUiStatus::DownloadFailed { info, .. } => {
+                        info.html_url.as_str()
+                    }
+                    _ => updater::RELEASES_PAGE_URL,
+                };
+                updater::open_url_in_browser(url);
+                Task::none()
+            }
             Message::PluginSlotClicked(plugin_id, slot_id) => {
                 self.track_slot_menu = None;
                 self.lyrics_ctx_menu = None;
@@ -4195,6 +4320,93 @@ impl App {
                         }
                     }
                 }
+                // 消费应用内安装包下载流式事件
+                let mut dl_events = Vec::new();
+                let mut dl_disconnected = false;
+                if let Some(rx) = &self.update_download_rx {
+                    loop {
+                        match rx.try_recv() {
+                            Ok(ev) => dl_events.push(ev),
+                            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                dl_disconnected = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                for ev in dl_events {
+                    match ev {
+                        DownloadEvent::Progress { downloaded, total } => {
+                            if let settings_view::UpdateUiStatus::Downloading {
+                                downloaded: cur,
+                                total: tot,
+                                ..
+                            } = &mut self.update_status
+                            {
+                                *cur = downloaded;
+                                if total.is_some() {
+                                    *tot = total;
+                                }
+                            }
+                        }
+                        DownloadEvent::Finished(setup_path) => {
+                            self.update_download_rx = None;
+                            let prev_info = match &self.update_status {
+                                settings_view::UpdateUiStatus::Downloading { info, .. } => {
+                                    Some(info.clone())
+                                }
+                                _ => None,
+                            };
+                            self.update_status = settings_view::UpdateUiStatus::Launching;
+                            if self.flush_persist().is_err() {
+                                let err = self.texts.save_failed.to_string();
+                                if let Some(info) = prev_info {
+                                    self.update_status =
+                                        settings_view::UpdateUiStatus::DownloadFailed {
+                                            info,
+                                            error: err,
+                                        };
+                                }
+                                continue;
+                            }
+                            self.audio.stop();
+                            match updater::launch_installer(&setup_path) {
+                                Ok(()) => {
+                                    tray::mark_quit_confirmed();
+                                    self.desktop_lyrics.shutdown();
+                                    self.tray = None;
+                                    return iced::exit();
+                                }
+                                Err(err) => {
+                                    if let Some(info) = prev_info {
+                                        self.update_status =
+                                            settings_view::UpdateUiStatus::DownloadFailed {
+                                                info,
+                                                error: err,
+                                            };
+                                    }
+                                }
+                            }
+                        }
+                        DownloadEvent::Failed(err) => {
+                            self.update_download_rx = None;
+                            if let settings_view::UpdateUiStatus::Downloading { info, .. } =
+                                &self.update_status
+                            {
+                                self.update_status =
+                                    settings_view::UpdateUiStatus::DownloadFailed {
+                                        info: info.clone(),
+                                        error: err,
+                                    };
+                            }
+                        }
+                    }
+                }
+                if dl_disconnected {
+                    self.update_download_rx = None;
+                }
+
                 // 消费前台插件流式进度与完成事件（严格按 request_id 过滤过期响应）
                 let mut stream_events = Vec::new();
                 while let Ok(ev) = self.plugin_stream_rx.try_recv() {
@@ -4995,6 +5207,8 @@ impl App {
                 language: &self.state.language,
                 plugin_packs: &self.plugin_packs,
                 plugins_state: &self.state.plugins,
+                auto_check_updates: self.state.auto_check_updates,
+                update_status: &self.update_status,
                 scrollbar_visible: scroll_vis,
             },
             settings_view::SettingsViewCallbacks {
@@ -5042,6 +5256,10 @@ impl App {
                 on_uninstall_plugin: Message::SettingsUninstallPlugin,
                 on_open_plugins_dir: Message::SettingsOpenPluginsDir,
                 on_refresh_plugins: Message::SettingsRefreshPlugins,
+                on_toggle_auto_check_updates: Message::SettingsToggleAutoCheckUpdates,
+                on_check_updates: Message::SettingsCheckUpdates { silent: false },
+                on_start_update_download: Message::SettingsStartUpdateDownload,
+                on_open_release_notes: Message::SettingsOpenReleaseNotes,
                 on_scroll: Message::SettingsScrolled,
             },
         )

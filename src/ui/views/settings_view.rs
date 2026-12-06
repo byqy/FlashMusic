@@ -18,6 +18,7 @@ use crate::models::{EqSettings, PluginsState};
 use crate::services::default_apps::DefaultAppStatus;
 use crate::services::fonts::SystemFontItem;
 use crate::services::plugins::{resolve_plugin_config, Permission, PluginPack};
+use crate::services::updater::{ReleaseInfo, CURRENT_VERSION};
 use crate::ui::icons::{icon_svg, IconKind};
 use crate::ui::theme::{
     font_regular, font_semibold, hex_to_color, scale_alpha, ui_text as text, with_alpha, UiPalette,
@@ -68,6 +69,27 @@ pub fn font_search_input_id() -> text_input::Id {
     text_input::Id::new("settings-font-search-input")
 }
 
+/// 设置页更新检查与下载 UI 状态
+#[derive(Debug, Clone, Default)]
+pub enum UpdateUiStatus {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available(ReleaseInfo),
+    Downloading {
+        info: ReleaseInfo,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Launching,
+    CheckFailed(String),
+    DownloadFailed {
+        info: ReleaseInfo,
+        error: String,
+    },
+}
+
 /// 设置页视图参数
 pub struct SettingsViewProps<'a> {
     pub palette: UiPalette,
@@ -102,6 +124,8 @@ pub struct SettingsViewProps<'a> {
     pub language: &'a str,
     pub plugin_packs: &'a [PluginPack],
     pub plugins_state: &'a PluginsState,
+    pub auto_check_updates: bool,
+    pub update_status: &'a UpdateUiStatus,
     pub scrollbar_visible: bool,
 }
 
@@ -151,6 +175,10 @@ pub struct SettingsViewCallbacks<M> {
     pub on_uninstall_plugin: fn(String) -> M,
     pub on_open_plugins_dir: M,
     pub on_refresh_plugins: M,
+    pub on_toggle_auto_check_updates: M,
+    pub on_check_updates: M,
+    pub on_start_update_download: M,
+    pub on_open_release_notes: M,
     pub on_scroll: M,
 }
 
@@ -1275,34 +1303,247 @@ fn view_general<'a, M: Clone + 'a>(
     let p = props.palette;
     let t = props.texts;
 
-    // 1. 应用信息卡片
-    let about_card = container(
-        column![
-            row![
-                text("FlashMusic")
-                    .size(14)
+    // 1. 应用信息与检查更新卡片
+    let is_busy = matches!(
+        props.update_status,
+        UpdateUiStatus::Checking | UpdateUiStatus::Downloading { .. } | UpdateUiStatus::Launching
+    );
+    let check_label = if matches!(props.update_status, UpdateUiStatus::Checking) {
+        t.checking_updates
+    } else {
+        t.check_updates
+    };
+    let mut check_btn = button(text(check_label).size(11).color(if is_busy {
+        p.text_tertiary
+    } else {
+        p.text_primary
+    }))
+    .padding([4, 10])
+    .style(move |_theme: &Theme, status| {
+        let hovered = matches!(status, button::Status::Hovered) && !is_busy;
+        button::Style {
+            background: Some(Background::Color(if hovered {
+                p.hover
+            } else {
+                p.bg_primary
+            })),
+            border: Border {
+                color: if hovered { p.accent } else { p.border },
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            ..Default::default()
+        }
+    });
+    if !is_busy {
+        check_btn = check_btn.on_press(cb.on_check_updates.clone());
+    }
+
+    let mut about_col = column![
+        row![
+            text("FlashMusic")
+                .size(14)
+                .font(font_semibold())
+                .color(p.text_primary),
+            text(format!("v{CURRENT_VERSION}"))
+                .size(11)
+                .color(p.text_tertiary),
+            Space::with_width(Length::Fill),
+            check_btn,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+        text(t.about_desc).size(12).color(p.text_secondary),
+    ]
+    .spacing(6);
+
+    // 更新状态反馈区
+    match props.update_status {
+        UpdateUiStatus::Idle | UpdateUiStatus::Checking => {}
+        UpdateUiStatus::UpToDate => {
+            about_col = about_col.push(text(t.update_up_to_date).size(11).color(p.accent));
+        }
+        UpdateUiStatus::Available(info) => {
+            let mut action_row = row![
+                text(t.update_available(&info.version))
+                    .size(11)
                     .font(font_semibold())
-                    .color(p.text_primary),
-                text("v0.1.0").size(11).color(p.text_tertiary),
+                    .color(p.accent),
+                Space::with_width(Length::Fill),
             ]
             .spacing(8)
+            .align_y(Alignment::Center);
+
+            if info.download_url.is_some() {
+                let update_btn = button(
+                    text(t.update_now)
+                        .size(11)
+                        .font(font_semibold())
+                        .color(Color::WHITE),
+                )
+                .padding([4, 10])
+                .on_press(cb.on_start_update_download.clone())
+                .style(move |_theme: &Theme, status| button::Style {
+                    background: Some(Background::Color(
+                        if matches!(status, button::Status::Hovered) {
+                            with_alpha(p.accent, 0.88)
+                        } else {
+                            p.accent
+                        },
+                    )),
+                    border: Border {
+                        radius: 6.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+                action_row = action_row.push(update_btn);
+            }
+
+            let notes_btn = button(
+                text(t.update_release_notes)
+                    .size(11)
+                    .color(p.text_secondary),
+            )
+            .padding([4, 8])
+            .on_press(cb.on_open_release_notes.clone())
+            .style(move |_theme: &Theme, status| button::Style {
+                background: Some(Background::Color(
+                    if matches!(status, button::Status::Hovered) {
+                        p.hover
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )),
+                border: Border {
+                    color: p.border,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            });
+            action_row = action_row.push(notes_btn);
+            about_col = about_col.push(action_row);
+        }
+        UpdateUiStatus::Downloading {
+            downloaded, total, ..
+        } => {
+            let (label, fill_portion) = if let Some(tot) = total.filter(|&v| v > 0) {
+                let pct = ((*downloaded as f64 / tot as f64) * 100.0)
+                    .round()
+                    .clamp(0.0, 100.0) as u32;
+                (t.update_downloading(pct), (pct as u16).max(1))
+            } else {
+                (t.update_downloading_unknown.to_string(), 30u16)
+            };
+            let rest_portion = 100u16.saturating_sub(fill_portion);
+            let mut bar_row = row![container(Space::new(Length::Fill, Length::Fixed(4.0)))
+                .width(Length::FillPortion(fill_portion))
+                .style(move |_theme: &Theme| container::Style {
+                    background: Some(Background::Color(p.accent)),
+                    border: Border {
+                        radius: 2.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })];
+            if rest_portion > 0 {
+                bar_row = bar_row.push(Space::with_width(Length::FillPortion(rest_portion)));
+            }
+            let bar = container(bar_row)
+                .width(Length::Fill)
+                .height(Length::Fixed(4.0))
+                .style(move |_theme: &Theme| container::Style {
+                    background: Some(Background::Color(p.track_bg)),
+                    border: Border {
+                        radius: 2.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            about_col = about_col
+                .push(text(label).size(11).color(p.text_secondary))
+                .push(bar);
+        }
+        UpdateUiStatus::Launching => {
+            about_col = about_col.push(text(t.update_launching).size(11).color(p.accent));
+        }
+        UpdateUiStatus::CheckFailed(err) => {
+            about_col = about_col.push(text(t.update_failed(err)).size(11).color(p.danger));
+        }
+        UpdateUiStatus::DownloadFailed { error, .. } => {
+            let retry_row = row![
+                text(t.update_download_failed(error))
+                    .size(11)
+                    .color(p.danger)
+                    .width(Length::Fill),
+                button(
+                    text(t.update_release_notes)
+                        .size(11)
+                        .color(p.text_secondary)
+                )
+                .padding([4, 8])
+                .on_press(cb.on_open_release_notes.clone())
+                .style(move |_theme: &Theme, status| button::Style {
+                    background: Some(Background::Color(
+                        if matches!(status, button::Status::Hovered) {
+                            p.hover
+                        } else {
+                            Color::TRANSPARENT
+                        },
+                    )),
+                    border: Border {
+                        color: p.border,
+                        width: 1.0,
+                        radius: 6.0.into(),
+                    },
+                    ..Default::default()
+                }),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            about_col = about_col.push(retry_row);
+        }
+    }
+
+    // 启动时自动检查更新开关
+    about_col = about_col.push(
+        container(
+            row![
+                text(t.auto_check_updates)
+                    .size(11)
+                    .color(p.text_secondary)
+                    .width(Length::Fill),
+                capsule_switch(
+                    p,
+                    props.auto_check_updates,
+                    cb.on_toggle_auto_check_updates.clone(),
+                ),
+            ]
             .align_y(Alignment::Center),
-            text(t.about_desc).size(12).color(p.text_secondary),
-        ]
-        .spacing(4),
-    )
-    .width(Length::Fill)
-    .max_width(480.0)
-    .padding([12, 14])
-    .style(move |_theme: &Theme| container::Style {
-        background: Some(Background::Color(p.bg_secondary)),
-        border: Border {
-            color: p.border,
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        ..Default::default()
-    });
+        )
+        .padding(Padding {
+            top: 6.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        })
+        .width(Length::Fill),
+    );
+
+    let about_card = container(about_col)
+        .width(Length::Fill)
+        .max_width(480.0)
+        .padding([12, 14])
+        .style(move |_theme: &Theme| container::Style {
+            background: Some(Background::Color(p.bg_secondary)),
+            border: Border {
+                color: p.border,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..Default::default()
+        });
 
     // 2. 主题三选一
     let theme_cards = column![

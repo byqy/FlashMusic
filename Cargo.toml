@@ -81,7 +81,8 @@ codegen-units = 1
 strip = "symbols"
 panic = "abort"
 
-# 修复 iced_tiny_skia 0.13.0 高 DPI SVG/Canvas Bug 与 rodio 0.20.1 解码 M4A 时 byte_len=None 及 SeekError panic Bug
+# 修复 iced_tiny_skia 0.13.0 高 DPI SVG/Canvas Bug、rodio 0.20.1 解码 M4A Bug 与 symphonia-bundle-mp3 0.5.5 零比特颗粒边界 Bug
 [patch.crates-io]
 iced_tiny_skia = { path = "patches/iced_tiny_skia" }
 rodio = { path = "patches/rodio" }
+symphonia-bundle-mp3 = { path = "patches/symphonia-bundle-mp3" }

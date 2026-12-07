@@ -255,15 +255,23 @@ impl Sink {
             return Ok(());
         }
 
-        match feedback.recv() {
+        match feedback.recv_timeout(Duration::from_millis(600)) {
             Ok(seek_res) => {
                 *self.controls.position.lock().unwrap() = pos;
                 seek_res
             }
+            // 音频输出流无响应（如系统休眠唤醒或音频设备热切换导致 WASAPI 回调中止），
+            // 必须超时返回错误并清理挂起指令，严禁无限期阻塞 UI 主线程。
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                *self.controls.seek.lock().unwrap() = None;
+                Err(SeekError::NotSupported {
+                    underlying_source: "audio output stream unresponsive",
+                })
+            }
             // The feedback channel closed. Probably another SeekOrder was set
             // invalidating this one and closing the feedback channel
             // ... or the audio thread panicked.
-            Err(_) => Ok(()),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(()),
         }
     }
 

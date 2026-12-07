@@ -238,12 +238,31 @@ impl AudioEngine {
         if let Some(sink) = self.sink.take() {
             sink.stop();
         }
+        // 停止时一并释放旧 WASAPI OutputStream，下次起播自动绑定当前最新默认音频设备，
+        // 避免系统休眠唤醒或切换耳机/蓝牙设备后复用已失效的输出流
+        self.output = None;
         self.loaded_path = None;
     }
 
-    pub fn seek(&self, seconds: f64) {
-        if let Some(sink) = &self.sink {
-            let _ = sink.try_seek(Duration::from_secs_f64(seconds.max(0.0)));
+    pub fn seek(&mut self, seconds: f64) {
+        let target_secs = seconds.max(0.0);
+        let need_recover = if let Some(sink) = &self.sink {
+            if sink.try_seek(Duration::from_secs_f64(target_secs)).is_err() {
+                Some((sink.is_paused(), sink.volume()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // 若当前音频输出流已失效（try_seek 超时/失败），自动在最新默认音频设备上重建并定位继续
+        if let Some((was_paused, vol)) = need_recover {
+            if let Some(path) = self.loaded_path.clone() {
+                if self.load_and_play(&path, target_secs, vol).is_ok() && was_paused {
+                    self.pause();
+                }
+            }
         }
     }
 

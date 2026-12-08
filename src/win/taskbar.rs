@@ -27,26 +27,195 @@ mod imp {
     use super::*;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
+    use std::sync::Mutex;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
         DIB_RGB_COLORS,
     };
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::Input::Touch::{
+        CloseTouchInputHandle, GetTouchInputInfo, HTOUCHINPUT, TOUCHEVENTF_DOWN, TOUCHEVENTF_MOVE,
+        TOUCHEVENTF_UP, TOUCHINPUT,
+    };
     use windows::Win32::UI::Shell::{
         DefSubclassProc, ITaskbarList3, RemoveWindowSubclass, SetWindowSubclass, TaskbarList,
         THBF_ENABLED, THBN_CLICKED, THB_FLAGS, THB_ICON, THB_TOOLTIP, THUMBBUTTON,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateIconIndirect, DestroyIcon, GetWindowRect, IsZoomed, HICON, HTBOTTOM, HTBOTTOMLEFT,
-        HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICONINFO, WM_COMMAND,
-        WM_NCDESTROY, WM_NCHITTEST,
+        CreateIconIndirect, DestroyIcon, GetWindowRect, IsZoomed, SetWindowPos, HICON, HTBOTTOM,
+        HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICONINFO,
+        SWP_NOACTIVATE, SWP_NOZORDER, WM_COMMAND, WM_NCDESTROY, WM_NCHITTEST, WM_TOUCH,
     };
 
     const BTN_PREV: u32 = 1001;
     const BTN_PLAY_PAUSE: u32 = 1002;
     const BTN_NEXT: u32 = 1003;
     const SUBCLASS_ID: usize = 0x464D_5442; // "FMTB"
+    const MIN_WIN_LOGICAL_W: f32 = 600.0;
+    const MIN_WIN_LOGICAL_H: f32 = 400.0;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum ResizeEdge {
+        Left,
+        Right,
+        Top,
+        Bottom,
+        TopLeft,
+        TopRight,
+        BottomLeft,
+        BottomRight,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum DragDecision {
+        Pending,
+        Activate,
+        Cancel,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct TouchResizeSession {
+        touch_id: u32,
+        edge: ResizeEdge,
+        start_x: i32,
+        start_y: i32,
+        start_rect: RECT,
+        active: bool,
+    }
+
+    static TOUCH_RESIZE: Mutex<Option<TouchResizeSession>> = Mutex::new(None);
+
+    /// 计算窗口 DPI 缩放系数
+    unsafe fn window_scale(hwnd: HWND) -> f32 {
+        let dpi = GetDpiForWindow(hwnd);
+        if dpi > 0 {
+            dpi as f32 / 96.0
+        } else {
+            1.0
+        }
+    }
+
+    /// 触摸边缘/角缩放命中判定（比鼠标 6px 命中带更宽，且避开右上角标题栏按钮区）
+    pub(super) fn detect_touch_resize_edge(
+        x: i32,
+        y: i32,
+        rect: RECT,
+        scale: f32,
+    ) -> Option<ResizeEdge> {
+        let edge = (18.0 * scale).round().max(16.0) as i32;
+        let corner = (28.0 * scale).round().max(24.0) as i32;
+        let titlebar_h = (40.0 * scale).round() as i32;
+        let titlebar_btns_w = (168.0 * scale).round() as i32;
+
+        // 避开右上角窗口控制按钮区（避免点击关闭/最大化时误触发，最外圈仍由 WM_NCHITTEST 接管）
+        if y < rect.top + titlebar_h && x > rect.right - titlebar_btns_w {
+            return None;
+        }
+
+        let left = x >= rect.left && x < rect.left + edge;
+        let right = x <= rect.right && x > rect.right - edge;
+        let top = y >= rect.top && y < rect.top + edge;
+        let bottom = y <= rect.bottom && y > rect.bottom - edge;
+
+        let c_left = x >= rect.left && x < rect.left + corner;
+        let c_right = x <= rect.right && x > rect.right - corner;
+        let c_top = y >= rect.top && y < rect.top + corner;
+        let c_bottom = y <= rect.bottom && y > rect.bottom - corner;
+
+        if c_top && c_left {
+            Some(ResizeEdge::TopLeft)
+        } else if c_top && c_right {
+            Some(ResizeEdge::TopRight)
+        } else if c_bottom && c_left {
+            Some(ResizeEdge::BottomLeft)
+        } else if c_bottom && c_right {
+            Some(ResizeEdge::BottomRight)
+        } else if left {
+            Some(ResizeEdge::Left)
+        } else if right {
+            Some(ResizeEdge::Right)
+        } else if top {
+            Some(ResizeEdge::Top)
+        } else if bottom {
+            Some(ResizeEdge::Bottom)
+        } else {
+            None
+        }
+    }
+
+    /// 根据移动方向区分“边缘缩放拖拽”与“列表垂直滚动/误触”
+    pub(super) fn classify_touch_drag(
+        edge: ResizeEdge,
+        dx: i32,
+        dy: i32,
+        threshold: i32,
+    ) -> DragDecision {
+        let ax = dx.abs();
+        let ay = dy.abs();
+        match edge {
+            ResizeEdge::Left | ResizeEdge::Right => {
+                if ax >= threshold && (ax as f32) >= (ay as f32) * 1.15 {
+                    DragDecision::Activate
+                } else if ay >= threshold && ay > ax {
+                    DragDecision::Cancel
+                } else {
+                    DragDecision::Pending
+                }
+            }
+            ResizeEdge::Top | ResizeEdge::Bottom => {
+                if ay >= threshold && (ay as f32) >= (ax as f32) * 1.15 {
+                    DragDecision::Activate
+                } else if ax >= threshold && ax > ay {
+                    DragDecision::Cancel
+                } else {
+                    DragDecision::Pending
+                }
+            }
+            ResizeEdge::TopLeft
+            | ResizeEdge::TopRight
+            | ResizeEdge::BottomLeft
+            | ResizeEdge::BottomRight => {
+                if ax >= threshold || ay >= threshold {
+                    DragDecision::Activate
+                } else {
+                    DragDecision::Pending
+                }
+            }
+        }
+    }
+
+    /// 根据起始矩形与拖拽偏移计算新窗口矩形，并按最小尺寸钳位（锁定对侧边缘防漂移）
+    pub(super) fn compute_resized_rect(
+        start: RECT,
+        edge: ResizeEdge,
+        dx: i32,
+        dy: i32,
+        min_w: i32,
+        min_h: i32,
+    ) -> RECT {
+        let mut r = start;
+        match edge {
+            ResizeEdge::Left | ResizeEdge::TopLeft | ResizeEdge::BottomLeft => {
+                r.left = (start.left + dx).min(start.right - min_w);
+            }
+            ResizeEdge::Right | ResizeEdge::TopRight | ResizeEdge::BottomRight => {
+                r.right = (start.right + dx).max(start.left + min_w);
+            }
+            ResizeEdge::Top | ResizeEdge::Bottom => {}
+        }
+        match edge {
+            ResizeEdge::Top | ResizeEdge::TopLeft | ResizeEdge::TopRight => {
+                r.top = (start.top + dy).min(start.bottom - min_h);
+            }
+            ResizeEdge::Bottom | ResizeEdge::BottomLeft | ResizeEdge::BottomRight => {
+                r.bottom = (start.bottom + dy).max(start.top + min_h);
+            }
+            ResizeEdge::Left | ResizeEdge::Right => {}
+        }
+        r
+    }
 
     #[derive(Clone, Copy)]
     enum Glyph {
@@ -169,10 +338,11 @@ mod imp {
             if !IsZoomed(hwnd).as_bool() {
                 let mut rect = RECT::default();
                 if GetWindowRect(hwnd, &mut rect).is_ok() {
+                    let scale = window_scale(hwnd);
                     let x = (lparam.0 as i32 & 0xFFFF) as i16 as i32;
                     let y = ((lparam.0 as i32 >> 16) & 0xFFFF) as i16 as i32;
-                    let edge = 6;
-                    let corner = 10;
+                    let edge = (6.0 * scale).round().max(6.0) as i32;
+                    let corner = (12.0 * scale).round().max(12.0) as i32;
                     let left = x >= rect.left && x < rect.left + edge;
                     let right = x <= rect.right && x > rect.right - edge;
                     let top = y >= rect.top && y < rect.top + edge;
@@ -206,6 +376,114 @@ mod imp {
                     }
                 }
             }
+        } else if msg == WM_TOUCH {
+            let pcount = wparam.0 & 0xFFFF;
+            let htouch = HTOUCHINPUT(lparam.0 as *mut core::ffi::c_void);
+            if pcount != 1 {
+                if let Ok(mut guard) = TOUCH_RESIZE.lock() {
+                    *guard = None;
+                }
+            } else {
+                let mut input = TOUCHINPUT::default();
+                if GetTouchInputInfo(
+                    htouch,
+                    std::slice::from_mut(&mut input),
+                    std::mem::size_of::<TOUCHINPUT>() as i32,
+                )
+                .is_ok()
+                {
+                    let sx = input.x / 100;
+                    let sy = input.y / 100;
+                    let flags = input.dwFlags;
+                    let scale = window_scale(hwnd);
+
+                    if (flags & TOUCHEVENTF_DOWN).0 != 0 {
+                        if let Ok(mut guard) = TOUCH_RESIZE.lock() {
+                            *guard = None;
+                            if !IsZoomed(hwnd).as_bool() {
+                                let mut rect = RECT::default();
+                                if GetWindowRect(hwnd, &mut rect).is_ok() {
+                                    if let Some(edge) =
+                                        detect_touch_resize_edge(sx, sy, rect, scale)
+                                    {
+                                        *guard = Some(TouchResizeSession {
+                                            touch_id: input.dwID,
+                                            edge,
+                                            start_x: sx,
+                                            start_y: sy,
+                                            start_rect: rect,
+                                            active: false,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    } else if (flags & TOUCHEVENTF_MOVE).0 != 0 {
+                        let mut consume_rect: Option<RECT> = None;
+                        if let Ok(mut guard) = TOUCH_RESIZE.lock() {
+                            if let Some(session) = guard.as_mut() {
+                                if session.touch_id == input.dwID {
+                                    let dx = sx - session.start_x;
+                                    let dy = sy - session.start_y;
+                                    let thresh = (8.0 * scale).round().max(6.0) as i32;
+                                    if !session.active {
+                                        match classify_touch_drag(session.edge, dx, dy, thresh) {
+                                            DragDecision::Activate => {
+                                                session.active = true;
+                                            }
+                                            DragDecision::Cancel => {
+                                                *guard = None;
+                                            }
+                                            DragDecision::Pending => {}
+                                        }
+                                    }
+                                    if let Some(active_session) =
+                                        guard.as_ref().filter(|s| s.active)
+                                    {
+                                        let min_w = (MIN_WIN_LOGICAL_W * scale).round() as i32;
+                                        let min_h = (MIN_WIN_LOGICAL_H * scale).round() as i32;
+                                        consume_rect = Some(compute_resized_rect(
+                                            active_session.start_rect,
+                                            active_session.edge,
+                                            dx,
+                                            dy,
+                                            min_w,
+                                            min_h,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(next) = consume_rect {
+                            let _ = SetWindowPos(
+                                hwnd,
+                                None,
+                                next.left,
+                                next.top,
+                                next.right - next.left,
+                                next.bottom - next.top,
+                                SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                            let _ = CloseTouchInputHandle(htouch);
+                            return LRESULT(0);
+                        }
+                    } else if (flags & TOUCHEVENTF_UP).0 != 0 {
+                        let mut consume_up = false;
+                        if let Ok(mut guard) = TOUCH_RESIZE.lock() {
+                            if guard
+                                .as_ref()
+                                .is_some_and(|session| session.touch_id == input.dwID)
+                            {
+                                consume_up = guard.take().is_some_and(|s| s.active);
+                            }
+                        }
+                        if consume_up {
+                            let _ = CloseTouchInputHandle(htouch);
+                            return LRESULT(0);
+                        }
+                    }
+                }
+            }
         } else if msg == WM_COMMAND {
             let notify = ((wparam.0 >> 16) & 0xFFFF) as u32;
             let btn_id = (wparam.0 & 0xFFFF) as u32;
@@ -223,6 +501,9 @@ mod imp {
                 }
             }
         } else if msg == WM_NCDESTROY {
+            if let Ok(mut guard) = TOUCH_RESIZE.lock() {
+                *guard = None;
+            }
             let _ = RemoveWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID);
         }
         DefSubclassProc(hwnd, msg, wparam, lparam)
@@ -363,3 +644,88 @@ mod imp {
 
 #[cfg(target_os = "windows")]
 pub use imp::TaskbarToolbar;
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::imp::{
+        classify_touch_drag, compute_resized_rect, detect_touch_resize_edge, DragDecision,
+        ResizeEdge,
+    };
+    use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn touch_edge_detection_respects_scale_and_titlebar_buttons() {
+        let rect = RECT {
+            left: 100,
+            top: 100,
+            right: 1100,
+            bottom: 800,
+        };
+        // 1.5x DPI: edge=27, corner=42, titlebar_h=60, btns_w=252
+        assert_eq!(
+            detect_touch_resize_edge(115, 400, rect, 1.5),
+            Some(ResizeEdge::Left)
+        );
+        assert_eq!(
+            detect_touch_resize_edge(1085, 400, rect, 1.5),
+            Some(ResizeEdge::Right)
+        );
+        assert_eq!(
+            detect_touch_resize_edge(500, 785, rect, 1.5),
+            Some(ResizeEdge::Bottom)
+        );
+        assert_eq!(
+            detect_touch_resize_edge(1070, 770, rect, 1.5),
+            Some(ResizeEdge::BottomRight)
+        );
+        // 右上角标题栏按钮区内不触发扩展触摸缩放（避免误触关闭按钮）
+        assert_eq!(detect_touch_resize_edge(1080, 120, rect, 1.5), None);
+        // 窗口中央不触发
+        assert_eq!(detect_touch_resize_edge(600, 450, rect, 1.5), None);
+    }
+
+    #[test]
+    fn touch_drag_direction_separates_resize_from_scroll() {
+        assert_eq!(
+            classify_touch_drag(ResizeEdge::Right, 12, 3, 10),
+            DragDecision::Activate
+        );
+        assert_eq!(
+            classify_touch_drag(ResizeEdge::Right, 3, 15, 10),
+            DragDecision::Cancel
+        );
+        assert_eq!(
+            classify_touch_drag(ResizeEdge::Bottom, 2, -14, 10),
+            DragDecision::Activate
+        );
+        assert_eq!(
+            classify_touch_drag(ResizeEdge::BottomRight, 10, 10, 10),
+            DragDecision::Activate
+        );
+        assert_eq!(
+            classify_touch_drag(ResizeEdge::Left, 4, 2, 10),
+            DragDecision::Pending
+        );
+    }
+
+    #[test]
+    fn resized_rect_clamps_min_size_without_shifting_opposite_edge() {
+        let start = RECT {
+            left: 100,
+            top: 100,
+            right: 900,
+            bottom: 700,
+        };
+        // 从左边向右猛拉超过最小宽度 600，右边缘必须保持 900 不动
+        let r = compute_resized_rect(start, ResizeEdge::Left, 500, 0, 600, 400);
+        assert_eq!(r.left, 300);
+        assert_eq!(r.right, 900);
+
+        // 从右下角正常放大
+        let r2 = compute_resized_rect(start, ResizeEdge::BottomRight, 80, 50, 600, 400);
+        assert_eq!(r2.left, 100);
+        assert_eq!(r2.top, 100);
+        assert_eq!(r2.right, 980);
+        assert_eq!(r2.bottom, 750);
+    }
+}

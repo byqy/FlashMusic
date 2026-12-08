@@ -181,10 +181,66 @@ pub fn parse_release_response(
     }))
 }
 
-/// 请求 GitHub Releases API 检查是否存在新版本（阻塞调用，应在后台线程运行）
+/// 从 `https://github.com/byqy/FlashMusic/releases/latest` 的 `302 Location` 重定向 URL 解析最新版本
+///
+/// 该路径属于普通网页重定向，不受 GitHub REST API 每 IP 每小时 60 次匿名限流影响。
+pub fn parse_release_redirect_location(
+    location: &str,
+    current_version: &str,
+) -> Result<UpdateCheckOutcome, String> {
+    let trimmed = location.trim();
+    let tag_part = trimmed
+        .split("/releases/tag/")
+        .nth(1)
+        .map(|s| {
+            s.split(['?', '#', '/'])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("无法从重定向地址解析版本号: {trimmed}"))?;
+
+    let normalized = tag_part.trim_start_matches(['v', 'V']).to_string();
+    if !is_newer_version(&normalized, current_version) {
+        return Ok(UpdateCheckOutcome::UpToDate {
+            current_version: current_version.to_string(),
+        });
+    }
+
+    let asset_name = format!("FlashMusic_{normalized}_x64-setup.exe");
+    let download_url =
+        format!("https://github.com/byqy/FlashMusic/releases/download/{tag_part}/{asset_name}");
+    let html_url = format!("https://github.com/byqy/FlashMusic/releases/tag/{tag_part}");
+
+    Ok(UpdateCheckOutcome::UpdateAvailable(ReleaseInfo {
+        version: normalized,
+        tag_name: tag_part,
+        html_url,
+        download_url: Some(download_url),
+        asset_name: Some(asset_name),
+        asset_size: None,
+        body: String::new(),
+    }))
+}
+
+/// 请求 GitHub Releases 检查是否存在新版本（阻塞调用，应在后台线程运行）
+///
+/// 优先请求 GitHub Releases API；若遭遇匿名限流（HTTP 403/429）或 API 异常，
+/// 自动回退至 `releases/latest` 的 302 重定向免限流通道。
 pub fn check_for_updates() -> Result<UpdateCheckOutcome, String> {
-    let bytes = winhttp_get_bytes(RELEASES_API_URL, true)?;
-    parse_release_response(&bytes, CURRENT_VERSION)
+    match winhttp_get_bytes(RELEASES_API_URL, true)
+        .and_then(|bytes| parse_release_response(&bytes, CURRENT_VERSION))
+    {
+        Ok(outcome) => Ok(outcome),
+        Err(api_err) => match winhttp_head_redirect_location(RELEASES_PAGE_URL)
+            .and_then(|loc| parse_release_redirect_location(&loc, CURRENT_VERSION))
+        {
+            Ok(outcome) => Ok(outcome),
+            Err(_) => Err(api_err),
+        },
+    }
 }
 
 /// 流式下载新版安装包至 `%TEMP%`，通过 `tx` 持续上报进度与完成路径
@@ -451,6 +507,115 @@ fn open_winhttp_request(
 }
 
 #[cfg(target_os = "windows")]
+fn winhttp_head_redirect_location(url: &str) -> Result<String, String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Networking::WinHttp::{
+        WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
+        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE,
+        WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
+        WINHTTP_QUERY_STATUS_CODE,
+    };
+
+    let parsed = parse_http_url(url)?;
+    let ua_w = to_wide_null(USER_AGENT);
+    let session = unsafe {
+        WinHttpOpen(
+            PCWSTR(ua_w.as_ptr()),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        )
+    };
+    if session.is_null() {
+        return Err("初始化 WinHTTP 会话失败".to_string());
+    }
+    let session = WinHttpHandle(session);
+    unsafe {
+        let _ = WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 30_000);
+    }
+
+    let host_w = to_wide_null(&parsed.host);
+    let connect = unsafe { WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), parsed.port, 0) };
+    if connect.is_null() {
+        return Err("连接更新服务器失败".to_string());
+    }
+    let connect = WinHttpHandle(connect);
+
+    let method_w = to_wide_null("HEAD");
+    let path_w = to_wide_null(&parsed.path_and_query);
+    let flags = if parsed.is_https {
+        WINHTTP_FLAG_SECURE
+    } else {
+        windows::Win32::Networking::WinHttp::WINHTTP_OPEN_REQUEST_FLAGS(0)
+    };
+    let request = unsafe {
+        WinHttpOpenRequest(
+            connect.0,
+            PCWSTR(method_w.as_ptr()),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            flags,
+        )
+    };
+    if request.is_null() {
+        return Err("创建更新重定向请求失败".to_string());
+    }
+    let request = WinHttpHandle(request);
+
+    // 禁用自动重定向，直接读取 302 Location 头中的目标 tag URL
+    let disable_bytes = WINHTTP_DISABLE_REDIRECTS.to_ne_bytes();
+    unsafe {
+        let _ = WinHttpSetOption(
+            Some(request.0),
+            WINHTTP_OPTION_DISABLE_FEATURE,
+            Some(&disable_bytes),
+        );
+        WinHttpSendRequest(request.0, None, None, 0, 0, 0)
+            .map_err(|e| format!("发送重定向探测请求失败: {e}"))?;
+        WinHttpReceiveResponse(request.0, std::ptr::null_mut())
+            .map_err(|e| format!("接收重定向响应失败: {e}"))?;
+    }
+
+    let mut status_code: u32 = 0;
+    let mut status_len = std::mem::size_of::<u32>() as u32;
+    unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&mut status_code as *mut u32).cast()),
+            &mut status_len,
+            std::ptr::null_mut(),
+        )
+        .map_err(|e| format!("读取重定向状态码失败: {e}"))?;
+    }
+    if !matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+        return Err(format!("重定向探测返回非预期状态码 HTTP {status_code}"));
+    }
+
+    let mut loc_buf = [0u16; 1024];
+    let mut byte_len = (loc_buf.len() * 2) as u32;
+    unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_LOCATION,
+            PCWSTR::null(),
+            Some(loc_buf.as_mut_ptr().cast()),
+            &mut byte_len,
+            std::ptr::null_mut(),
+        )
+        .map_err(|e| format!("读取 Location 头失败: {e}"))?;
+    }
+    let chars = (byte_len as usize) / 2;
+    let location = String::from_utf16_lossy(&loc_buf[..chars]);
+    Ok(location.trim().trim_end_matches('\0').to_string())
+}
+
+#[cfg(target_os = "windows")]
 fn winhttp_get_bytes(url: &str, accept_github_json: bool) -> Result<Vec<u8>, String> {
     use windows::Win32::Networking::WinHttp::{WinHttpQueryDataAvailable, WinHttpReadData};
 
@@ -560,6 +725,11 @@ fn winhttp_download_to_file(
 }
 
 #[cfg(not(target_os = "windows"))]
+fn winhttp_head_redirect_location(_url: &str) -> Result<String, String> {
+    Err("仅支持在 Windows 平台检查更新".to_string())
+}
+
+#[cfg(not(target_os = "windows"))]
 fn winhttp_get_bytes(_url: &str, _accept_github_json: bool) -> Result<Vec<u8>, String> {
     Err("仅支持在 Windows 平台检查更新".to_string())
 }
@@ -651,5 +821,39 @@ mod tests {
         );
         assert_eq!(sanitize_installer_filename("evil.bat"), None);
         assert_eq!(sanitize_installer_filename("../evil.exe"), None);
+    }
+
+    #[test]
+    fn redirect_location_fallback_parses_newer_and_up_to_date() {
+        let outcome = parse_release_redirect_location(
+            "https://github.com/byqy/FlashMusic/releases/tag/v1.3.0",
+            "1.2.0",
+        )
+        .unwrap();
+        match outcome {
+            UpdateCheckOutcome::UpdateAvailable(info) => {
+                assert_eq!(info.version, "1.3.0");
+                assert_eq!(info.tag_name, "v1.3.0");
+                assert_eq!(
+                    info.download_url.as_deref(),
+                    Some(
+                        "https://github.com/byqy/FlashMusic/releases/download/v1.3.0/FlashMusic_1.3.0_x64-setup.exe"
+                    )
+                );
+            }
+            _ => panic!("expected UpdateAvailable"),
+        }
+
+        let same = parse_release_redirect_location(
+            "https://github.com/byqy/FlashMusic/releases/tag/v1.2.0",
+            "1.2.0",
+        )
+        .unwrap();
+        assert_eq!(
+            same,
+            UpdateCheckOutcome::UpToDate {
+                current_version: "1.2.0".to_string()
+            }
+        );
     }
 }

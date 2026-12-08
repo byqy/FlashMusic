@@ -96,9 +96,12 @@
     },
     {
       "key": "source",
-      "label": "默认数据源",
+      "label": { "zh": "默认数据源", "en": "Default Source", "ru": "Источник" },
       "type": "select",
       "options": ["all", "source_a", "source_b"],
+      "option_labels": {
+        "all": { "zh": "全部", "en": "All", "ru": "Все" }
+      },
       "default": "all"
     },
     {
@@ -124,7 +127,13 @@
 }
 ```
 
-### 2.1 `command` 解析规则
+### 2.1 清单多语言支持（`LocalizedText`，完全向后兼容）
+- `plugin.json` 中所有展示给用户的文本字段——`name`、`description`、`slots[].label`、`slots[].tooltip`、`settings[].label` 以及 `settings[].option_labels` 的值——均支持**纯字符串**或**语言映射对象** `{"zh": "...", "en": "...", "ru": "..."}`。
+- 用户在设置页切换界面语言（中文 / English / Русский / 跟随系统）时，插件卡片、槽位标题/提示与配置表单文案会**即时切换**，无需重启。
+- 缺失当前语言时的回退顺序：当前语言 → `en` → `zh` → `ru` → 首个非空值。
+- `settings[].options` 始终保存稳定的内部配置键值（如 `"lossless"` / `"all"`），如需多语言展示选项名称，请通过可选的 `option_labels` 提供映射，避免切换语言导致已保存配置失效。
+
+### 2.2 `command` 解析规则
 - 宿主先检查 `<plugin-dir>/<command[0]>` 是否为存在的文件；若存在则直接执行该相对路径可执行文件（例如 `["my-plugin.exe"]`），否则交由系统 `PATH` 查找（例如 `["python", "main.py"]`）。
 - 子进程工作目录固定为 `<plugin-dir>`，Windows 下自动附带 `CREATE_NO_WINDOW`（不会闪现黑框）。
 - `timeout_ms` 合法范围 `1000..=300000`（默认 `30000`）；后台 `hooks` 调用的超时会被宿主额外收紧至 `<= 5000ms`。

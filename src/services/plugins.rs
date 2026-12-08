@@ -93,14 +93,79 @@ pub enum SlotMount {
     LyricsContextMenu,
 }
 
+/// 支持纯字符串或按语言代码映射（`{"zh": "...", "en": "...", "ru": "..."}`）的国际化文本字段
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum LocalizedText {
+    Plain(String),
+    Map(HashMap<String, String>),
+}
+
+impl Default for LocalizedText {
+    fn default() -> Self {
+        Self::Plain(String::new())
+    }
+}
+
+impl From<&str> for LocalizedText {
+    fn from(s: &str) -> Self {
+        Self::Plain(s.to_string())
+    }
+}
+
+impl From<String> for LocalizedText {
+    fn from(s: String) -> Self {
+        Self::Plain(s)
+    }
+}
+
+impl LocalizedText {
+    /// 按当前语言代码（`"zh"` / `"en"` / `"ru"`）解析展示文本。
+    /// 回退顺序：精确匹配 → `"en"` → `"zh"` → `"ru"` → 首个非空值。
+    pub fn resolve(&self, lang: &str) -> &str {
+        match self {
+            Self::Plain(s) => s.as_str(),
+            Self::Map(map) => {
+                if let Some(v) = map
+                    .get(lang)
+                    .map(String::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    return v;
+                }
+                for fallback in ["en", "zh", "ru"] {
+                    if let Some(v) = map
+                        .get(fallback)
+                        .map(String::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        return v;
+                    }
+                }
+                map.values()
+                    .map(String::as_str)
+                    .find(|s| !s.trim().is_empty())
+                    .unwrap_or("")
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Plain(s) => s.trim().is_empty(),
+            Self::Map(map) => !map.values().any(|s| !s.trim().is_empty()),
+        }
+    }
+}
+
 /// 插件声明的槽位入口
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PluginSlot {
     pub id: String,
     pub mount: SlotMount,
-    pub label: String,
+    pub label: LocalizedText,
     #[serde(default)]
-    pub tooltip: Option<String>,
+    pub tooltip: Option<LocalizedText>,
     #[serde(default)]
     pub icon: Option<String>,
 }
@@ -136,11 +201,14 @@ impl PluginHook {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PluginSettingField {
     pub key: String,
-    pub label: String,
+    pub label: LocalizedText,
     #[serde(rename = "type", default = "default_setting_type")]
     pub field_type: String,
     #[serde(default)]
     pub options: Vec<String>,
+    /// 可选的 `select` 选项展示文案映射（option_value -> 多语言展示文案；未配置时直接显示 option_value）
+    #[serde(default)]
+    pub option_labels: HashMap<String, LocalizedText>,
     #[serde(default)]
     pub default: String,
 }
@@ -564,13 +632,13 @@ pub struct PluginManifest {
     pub api_version: u32,
     #[serde(default)]
     pub id: String,
-    pub name: String,
+    pub name: LocalizedText,
     #[serde(default = "default_plugin_version")]
     pub version: String,
     #[serde(default)]
     pub author: Option<String>,
     #[serde(default)]
-    pub description: Option<String>,
+    pub description: Option<LocalizedText>,
     #[serde(default)]
     pub permissions: Vec<Permission>,
     /// 可执行入口命令；省略时表示纯声明式插件（零子进程开销）
@@ -639,7 +707,7 @@ impl PluginPack {
         } else {
             Err(format!(
                 "权限拦截：插件「{}」未声明 `{}` 权限",
-                self.manifest.name,
+                self.manifest.name.resolve("zh"),
                 perm.as_str()
             ))
         }
@@ -724,7 +792,7 @@ pub fn scan_plugins_in(root: &Path) -> Vec<PluginPack> {
         let Ok(mut manifest) = serde_json::from_str::<PluginManifest>(clean) else {
             continue;
         };
-        if manifest.api_version != PLUGIN_API_VERSION || manifest.name.trim().is_empty() {
+        if manifest.api_version != PLUGIN_API_VERSION || manifest.name.is_empty() {
             continue;
         }
         // 插件至少应提供可执行命令或静态外观声明之一
@@ -742,7 +810,7 @@ pub fn scan_plugins_in(root: &Path) -> Vec<PluginPack> {
             manifest,
         });
     }
-    out.sort_by(|a, b| a.manifest.name.cmp(&b.manifest.name));
+    out.sort_by(|a, b| a.id.cmp(&b.id));
     out
 }
 
@@ -1093,7 +1161,7 @@ pub async fn invoke_plugin_hook_streaming(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginInstallResult {
     pub plugin_id: String,
-    pub plugin_name: String,
+    pub plugin_name: LocalizedText,
     pub upgraded: bool,
 }
 
@@ -1207,7 +1275,7 @@ pub fn install_plugin_archive(
             manifest.api_version, PLUGIN_API_VERSION
         ));
     }
-    if manifest.name.trim().is_empty() {
+    if manifest.name.is_empty() {
         return Err("plugin.json 缺少有效的 name 字段".to_string());
     }
     let has_static_appearance =
@@ -1478,7 +1546,7 @@ mod tests {
             manifest: PluginManifest {
                 api_version: 1,
                 id: "demo".to_string(),
-                name: "Demo".to_string(),
+                name: LocalizedText::from("Demo"),
                 version: "1.0.0".to_string(),
                 author: None,
                 description: None,
@@ -1627,7 +1695,7 @@ mod tests {
         );
         let res2 = install_plugin_archive(&nested_pkg, &plugins_root).unwrap();
         assert!(res2.upgraded);
-        assert_eq!(res2.plugin_name, "Flat Theme v2");
+        assert_eq!(res2.plugin_name.resolve("en"), "Flat Theme v2");
         assert!(plugins_root.join("flat-theme").join("README.txt").is_file());
 
         // 3. 卸载与非法 ID 拦截
@@ -1675,5 +1743,62 @@ mod tests {
         assert!(install_plugin_archive(&empty_pkg, &plugins_root).is_err());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn localized_text_and_option_labels_resolve_with_fallback() {
+        let json = r#"{
+            "api_version": 1,
+            "id": "i18n-demo",
+            "name": { "zh": "歌曲下载器", "en": "Music Downloader", "ru": "Загрузчик" },
+            "description": { "zh": "下载音乐", "en": "Download music" },
+            "permissions": ["appearance"],
+            "appearance": { "base": "dark" },
+            "slots": [
+                {
+                    "id": "open",
+                    "mount": "titlebar.action",
+                    "label": { "zh": "下载", "en": "Download" },
+                    "tooltip": "Fixed Tooltip"
+                }
+            ],
+            "settings": [
+                {
+                    "key": "quality",
+                    "label": { "zh": "默认音质", "en": "Default Quality" },
+                    "type": "select",
+                    "options": ["lossless", "high"],
+                    "option_labels": {
+                        "lossless": { "zh": "无损", "en": "Lossless" }
+                    },
+                    "default": "high"
+                }
+            ]
+        }"#;
+        let m: PluginManifest = serde_json::from_str(json).unwrap();
+        assert_eq!(m.name.resolve("zh"), "歌曲下载器");
+        assert_eq!(m.name.resolve("en"), "Music Downloader");
+        assert_eq!(m.name.resolve("ru"), "Загрузчик");
+        // ru 缺失时自动回退 en
+        assert_eq!(
+            m.description.as_ref().unwrap().resolve("ru"),
+            "Download music"
+        );
+        assert_eq!(m.slots[0].label.resolve("zh"), "下载");
+        assert_eq!(
+            m.slots[0].tooltip.as_ref().unwrap().resolve("en"),
+            "Fixed Tooltip"
+        );
+        let f = &m.settings[0];
+        assert_eq!(f.label.resolve("en"), "Default Quality");
+        assert_eq!(
+            f.option_labels.get("lossless").unwrap().resolve("zh"),
+            "无损"
+        );
+        assert_eq!(
+            f.option_labels.get("lossless").unwrap().resolve("en"),
+            "Lossless"
+        );
+        assert!(f.option_labels.get("high").is_none());
     }
 }

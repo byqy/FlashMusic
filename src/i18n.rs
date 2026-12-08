@@ -6,6 +6,16 @@ pub enum ResolvedLang {
     Ru,
 }
 
+impl ResolvedLang {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Zh => "zh",
+            Self::En => "en",
+            Self::Ru => "ru",
+        }
+    }
+}
+
 /// 读取 Windows 系统 UI 语言并映射到项目支持的语言；不支持的语言回退中文
 #[cfg(target_os = "windows")]
 pub fn system_language() -> ResolvedLang {

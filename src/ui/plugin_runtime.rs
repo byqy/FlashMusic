@@ -254,15 +254,17 @@ impl App {
         }
     }
 
-    /// 刷新缓存色板、三语文案、托盘菜单与任务栏缩略图按钮
+    /// 刷新缓存色板、三语文案、插件槽位文案、托盘菜单与任务栏缩略图按钮
     pub fn refresh_visuals(&mut self) {
         self.palette = self.resolve_current_palette();
         self.texts = texts(resolve_language(&self.state.language));
+        self.refresh_mounted_slots();
         self.sync_tray_and_taskbar(true);
     }
 
     /// 按 `enabled_ids` 顺序返回指定匿名挂载点的全部已启用插件入口
     pub(super) fn mounted_slots(&self, mount: SlotMount) -> Vec<MountedSlotItem> {
+        let lang = resolve_language(&self.state.language).code();
         let mut out = Vec::new();
         for eid in &self.state.plugins.enabled_ids {
             if let Some(pack) = self.plugin_packs.iter().find(|p| &p.id == eid) {
@@ -274,8 +276,12 @@ impl App {
                         out.push(MountedSlotItem {
                             plugin_id: pack.id.clone(),
                             slot_id: slot.id.clone(),
-                            label: slot.label.clone(),
-                            tooltip: slot.tooltip.clone(),
+                            label: slot.label.resolve(lang).to_string(),
+                            tooltip: slot
+                                .tooltip
+                                .as_ref()
+                                .map(|tt| tt.resolve(lang).to_string())
+                                .filter(|s| !s.trim().is_empty()),
                             icon: slot.icon.clone(),
                         });
                     }

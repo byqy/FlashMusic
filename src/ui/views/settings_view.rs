@@ -15,7 +15,7 @@ use iced::{
     Renderer, Shadow, Size, Theme,
 };
 
-use crate::i18n::Texts;
+use crate::i18n::{resolve_language, Texts};
 use crate::models::{EqSettings, PluginsState};
 use crate::services::default_apps::DefaultAppStatus;
 use crate::services::fonts::SystemFontItem;
@@ -2566,6 +2566,7 @@ fn view_plugins<'a, M: Clone + 'a>(
 ) -> Element<'a, M> {
     let p = props.palette;
     let t = props.texts;
+    let lang = resolve_language(props.language).code();
 
     let mut col = column![row![
         column![
@@ -2634,7 +2635,7 @@ fn view_plugins<'a, M: Clone + 'a>(
         };
         let mut title_row = row![
             icon_svg(chevron_kind, 13.0, p.text_tertiary),
-            text(pack.manifest.name.clone())
+            text(pack.manifest.name.resolve(lang).to_string())
                 .size(13)
                 .font(font_semibold())
                 .color(p.text_primary),
@@ -2751,8 +2752,10 @@ fn view_plugins<'a, M: Clone + 'a>(
 
         if expanded {
             if let Some(ref desc) = pack.manifest.description {
-                if !desc.trim().is_empty() {
-                    card_col = card_col.push(text(desc.clone()).size(11).color(p.text_secondary));
+                let desc_text = desc.resolve(lang).trim();
+                if !desc_text.is_empty() {
+                    card_col =
+                        card_col.push(text(desc_text.to_string()).size(11).color(p.text_secondary));
                 }
             }
 
@@ -2792,12 +2795,13 @@ fn view_plugins<'a, M: Clone + 'a>(
                     let key_f = field.key.clone();
                     let on_cfg = cb.on_plugin_config_change;
 
+                    let field_label = field.label.resolve(lang).to_string();
                     let field_widget: Element<'a, M> = match field.field_type.as_str() {
                         "toggle" => {
                             let is_on = current_val == "true" || current_val == "1";
                             let next_val = if is_on { "false" } else { "true" }.to_string();
                             row![
-                                text(field.label.clone())
+                                text(field_label)
                                     .size(12)
                                     .color(p.text_secondary)
                                     .width(Length::Fill),
@@ -2812,10 +2816,17 @@ fn view_plugins<'a, M: Clone + 'a>(
                             for opt in &field.options {
                                 let sel = opt == &current_val;
                                 let opt_clone = opt.clone();
+                                let opt_display = field
+                                    .option_labels
+                                    .get(opt)
+                                    .map(|l| l.resolve(lang))
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or(opt.as_str())
+                                    .to_string();
                                 let pid_opt = pid_f.clone();
                                 let key_opt = key_f.clone();
                                 opt_row = opt_row.push(
-                                    button(text(opt.clone()).size(11).color(if sel {
+                                    button(text(opt_display).size(11).color(if sel {
                                         p.accent
                                     } else {
                                         p.text_secondary
@@ -2851,7 +2862,7 @@ fn view_plugins<'a, M: Clone + 'a>(
                                 );
                             }
                             row![
-                                text(field.label.clone())
+                                text(field_label)
                                     .size(12)
                                     .color(p.text_secondary)
                                     .width(Length::Fill),
@@ -2886,7 +2897,7 @@ fn view_plugins<'a, M: Clone + 'a>(
                                     }
                                 });
                             column![
-                                text(field.label.clone()).size(11).color(p.text_secondary),
+                                text(field_label).size(11).color(p.text_secondary),
                                 row![
                                     input,
                                     outlined_btn(
@@ -2925,13 +2936,10 @@ fn view_plugins<'a, M: Clone + 'a>(
                                         selection: p.accent_soft,
                                     }
                                 });
-                            column![
-                                text(field.label.clone()).size(11).color(p.text_secondary),
-                                input,
-                            ]
-                            .spacing(4)
-                            .width(Length::Fill)
-                            .into()
+                            column![text(field_label).size(11).color(p.text_secondary), input,]
+                                .spacing(4)
+                                .width(Length::Fill)
+                                .into()
                         }
                     };
                     form_col = form_col.push(field_widget);

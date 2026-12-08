@@ -2903,10 +2903,12 @@ impl App {
                 self.sync_appearance_layers();
                 self.refresh_visuals();
                 self.push_desktop_lyrics_snapshot();
+                let lang = resolve_language(&self.state.language).code();
+                let pname = info.plugin_name.resolve(lang);
                 let msg = if info.upgraded {
-                    self.texts.plugin_upgraded(&info.plugin_name)
+                    self.texts.plugin_upgraded(pname)
                 } else {
-                    self.texts.plugin_installed(&info.plugin_name)
+                    self.texts.plugin_installed(pname)
                 };
                 self.show_toast(msg, "success");
                 Task::none()
@@ -2928,11 +2930,12 @@ impl App {
                 }
                 self.uninstall_confirm = None;
 
+                let lang = resolve_language(&self.state.language).code();
                 let display_name = self
                     .plugin_packs
                     .iter()
                     .find(|p| p.id == plugin_id)
-                    .map(|p| p.manifest.name.clone())
+                    .map(|p| p.manifest.name.resolve(lang).to_string())
                     .unwrap_or_else(|| plugin_id.clone());
                 self.running_hooks.retain(|(pid, _), (_, abort)| {
                     if pid == &plugin_id {
@@ -3078,10 +3081,12 @@ impl App {
                     match res {
                         Ok(info) => {
                             any_ok = true;
+                            let lang = resolve_language(&self.state.language).code();
+                            let pname = info.plugin_name.resolve(lang);
                             let msg = if info.upgraded {
-                                self.texts.plugin_upgraded(&info.plugin_name)
+                                self.texts.plugin_upgraded(pname)
                             } else {
-                                self.texts.plugin_installed(&info.plugin_name)
+                                self.texts.plugin_installed(pname)
                             };
                             last_ok_msg = Some(msg);
                         }

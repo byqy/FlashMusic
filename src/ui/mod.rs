@@ -987,6 +987,9 @@ impl App {
     /// 按需打开或唤起主窗口
     fn open_or_focus_main_window(&mut self) -> Task<Message> {
         if let Some(id) = self.main_window {
+            if let Some(hwnd) = self.main_hwnd {
+                win::force_window_foreground(hwnd);
+            }
             return Task::batch([window::minimize(id, false), window::gain_focus(id)]);
         }
         let w = (self.state.window_size.width as f32).max(600.0);
@@ -1312,6 +1315,7 @@ impl App {
                             let hwnd = win32.hwnd.get();
                             win::apply_win11_rounded_corners(hwnd);
                             win::enable_window_ime(hwnd);
+                            win::force_window_foreground(hwnd);
                             Some(hwnd)
                         }
                         _ => None,

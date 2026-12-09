@@ -360,6 +360,12 @@ impl SystemTray {
                 if let Ok(mut g) = last_click.lock() {
                     *g = Some(Instant::now());
                 }
+                #[cfg(target_os = "windows")]
+                unsafe {
+                    use windows::Win32::System::Threading::GetCurrentProcessId;
+                    use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
+                    let _ = AllowSetForegroundWindow(GetCurrentProcessId());
+                }
                 let _ = tx_ev.send(TrayAppEvent::OpenMain);
             }
             TrayIconEvent::Click {

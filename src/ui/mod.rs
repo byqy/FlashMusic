@@ -165,6 +165,8 @@ pub enum Message {
     WindowFocused(window::Id),
     /// 迷你窗打开完成
     MiniWindowOpened(window::Id),
+    /// 托盘迷你小窗 HWND 就绪（用于鼠标悬浮区精确判定）
+    MiniWindowHwndReady(Option<isize>),
     /// 迷你窗拖动标题栏
     MiniDragWindow,
     /// 迷你窗打开并聚焦主窗口
@@ -411,7 +413,10 @@ pub struct App {
     pub main_window: Option<window::Id>,
     pub main_hwnd: Option<isize>,
     pub mini_window: Option<window::Id>,
+    pub mini_hwnd: Option<isize>,
     pub mini_unfocus_deadline: Option<Instant>,
+    pub mini_hover_leave_deadline: Option<Instant>,
+    pub tray_icon_rect: Option<(i32, i32, i32, i32)>,
     pub tray: Option<SystemTray>,
     pub tray_rx: Option<tokio::sync::mpsc::UnboundedReceiver<TrayAppEvent>>,
     pub taskbar_rx: tokio::sync::mpsc::UnboundedReceiver<TaskbarAction>,
@@ -622,7 +627,10 @@ impl App {
             main_window: Some(main_id),
             main_hwnd: None,
             mini_window: None,
+            mini_hwnd: None,
             mini_unfocus_deadline: None,
+            mini_hover_leave_deadline: None,
+            tray_icon_rect: None,
             tray,
             tray_rx,
             taskbar_rx,
@@ -999,6 +1007,7 @@ impl App {
     /// 在托盘点击物理坐标处弹出（或重定位聚焦）320×190 迷你窗口
     fn show_mini_window_at(&mut self, click_x: i32, click_y: i32) -> Task<Message> {
         self.mini_unfocus_deadline = None;
+        self.mini_hover_leave_deadline = None;
         let (work, scale) = tray::monitor_work_area_at(click_x, click_y);
         let phys_w = (320.0 * scale).round() as i32;
         let phys_h = (190.0 * scale).round() as i32;
@@ -1006,7 +1015,7 @@ impl App {
         let logical_pos = iced::Point::new(px as f32 / scale, py as f32 / scale);
 
         if let Some(id) = self.mini_window {
-            return Task::batch([window::move_to(id, logical_pos), window::gain_focus(id)]);
+            return window::move_to(id, logical_pos);
         }
         let (id, open_task) = window::open(window::Settings {
             size: Size::new(320.0, 190.0),
@@ -1018,7 +1027,15 @@ impl App {
             ..Default::default()
         });
         self.mini_window = Some(id);
+        self.mini_hwnd = None;
         open_task.map(Message::MiniWindowOpened)
+    }
+
+    fn close_mini_window(&mut self) -> Option<Task<Message>> {
+        self.mini_unfocus_deadline = None;
+        self.mini_hover_leave_deadline = None;
+        self.mini_hwnd = None;
+        self.mini_window.take().map(window::close)
     }
 
     fn sync_panel_targets(&mut self, animate: bool) {
@@ -1322,19 +1339,24 @@ impl App {
             Message::MiniWindowOpened(id) => {
                 self.mini_window = Some(id);
                 self.mini_unfocus_deadline = None;
-                Task::batch([
-                    window::run_with_handle(id, |handle| {
-                        use raw_window_handle::RawWindowHandle;
-                        if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-                            let hwnd = win32.hwnd.get();
-                            tray::apply_tool_window_style(hwnd);
-                            win::apply_win11_rounded_corners(hwnd);
-                            win::enable_window_ime(hwnd);
-                        }
-                    })
-                    .discard(),
-                    window::gain_focus(id),
-                ])
+                self.mini_hover_leave_deadline = None;
+                window::run_with_handle(id, |handle| {
+                    use raw_window_handle::RawWindowHandle;
+                    if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                        let hwnd = win32.hwnd.get();
+                        tray::apply_tool_window_style(hwnd);
+                        win::apply_win11_rounded_corners(hwnd);
+                        win::enable_window_ime(hwnd);
+                        Some(hwnd)
+                    } else {
+                        None
+                    }
+                })
+                .map(Message::MiniWindowHwndReady)
+            }
+            Message::MiniWindowHwndReady(hwnd) => {
+                self.mini_hwnd = hwnd;
+                Task::none()
             }
             Message::MiniDragWindow => {
                 if let Some(id) = self.mini_window {
@@ -1344,9 +1366,8 @@ impl App {
             }
             Message::MiniOpenMain => {
                 let mut tasks = Vec::new();
-                if let Some(mid) = self.mini_window.take() {
-                    self.mini_unfocus_deadline = None;
-                    tasks.push(window::close(mid));
+                if let Some(close_task) = self.close_mini_window() {
+                    tasks.push(close_task);
                 }
                 tasks.push(self.open_or_focus_main_window());
                 Task::batch(tasks)
@@ -3579,12 +3600,22 @@ impl App {
                     }
                     self.push_desktop_lyrics_snapshot();
                 }
-                // 迷你窗失焦 80ms 自动关闭
-                if let Some(deadline) = self.mini_unfocus_deadline {
-                    if now >= deadline {
-                        self.mini_unfocus_deadline = None;
-                        if let Some(mid) = self.mini_window.take() {
-                            tasks.push(window::close(mid));
+                // 迷你窗失焦或鼠标离开托盘图标与迷你窗区域后自动收起
+                if self.mini_window.is_some() {
+                    let cursor_inside =
+                        tray::is_cursor_near_mini_or_tray(self.mini_hwnd, self.tray_icon_rect);
+                    if cursor_inside {
+                        self.mini_hover_leave_deadline = None;
+                    } else if self.mini_hover_leave_deadline.is_none() {
+                        self.mini_hover_leave_deadline = Some(now + Duration::from_millis(320));
+                    }
+                    let unfocus_due = self
+                        .mini_unfocus_deadline
+                        .is_some_and(|d| now >= d && !cursor_inside);
+                    let hover_due = self.mini_hover_leave_deadline.is_some_and(|d| now >= d);
+                    if unfocus_due || hover_due {
+                        if let Some(close_task) = self.close_mini_window() {
+                            tasks.push(close_task);
                         }
                     }
                 }
@@ -3597,15 +3628,28 @@ impl App {
                 }
                 for ev in tray_events {
                     match ev {
-                        TrayAppEvent::SingleClick { x, y } => {
+                        TrayAppEvent::HoverShow { x, y, rect } => {
+                            self.tray_icon_rect = Some(rect);
                             tasks.push(self.show_mini_window_at(x, y));
                         }
-                        TrayAppEvent::DoubleClick => {
-                            if let Some(mid) = self.mini_window.take() {
-                                self.mini_unfocus_deadline = None;
-                                tasks.push(window::close(mid));
+                        TrayAppEvent::HoverLeave => {
+                            if self.mini_window.is_some()
+                                && self.mini_hover_leave_deadline.is_none()
+                            {
+                                self.mini_hover_leave_deadline =
+                                    Some(now + Duration::from_millis(320));
+                            }
+                        }
+                        TrayAppEvent::OpenMain => {
+                            if let Some(close_task) = self.close_mini_window() {
+                                tasks.push(close_task);
                             }
                             tasks.push(self.open_or_focus_main_window());
+                        }
+                        TrayAppEvent::CloseMini => {
+                            if let Some(close_task) = self.close_mini_window() {
+                                tasks.push(close_task);
+                            }
                         }
                         TrayAppEvent::MenuToggleLyrics => {
                             tasks.push(self.update(Message::SettingsToggleDesktopLyrics));

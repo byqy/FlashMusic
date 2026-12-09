@@ -1,6 +1,6 @@
-//! Windows 系统托盘、280ms 单双击分流与防遮挡任务栏右键菜单（严格遵守 Shell WM_NULL 协议）
+//! Windows 系统托盘：鼠标悬浮显示迷你小窗、左键单击唤起主窗、右键工作区夹紧菜单（严格遵守 Shell WM_NULL 协议）
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use tokio::sync::mpsc;
 
@@ -9,10 +9,18 @@ use crate::i18n::Texts;
 /// 托盘发往主应用循环的事件
 #[derive(Debug, Clone, Copy)]
 pub enum TrayAppEvent {
-    /// 左键单击（已过 280ms 延迟且非双击尾随），携带物理屏幕坐标
-    SingleClick { x: i32, y: i32 },
-    /// 左键双击：唤起主窗并关闭迷你窗
-    DoubleClick,
+    /// 鼠标悬停在托盘图标上（已过 120ms 防误触延迟），携带物理锚点坐标与图标矩形
+    HoverShow {
+        x: i32,
+        y: i32,
+        rect: (i32, i32, i32, i32),
+    },
+    /// 鼠标离开托盘图标区域
+    HoverLeave,
+    /// 左键单击（或双击）：立即关闭迷你窗并唤起/聚焦主窗口
+    OpenMain,
+    /// 右键打开菜单前先收起迷你窗
+    CloseMini,
     /// 右键菜单：切换桌面歌词开关
     MenuToggleLyrics,
     /// 右键菜单：切换调整桌面歌词位置
@@ -141,6 +149,53 @@ pub fn monitor_work_area_at(_x: i32, _y: i32) -> (WorkArea, f32) {
     )
 }
 
+/// 检测当前鼠标物理坐标是否位于迷你小窗（含 16px 过渡桥接边距）或托盘图标（含 8px 边距）内
+pub fn is_cursor_near_mini_or_tray(
+    mini_hwnd: Option<isize>,
+    tray_rect: Option<(i32, i32, i32, i32)>,
+) -> bool {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::Foundation::{HWND, POINT, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect};
+
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() {
+            return false;
+        }
+        if let Some((l, t, r, b)) = tray_rect {
+            const TRAY_PAD: i32 = 8;
+            if pt.x >= l - TRAY_PAD
+                && pt.x <= r + TRAY_PAD
+                && pt.y >= t - TRAY_PAD
+                && pt.y <= b + TRAY_PAD
+            {
+                return true;
+            }
+        }
+        if let Some(raw) = mini_hwnd {
+            let hwnd = HWND(raw as *mut core::ffi::c_void);
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_ok() {
+                const MINI_BRIDGE_PAD: i32 = 16;
+                if pt.x >= rect.left - MINI_BRIDGE_PAD
+                    && pt.x <= rect.right + MINI_BRIDGE_PAD
+                    && pt.y >= rect.top - MINI_BRIDGE_PAD
+                    && pt.y <= rect.bottom + MINI_BRIDGE_PAD
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (mini_hwnd, tray_rect);
+        false
+    }
+}
+
 /// 为迷你播放器窗口设置 WS_EX_TOOLWINDOW（使其不进任务栏）
 pub fn apply_tool_window_style(hwnd_raw: isize) {
     #[cfg(target_os = "windows")]
@@ -232,48 +287,81 @@ impl SystemTray {
         #[cfg(target_os = "windows")]
         let hmenu_raw = menu.hpopupmenu();
 
-        let pending_single = Arc::new(AtomicBool::new(false));
-        let last_double = Arc::new(Mutex::new(Option::<Instant>::None));
+        let tray_hovered = Arc::new(AtomicBool::new(false));
+        let hover_gen = Arc::new(AtomicU64::new(0));
+        let last_click = Arc::new(Mutex::new(Option::<Instant>::None));
 
         let tx_ev = tx;
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| match event {
-            TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                position,
-                ..
-            } => {
-                pending_single.store(true, Ordering::SeqCst);
-                let pending_c = pending_single.clone();
-                let last_dbl_c = last_double.clone();
+            TrayIconEvent::Enter { position, rect, .. } => {
+                let within_click = last_click
+                    .lock()
+                    .ok()
+                    .and_then(|g| *g)
+                    .map(|t0| t0.elapsed() < Duration::from_millis(450))
+                    .unwrap_or(false);
+                if within_click {
+                    return;
+                }
+                tray_hovered.store(true, Ordering::SeqCst);
+                let gen_id = hover_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                let hovered_c = tray_hovered.clone();
+                let gen_c = hover_gen.clone();
+                let last_click_c = last_click.clone();
                 let tx_c = tx_ev.clone();
-                let px = position.x.round() as i32;
-                let py = position.y.round() as i32;
+
+                let rl = rect.position.x.round() as i32;
+                let rt = rect.position.y.round() as i32;
+                let rw = rect.size.width as i32;
+                let rh = rect.size.height as i32;
+                let (px, py, icon_rect) = if rw > 0 && rh > 0 {
+                    (rl + rw / 2, rt + rh / 2, (rl, rt, rl + rw, rt + rh))
+                } else {
+                    let x = position.x.round() as i32;
+                    let y = position.y.round() as i32;
+                    (x, y, (x - 16, y - 16, x + 16, y + 16))
+                };
+
                 std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(280));
-                    if !pending_c.swap(false, Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(120));
+                    if !hovered_c.load(Ordering::SeqCst) || gen_c.load(Ordering::SeqCst) != gen_id {
                         return;
                     }
-                    let within_double = last_dbl_c
+                    let clicked_recently = last_click_c
                         .lock()
                         .ok()
                         .and_then(|g| *g)
-                        .map(|t0| t0.elapsed() < Duration::from_millis(600))
+                        .map(|t0| t0.elapsed() < Duration::from_millis(450))
                         .unwrap_or(false);
-                    if !within_double {
-                        let _ = tx_c.send(TrayAppEvent::SingleClick { x: px, y: py });
+                    if !clicked_recently {
+                        let _ = tx_c.send(TrayAppEvent::HoverShow {
+                            x: px,
+                            y: py,
+                            rect: icon_rect,
+                        });
                     }
                 });
             }
-            TrayIconEvent::DoubleClick {
+            TrayIconEvent::Leave { .. } => {
+                tray_hovered.store(false, Ordering::SeqCst);
+                hover_gen.fetch_add(1, Ordering::SeqCst);
+                let _ = tx_ev.send(TrayAppEvent::HoverLeave);
+            }
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            }
+            | TrayIconEvent::DoubleClick {
                 button: MouseButton::Left,
                 ..
             } => {
-                pending_single.store(false, Ordering::SeqCst);
-                if let Ok(mut g) = last_double.lock() {
+                tray_hovered.store(false, Ordering::SeqCst);
+                hover_gen.fetch_add(1, Ordering::SeqCst);
+                if let Ok(mut g) = last_click.lock() {
                     *g = Some(Instant::now());
                 }
-                let _ = tx_ev.send(TrayAppEvent::DoubleClick);
+                let _ = tx_ev.send(TrayAppEvent::OpenMain);
             }
             TrayIconEvent::Click {
                 button: MouseButton::Right,
@@ -281,6 +369,12 @@ impl SystemTray {
                 position,
                 ..
             } => {
+                tray_hovered.store(false, Ordering::SeqCst);
+                hover_gen.fetch_add(1, Ordering::SeqCst);
+                if let Ok(mut g) = last_click.lock() {
+                    *g = Some(Instant::now());
+                }
+                let _ = tx_ev.send(TrayAppEvent::CloseMini);
                 #[cfg(target_os = "windows")]
                 {
                     let px = position.x.round() as i32;

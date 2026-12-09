@@ -356,7 +356,7 @@ impl PlayerState {
         self.tracks.iter().position(|t| &t.id == target_id)
     }
 
-    /// 「添加到下一曲」延迟登记：按添加顺序追加到待播放队列末尾（去重防误双击），不改原列表顺序与播放来源
+    /// 「添加到下一曲」延迟登记：按先入后出（LIFO）插入待播放队列队首（最新添加的最先播放，去重并置顶），不改原列表顺序与播放来源
     pub fn play_next_track(&mut self, track_id: &str) {
         if let Some(pos) = self
             .next_up_queue
@@ -365,10 +365,13 @@ impl PlayerState {
         {
             self.next_up_queue.remove(pos);
         }
-        self.next_up_queue.push(NextUpItem {
-            track_id: track_id.to_string(),
-            view_id: self.active_playlist_id.clone(),
-        });
+        self.next_up_queue.insert(
+            0,
+            NextUpItem {
+                track_id: track_id.to_string(),
+                view_id: self.active_playlist_id.clone(),
+            },
+        );
     }
 
     /// 从待播放队列移除指定索引项
@@ -1083,7 +1086,7 @@ mod tests {
         s.mode = PlayMode::LoopOne;
         s.prepare_play_at(0, true, false);
 
-        // 连续点击「添加到下一曲」登记 t3、t2，按 FIFO 依次播放且原列表顺序保持 [t1, t2, t3] 不变
+        // 连续点击「添加到下一曲」先登记 t3、再登记 t2，按先入后出（LIFO）依次播放 t2 -> t3，且原列表顺序保持 [t1, t2, t3] 不变
         s.play_next_track("t3");
         s.play_next_track("t2");
         assert_eq!(s.next_up_queue.len(), 2);
@@ -1092,9 +1095,9 @@ mod tests {
             vec!["t1", "t2", "t3"]
         );
 
-        // 第一次 next 优先命中 t3，第二次命中 t2，列表顺序依然不变
-        assert_eq!(s.resolve_next_track(), Some(2));
+        // 第一次 next 优先命中后加入的 t2，第二次命中先加入的 t3，列表顺序依然不变
         assert_eq!(s.resolve_next_track(), Some(1));
+        assert_eq!(s.resolve_next_track(), Some(2));
         assert!(s.next_up_queue.is_empty());
         assert_eq!(
             s.tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),

@@ -131,6 +131,7 @@ impl App {
                 on_search_hover: Message::SearchBoxHovered,
                 on_search_input: Message::SearchInputChanged,
                 on_clear_search: Message::ClearSearch,
+                on_locate_hover: Message::LocateBtnHovered,
                 on_locate_current: Message::LocateCurrent,
                 on_plugin_slot: Message::PluginSlotClicked,
             },

@@ -87,6 +87,7 @@ pub struct TitleBarCallbacks<M> {
     pub on_search_hover: fn(bool) -> M,
     pub on_search_input: fn(String) -> M,
     pub on_clear_search: M,
+    pub on_locate_hover: fn(bool) -> M,
     pub on_locate_current: M,
     pub on_plugin_slot: fn(String, String) -> M,
 }
@@ -226,12 +227,16 @@ pub fn view<'a, M: Clone + 'a>(
             locate_btn = locate_btn.on_press(cb.on_locate_current.clone());
         }
 
-        bar_row = bar_row.push(app_tooltip(
+        let locate_area = mouse_area(app_tooltip(
             p,
             locate_btn,
             t.locate_current,
             tooltip::Position::Bottom,
-        ));
+        ))
+        .on_enter((cb.on_locate_hover)(true))
+        .on_exit((cb.on_locate_hover)(false));
+
+        bar_row = bar_row.push(locate_area);
 
         let focused = props.search_focused;
         let search_box = container(bar_row)

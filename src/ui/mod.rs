@@ -82,6 +82,7 @@ pub enum Message {
     FocusSearch,
     /// 搜索框悬停进入/离开（用于配合 GlobalMousePressed 捕获 text_input 内部点击）
     SearchBoxHovered(bool),
+    LocateBtnHovered(bool),
     /// 搜索框输入变更
     SearchInputChanged(String),
     /// 点击清空搜索（清空并保持展开与聚焦）
@@ -351,7 +352,9 @@ pub enum Message {
     /// 设置页：切换启动时自动检查更新开关
     SettingsToggleAutoCheckUpdates,
     /// 检查更新（silent=true 时静默检查，仅发现新版本时提示）
-    SettingsCheckUpdates { silent: bool },
+    SettingsCheckUpdates {
+        silent: bool,
+    },
     /// 检查更新完成回调
     UpdateCheckFinished {
         silent: bool,
@@ -448,6 +451,7 @@ pub struct App {
     pub search_expanded: bool,
     pub search_focused: bool,
     pub search_box_hovered: bool,
+    pub locate_btn_hovered: bool,
     pub hovered_panel: Option<PanelKind>,
     pub hovered_handle: Option<HandleSlot>,
     pub handle_fade: HandleFadeAnim,
@@ -655,6 +659,7 @@ impl App {
             search_expanded: false,
             search_focused: false,
             search_box_hovered: false,
+            locate_btn_hovered: false,
             hovered_panel: None,
             hovered_handle: None,
             handle_fade: HandleFadeAnim::new(),
@@ -1264,6 +1269,7 @@ impl App {
                 | Message::HandleExited(_)
                 | Message::CloseButtonHovered(_)
                 | Message::SearchBoxHovered(_)
+                | Message::LocateBtnHovered(_)
                 | Message::VolumeHovered(_)
                 | Message::GlobalCursorMoved(_)
                 | Message::GlobalMousePressed(_)
@@ -1466,6 +1472,9 @@ impl App {
                 Task::none()
             }
             Message::FocusSearch => {
+                if self.locate_btn_hovered {
+                    return Task::none();
+                }
                 self.search_expanded = true;
                 self.search_focused = true;
                 self.sync_search_target(true);
@@ -1473,6 +1482,13 @@ impl App {
             }
             Message::SearchBoxHovered(hovered) => {
                 self.search_box_hovered = hovered;
+                if !hovered {
+                    self.locate_btn_hovered = false;
+                }
+                Task::none()
+            }
+            Message::LocateBtnHovered(hovered) => {
+                self.locate_btn_hovered = hovered;
                 Task::none()
             }
             Message::SearchInputChanged(val) => {
@@ -1515,11 +1531,11 @@ impl App {
                     self.state.active_playlist_id = target_view;
                     self.state.search_query.clear();
                     self.show_settings = false;
-                    // 释放键盘焦点，但保持搜索框点击前的展开宽度不变（防收窄跳动）
+                    // 释放键盘焦点（严禁用 focus_next，否则未聚焦时会反把搜索框聚焦），保持搜索框点击前的展开宽度不变
                     self.search_focused = false;
                     self.rebuild_list_cache();
                     return Task::batch([
-                        iced::widget::focus_next(),
+                        unfocus_all_inputs(),
                         self.scroll_to_current_track_task(),
                     ]);
                 }
@@ -1893,13 +1909,18 @@ impl App {
             }
             Message::GlobalMousePressed(win_id) => {
                 if Some(win_id) == self.main_window && !self.show_settings {
-                    if self.state.search_visible() && self.search_box_hovered {
+                    if self.state.search_visible()
+                        && self.search_box_hovered
+                        && !self.locate_btn_hovered
+                    {
                         if !self.search_expanded {
                             self.search_expanded = true;
                             self.search_focused = true;
                             self.sync_search_target(true);
                         }
-                    } else if self.search_focused || self.search_expanded {
+                    } else if !self.locate_btn_hovered
+                        && (self.search_focused || self.search_expanded)
+                    {
                         // 点击搜索框以外任意区域（含顶部栏、歌曲侧栏、歌曲列表、歌词区、控制栏）即失焦并在无词时收起
                         self.search_focused = false;
                         if self.state.search_query.is_empty() && self.search_expanded {
@@ -1971,16 +1992,22 @@ impl App {
                 }
                 let search_visible = !self.show_settings && self.state.search_visible();
                 let search_cx = self.window_size.width * 0.5;
+                let search_right = search_cx + self.search_anim.current * 0.5;
                 let in_search_box = search_visible
                     && pt.y <= 42.0
                     && (pt.x - search_cx).abs() <= self.search_anim.current * 0.5 + 8.0;
-                if in_search_box {
+                // 搜索框最右侧 32px 为「定位当前播放歌曲」按钮，触摸该按钮不得展开或聚焦搜索框
+                let in_locate_btn = in_search_box && pt.x >= search_right - 32.0;
+                if in_search_box && !in_locate_btn {
                     if !self.search_expanded {
                         self.search_expanded = true;
                         self.search_focused = true;
                         self.sync_search_target(true);
                     }
-                } else if !self.show_settings && (self.search_focused || self.search_expanded) {
+                } else if !in_locate_btn
+                    && !self.show_settings
+                    && (self.search_focused || self.search_expanded)
+                {
                     // 触摸搜索框以外任意区域（含顶部栏、列表、歌词与控制栏）即失焦并在无词时收起
                     self.search_focused = false;
                     if self.state.search_query.is_empty() && self.search_expanded {
@@ -3897,6 +3924,31 @@ impl App {
             Message::Noop => Task::none(),
         }
     }
+}
+
+/// 安全释放所有输入框的键盘焦点（不会像 `focus_next` 那样在未聚焦时反向聚焦到搜索框）
+fn unfocus_all_inputs<T: Send + 'static>() -> Task<T> {
+    struct UnfocusAll;
+    impl<T> iced::advanced::widget::Operation<T> for UnfocusAll {
+        fn focusable(
+            &mut self,
+            state: &mut dyn iced::advanced::widget::operation::Focusable,
+            _id: Option<&iced::advanced::widget::Id>,
+        ) {
+            if state.is_focused() {
+                state.unfocus();
+            }
+        }
+        fn container(
+            &mut self,
+            _id: Option<&iced::advanced::widget::Id>,
+            _bounds: iced::Rectangle,
+            operate_on_children: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation<T>),
+        ) {
+            operate_on_children(self);
+        }
+    }
+    iced::advanced::widget::operate(UnfocusAll)
 }
 
 #[cfg(test)]

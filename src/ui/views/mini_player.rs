@@ -264,7 +264,7 @@ pub fn view<'a, M: Clone + 'a>(
     let drag_title = mouse_area(
         container(
             text("FlashMusic")
-                .size(11)
+                .size(crate::ui::theme::fs(11.0))
                 .font(font_semibold())
                 .color(p.text_secondary),
         )
@@ -318,7 +318,7 @@ pub fn view<'a, M: Clone + 'a>(
     // 2. 歌曲标题行
     let title_row = container(
         text(props.track_title.unwrap_or(t.no_songs))
-            .size(12)
+            .size(crate::ui::theme::fs(12.0))
             .font(font_semibold())
             .color(if has_track {
                 p.text_primary
@@ -340,7 +340,7 @@ pub fn view<'a, M: Clone + 'a>(
         row![
             container(
                 text(format_time(props.position))
-                    .size(10)
+                    .size(crate::ui::theme::fs(10.0))
                     .font(Font::with_name("Segoe UI"))
                     .color(p.text_tertiary),
             )
@@ -356,7 +356,7 @@ pub fn view<'a, M: Clone + 'a>(
             .height(16.0),
             container(
                 text(format_time(props.duration))
-                    .size(10)
+                    .size(crate::ui::theme::fs(10.0))
                     .font(Font::with_name("Segoe UI"))
                     .color(p.text_tertiary),
             )

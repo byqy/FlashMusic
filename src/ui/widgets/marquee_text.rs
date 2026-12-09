@@ -5,7 +5,7 @@ use iced::widget::canvas::{self, Canvas, Frame, Geometry, Text as CanvasText};
 use iced::widget::text;
 use iced::{Color, Element, Font, Length, Point, Rectangle, Renderer, Theme};
 
-use crate::ui::theme::font_regular;
+use crate::ui::theme::{font_regular, fs};
 use crate::utils::marquee::marquee_metrics;
 
 /// 估算指定字号下中英文混排单行文本的近似像素宽度
@@ -202,6 +202,7 @@ pub fn gradient_text<'a, M: 'a>(
     to: Color,
     font: Font,
 ) -> Element<'a, M> {
+    let font_size = fs(font_size);
     let s = content.into();
     let est_w = estimate_text_width_px(&s, font_size).ceil().max(12.0) + 4.0;
     Canvas::new(MarqueeTextProgram {
@@ -229,6 +230,7 @@ pub fn marquee_text_styled<'a, M: 'a>(
     elapsed_secs: f32,
     max_width_hint: f32,
 ) -> Element<'a, M> {
+    let font_size = fs(font_size);
     let s = content.into();
     let est_w = estimate_text_width_px(&s, font_size);
     let hint = max_width_hint.max(24.0);

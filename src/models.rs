@@ -5,6 +5,19 @@ use std::collections::HashMap;
 pub const APP_IDENTIFIER: &str = "xyz.byqy.flashmusic";
 /// 桌面歌词默认字号
 pub const DEFAULT_DESKTOP_LYRICS_FONT_SIZE: u32 = 24;
+/// 软件界面默认字体缩放百分比（100% = 原始 1:1 字号，范围 80%..=130%）
+pub const DEFAULT_UI_FONT_SCALE: u32 = 100;
+pub const MIN_UI_FONT_SCALE: u32 = 80;
+pub const MAX_UI_FONT_SCALE: u32 = 130;
+
+/// 归一化软件界面字体缩放百分比（0 回退默认 100%，其余钳位到 80..=130）
+pub fn normalize_ui_font_scale(scale: u32) -> u32 {
+    if scale == 0 {
+        DEFAULT_UI_FONT_SCALE
+    } else {
+        scale.clamp(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE)
+    }
+}
 
 /// 歌曲信息
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -125,6 +138,9 @@ fn default_accent_color() -> String {
 fn default_desktop_lyrics_font_size() -> u32 {
     DEFAULT_DESKTOP_LYRICS_FONT_SIZE
 }
+fn default_ui_font_scale() -> u32 {
+    DEFAULT_UI_FONT_SCALE
+}
 fn default_auto_check_updates() -> bool {
     true
 }
@@ -166,6 +182,8 @@ pub struct PersistedState {
     pub accent_color: String,
     #[serde(default)]
     pub font_family: Option<String>,
+    #[serde(default = "default_ui_font_scale")]
+    pub ui_font_scale: u32,
     #[serde(default)]
     pub playlists: Vec<Playlist>,
     #[serde(default)]
@@ -209,6 +227,7 @@ impl Default for PersistedState {
             close_behavior: default_close_behavior(),
             accent_color: default_accent_color(),
             font_family: None,
+            ui_font_scale: DEFAULT_UI_FONT_SCALE,
             playlists: Vec::new(),
             favorite_track_ids: Vec::new(),
             active_playlist_id: None,
@@ -332,5 +351,14 @@ mod tests {
             state.desktop_lyrics_position,
             Some(LyricPosition { x: 120, y: -40 })
         );
+    }
+
+    #[test]
+    fn ui_font_scale_normalizes_zero_and_clamps_range() {
+        assert_eq!(normalize_ui_font_scale(0), DEFAULT_UI_FONT_SCALE);
+        assert_eq!(normalize_ui_font_scale(50), MIN_UI_FONT_SCALE);
+        assert_eq!(normalize_ui_font_scale(100), 100);
+        assert_eq!(normalize_ui_font_scale(115), 115);
+        assert_eq!(normalize_ui_font_scale(200), MAX_UI_FONT_SCALE);
     }
 }

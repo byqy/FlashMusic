@@ -253,13 +253,14 @@ impl<M: Clone> canvas::Program<M> for LyricsCanvas<'_, M> {
             let is_hovered =
                 cursor.position().is_some() && state.hovered_line == Some(i) && !is_active;
 
-            let font_size = if is_active {
+            let base_font_size = if is_active {
                 15.0 + 6.0 * ease
             } else if is_prev {
                 21.0 - 6.0 * ease
             } else {
                 15.0
             };
+            let font_size = crate::ui::theme::fs(base_font_size);
             let font = if is_active {
                 font_semibold()
             } else {
@@ -383,7 +384,7 @@ pub fn view<'a, M: Clone + 'a>(
 
     let header = container(
         text(props.track_title.unwrap_or(t.lyrics))
-            .size(13)
+            .size(crate::ui::theme::fs(13.0))
             .font(font_semibold())
             .color(p.text_secondary)
             .wrapping(Wrapping::None),
@@ -394,7 +395,41 @@ pub fn view<'a, M: Clone + 'a>(
     .align_y(Alignment::Center);
 
     let body: Element<'a, M> = if props.lyrics.is_empty() {
-        let add_btn = button(text(t.add_lyrics_folder).size(12).color(p.accent))
+        let add_btn = button(
+            text(t.add_lyrics_folder)
+                .size(crate::ui::theme::fs(12.0))
+                .color(p.accent),
+        )
+        .padding([6, 14])
+        .style(move |_theme: &Theme, status: button::Status| {
+            let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: if h {
+                    Some(Background::Color(p.accent_soft))
+                } else {
+                    None
+                },
+                text_color: p.accent,
+                border: Border {
+                    color: p.accent,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                shadow: Shadow::default(),
+            }
+        })
+        .on_press(on_add_lyrics_folder);
+
+        let mut action_row = row![add_btn].spacing(8).align_y(Alignment::Center);
+        // 匿名插件挂载点：lyrics.empty（无插件注册时不渲染任何元素）
+        for slot in props.plugin_slots {
+            let pid = slot.plugin_id.clone();
+            let sid = slot.slot_id.clone();
+            let slot_btn = button(
+                text(slot.label.clone())
+                    .size(crate::ui::theme::fs(12.0))
+                    .color(p.accent),
+            )
             .padding([6, 14])
             .style(move |_theme: &Theme, status: button::Status| {
                 let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
@@ -413,40 +448,18 @@ pub fn view<'a, M: Clone + 'a>(
                     shadow: Shadow::default(),
                 }
             })
-            .on_press(on_add_lyrics_folder);
-
-        let mut action_row = row![add_btn].spacing(8).align_y(Alignment::Center);
-        // 匿名插件挂载点：lyrics.empty（无插件注册时不渲染任何元素）
-        for slot in props.plugin_slots {
-            let pid = slot.plugin_id.clone();
-            let sid = slot.slot_id.clone();
-            let slot_btn = button(text(slot.label.clone()).size(12).color(p.accent))
-                .padding([6, 14])
-                .style(move |_theme: &Theme, status: button::Status| {
-                    let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
-                    button::Style {
-                        background: if h {
-                            Some(Background::Color(p.accent_soft))
-                        } else {
-                            None
-                        },
-                        text_color: p.accent,
-                        border: Border {
-                            color: p.accent,
-                            width: 1.0,
-                            radius: 6.0.into(),
-                        },
-                        shadow: Shadow::default(),
-                    }
-                })
-                .on_press(on_plugin_slot(pid, sid));
+            .on_press(on_plugin_slot(pid, sid));
             action_row = action_row.push(slot_btn);
         }
 
         container(
             column![
-                text(t.no_lyrics).size(15).color(p.text_secondary),
-                text(t.no_lyrics_hint).size(12).color(p.text_tertiary),
+                text(t.no_lyrics)
+                    .size(crate::ui::theme::fs(15.0))
+                    .color(p.text_secondary),
+                text(t.no_lyrics_hint)
+                    .size(crate::ui::theme::fs(12.0))
+                    .color(p.text_tertiary),
                 Space::with_height(6.0),
                 action_row,
             ]

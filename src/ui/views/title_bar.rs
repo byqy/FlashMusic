@@ -111,7 +111,7 @@ pub fn view<'a, M: Clone + 'a>(
         Space::with_width(8.0),
         logo,
         text("FlashMusic")
-            .size(12)
+            .size(crate::ui::theme::fs(12.0))
             .font(font_semibold())
             .color(p.text_primary),
     ]
@@ -135,7 +135,7 @@ pub fn view<'a, M: Clone + 'a>(
         let input = text_input(t.search, props.search_query)
             .id(search_input_id())
             .on_input(cb.on_search_input)
-            .size(12)
+            .size(crate::ui::theme::fs(12.0))
             .padding([0, 0])
             .width(Length::Fill)
             .style(

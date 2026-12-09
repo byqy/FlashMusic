@@ -64,7 +64,7 @@ pub fn view_plugin_modal<'a, M: Clone + 'a>(
 
     // 1. 标题行
     let mut title_col = column![text(schema.title.clone())
-        .size(14)
+        .size(crate::ui::theme::fs(14.0))
         .font(font_semibold())
         .color(p.text_primary)]
     .spacing(2)
@@ -72,7 +72,11 @@ pub fn view_plugin_modal<'a, M: Clone + 'a>(
 
     if let Some(ref sub) = schema.subtitle {
         if !sub.trim().is_empty() {
-            title_col = title_col.push(text(sub.clone()).size(11).color(p.text_tertiary));
+            title_col = title_col.push(
+                text(sub.clone())
+                    .size(crate::ui::theme::fs(11.0))
+                    .color(p.text_tertiary),
+            );
         }
     }
 
@@ -128,22 +132,26 @@ pub fn view_plugin_modal<'a, M: Clone + 'a>(
     if props.busy {
         let label = props.progress_msg.unwrap_or(t.scanning);
         let prog_bar = render_progress_bar(p, props.progress, Some(label));
-        let cancel_btn = button(text(t.cancel).size(11).color(p.text_secondary))
-            .padding([4, 10])
-            .style(move |_theme: &Theme, status: button::Status| {
-                let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
-                button::Style {
-                    background: Some(Background::Color(if h { p.hover } else { p.bg_secondary })),
-                    text_color: p.text_secondary,
-                    border: Border {
-                        color: p.border_strong,
-                        width: 1.0,
-                        radius: 5.0.into(),
-                    },
-                    shadow: Shadow::default(),
-                }
-            })
-            .on_press(cb.on_cancel_busy.clone());
+        let cancel_btn = button(
+            text(t.cancel)
+                .size(crate::ui::theme::fs(11.0))
+                .color(p.text_secondary),
+        )
+        .padding([4, 10])
+        .style(move |_theme: &Theme, status: button::Status| {
+            let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: Some(Background::Color(if h { p.hover } else { p.bg_secondary })),
+                text_color: p.text_secondary,
+                border: Border {
+                    color: p.border_strong,
+                    width: 1.0,
+                    radius: 5.0.into(),
+                },
+                shadow: Shadow::default(),
+            }
+        })
+        .on_press(cb.on_cancel_busy.clone());
 
         card_col = card_col.push(
             row![container(prog_bar).width(Length::Fill), cancel_btn]
@@ -167,7 +175,7 @@ pub fn view_plugin_modal<'a, M: Clone + 'a>(
             };
             footer_row = footer_row.push(
                 text(st.clone())
-                    .size(11)
+                    .size(crate::ui::theme::fs(11.0))
                     .color(st_color)
                     .width(Length::Fill),
             );
@@ -259,11 +267,11 @@ fn render_ui_node<'a, M: Clone + 'a>(
                 let k = key.clone();
                 let v = opt.value.clone();
                 let act = action_id.clone();
-                let btn = button(text(opt.label.clone()).size(11).color(if sel {
-                    p.accent
-                } else {
-                    p.text_secondary
-                }))
+                let btn = button(
+                    text(opt.label.clone())
+                        .size(crate::ui::theme::fs(11.0))
+                        .color(if sel { p.accent } else { p.text_secondary }),
+                )
                 .padding([4, 10])
                 .style(move |_theme: &Theme, status: button::Status| {
                     let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
@@ -306,7 +314,7 @@ fn render_ui_node<'a, M: Clone + 'a>(
             let mut input = text_input(placeholder, cur)
                 .id(plugin_modal_input_id(key))
                 .on_input(move |v| on_in(k.clone(), v))
-                .size(12)
+                .size(crate::ui::theme::fs(12.0))
                 .padding([6, 10])
                 .width(Length::Fill)
                 .style(move |_theme: &Theme, status: text_input::Status| {
@@ -329,24 +337,24 @@ fn render_ui_node<'a, M: Clone + 'a>(
             }
 
             let btn_text = button_label.as_deref().unwrap_or(t.confirm);
-            let mut submit_btn = button(text(btn_text).size(12).color(Color::WHITE))
-                .padding([6, 14])
-                .style(move |_theme: &Theme, status: button::Status| {
-                    let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
-                    button::Style {
-                        background: Some(Background::Color(if h {
-                            p.brand_from
-                        } else {
-                            p.accent
-                        })),
-                        text_color: Color::WHITE,
-                        border: Border {
-                            radius: 6.0.into(),
-                            ..Default::default()
-                        },
-                        shadow: Shadow::default(),
-                    }
-                });
+            let mut submit_btn = button(
+                text(btn_text)
+                    .size(crate::ui::theme::fs(12.0))
+                    .color(Color::WHITE),
+            )
+            .padding([6, 14])
+            .style(move |_theme: &Theme, status: button::Status| {
+                let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: Some(Background::Color(if h { p.brand_from } else { p.accent })),
+                    text_color: Color::WHITE,
+                    border: Border {
+                        radius: 6.0.into(),
+                        ..Default::default()
+                    },
+                    shadow: Shadow::default(),
+                }
+            });
             if !props.busy && !action_id.is_empty() {
                 submit_btn = submit_btn.on_press((cb.on_action)(action_id.clone(), None));
             }
@@ -370,7 +378,7 @@ fn render_ui_node<'a, M: Clone + 'a>(
                 .id(plugin_modal_input_id(key))
                 .secure(*secret)
                 .on_input(move |v| on_in(k.clone(), v))
-                .size(12)
+                .size(crate::ui::theme::fs(12.0))
                 .padding([6, 10])
                 .width(Length::Fill)
                 .style(move |_theme: &Theme, status: text_input::Status| {
@@ -389,10 +397,15 @@ fn render_ui_node<'a, M: Clone + 'a>(
                     }
                 });
             if let Some(ref lbl) = label {
-                column![text(lbl.clone()).size(11).color(p.text_secondary), input]
-                    .spacing(4)
-                    .width(Length::Fill)
-                    .into()
+                column![
+                    text(lbl.clone())
+                        .size(crate::ui::theme::fs(11.0))
+                        .color(p.text_secondary),
+                    input
+                ]
+                .spacing(4)
+                .width(Length::Fill)
+                .into()
             } else {
                 input.into()
             }
@@ -417,7 +430,7 @@ fn render_ui_node<'a, M: Clone + 'a>(
             let k = key.clone();
             let on_input = cb.on_input;
             let dropdown = pick_list(options.clone(), selected, move |v| (on_input)(k.clone(), v))
-                .text_size(11.0)
+                .text_size(crate::ui::theme::fs(11.0))
                 .padding([5, 10])
                 .style(move |_theme: &Theme, status: pick_list::Status| {
                     let active = matches!(
@@ -454,7 +467,7 @@ fn render_ui_node<'a, M: Clone + 'a>(
             if let Some(ref lbl) = label {
                 row![
                     text(lbl.clone())
-                        .size(12)
+                        .size(crate::ui::theme::fs(12.0))
                         .color(p.text_secondary)
                         .width(Length::Fill),
                     dropdown,
@@ -477,47 +490,61 @@ fn render_ui_node<'a, M: Clone + 'a>(
         UiNode::List { empty_text, items } => {
             if items.is_empty() {
                 let empty = empty_text.as_deref().unwrap_or(t.no_results);
-                return container(text(empty).size(12).color(p.text_tertiary))
-                    .width(Length::Fill)
-                    .padding([20, 0])
-                    .align_x(Alignment::Center)
-                    .into();
+                return container(
+                    text(empty)
+                        .size(crate::ui::theme::fs(12.0))
+                        .color(p.text_tertiary),
+                )
+                .width(Length::Fill)
+                .padding([20, 0])
+                .align_x(Alignment::Center)
+                .into();
             }
             let mut list_col = column![].spacing(6).width(Length::Fill);
             for item in items {
-                let mut left_col = column![text(item.title.clone()).size(12).color(p.text_primary)]
-                    .spacing(2)
-                    .width(Length::Fill);
+                let mut left_col = column![text(item.title.clone())
+                    .size(crate::ui::theme::fs(12.0))
+                    .color(p.text_primary)]
+                .spacing(2)
+                .width(Length::Fill);
                 if let Some(ref sub) = item.subtitle {
-                    left_col = left_col.push(text(sub.clone()).size(10).color(p.text_tertiary));
+                    left_col = left_col.push(
+                        text(sub.clone())
+                            .size(crate::ui::theme::fs(10.0))
+                            .color(p.text_tertiary),
+                    );
                 }
 
                 let mut item_row = row![left_col].spacing(8).align_y(Alignment::Center);
 
                 if let Some(ref badge) = item.badge {
                     item_row = item_row.push(
-                        container(text(badge.clone()).size(10).color(p.text_secondary))
-                            .padding([2, 6])
-                            .style(move |_theme: &Theme| container::Style {
-                                background: Some(Background::Color(p.bg_primary)),
-                                border: Border {
-                                    color: p.border,
-                                    width: 1.0,
-                                    radius: 4.0.into(),
-                                },
-                                ..Default::default()
-                            }),
+                        container(
+                            text(badge.clone())
+                                .size(crate::ui::theme::fs(10.0))
+                                .color(p.text_secondary),
+                        )
+                        .padding([2, 6])
+                        .style(move |_theme: &Theme| container::Style {
+                            background: Some(Background::Color(p.bg_primary)),
+                            border: Border {
+                                color: p.border,
+                                width: 1.0,
+                                radius: 4.0.into(),
+                            },
+                            ..Default::default()
+                        }),
                     );
                 }
 
                 if let Some(ref act_id) = item.action_id {
                     let disabled = props.busy || item.disabled;
                     let act_lbl = item.action_label.as_deref().unwrap_or(t.confirm);
-                    let mut act_btn = button(text(act_lbl).size(11).color(if disabled {
-                        p.text_tertiary
-                    } else {
-                        p.accent
-                    }))
+                    let mut act_btn = button(
+                        text(act_lbl)
+                            .size(crate::ui::theme::fs(11.0))
+                            .color(if disabled { p.text_tertiary } else { p.accent }),
+                    )
                     .padding([4, 10])
                     .style(move |_theme: &Theme, status: button::Status| {
                         let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
@@ -575,11 +602,11 @@ fn render_modal_button<'a, M: Clone + 'a>(
         "danger" => p.danger,
         _ => p.text_secondary,
     };
-    let mut b = button(text(btn.label.clone()).size(12).color(if disabled {
-        p.text_tertiary
-    } else {
-        text_col
-    }))
+    let mut b = button(
+        text(btn.label.clone())
+            .size(crate::ui::theme::fs(12.0))
+            .color(if disabled { p.text_tertiary } else { text_col }),
+    )
     .padding([6, 12])
     .style(move |_theme: &Theme, status: button::Status| {
         let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
@@ -634,19 +661,23 @@ fn render_alert<'a, M: 'a>(p: UiPalette, content: &str, level: Option<&str>) -> 
         Some("success") => hex_to_color("#10b981"),
         _ => p.accent,
     };
-    container(text(content.to_string()).size(11).color(accent))
-        .width(Length::Fill)
-        .padding([8, 10])
-        .style(move |_theme: &Theme| container::Style {
-            background: Some(Background::Color(with_alpha(accent, 0.12))),
-            border: Border {
-                color: with_alpha(accent, 0.35),
-                width: 1.0,
-                radius: 6.0.into(),
-            },
-            ..Default::default()
-        })
-        .into()
+    container(
+        text(content.to_string())
+            .size(crate::ui::theme::fs(11.0))
+            .color(accent),
+    )
+    .width(Length::Fill)
+    .padding([8, 10])
+    .style(move |_theme: &Theme| container::Style {
+        background: Some(Background::Color(with_alpha(accent, 0.12))),
+        border: Border {
+            color: with_alpha(accent, 0.35),
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        ..Default::default()
+    })
+    .into()
 }
 
 fn render_progress_bar<'a, M: 'a>(
@@ -656,7 +687,11 @@ fn render_progress_bar<'a, M: 'a>(
 ) -> Element<'a, M> {
     let mut col = column![].spacing(4).width(Length::Fill);
     if let Some(lbl) = label {
-        col = col.push(text(lbl.to_string()).size(11).color(p.text_secondary));
+        col = col.push(
+            text(lbl.to_string())
+                .size(crate::ui::theme::fs(11.0))
+                .color(p.text_secondary),
+        );
     }
     if let Some(v) = value {
         let ratio = v.clamp(0.0, 1.0);
@@ -700,17 +735,21 @@ pub fn view_toast<'a, M: 'a>(p: UiPalette, message: &str, level: &str) -> Elemen
         "success" => hex_to_color("#10b981"),
         _ => p.accent,
     };
-    let pill = container(text(message.to_string()).size(12).color(p.text_primary))
-        .padding([7, 14])
-        .style(move |_theme: &Theme| container::Style {
-            background: Some(Background::Color(p.bg_elevated)),
-            border: Border {
-                color: border_col,
-                width: 1.0,
-                radius: 8.0.into(),
-            },
-            ..Default::default()
-        });
+    let pill = container(
+        text(message.to_string())
+            .size(crate::ui::theme::fs(12.0))
+            .color(p.text_primary),
+    )
+    .padding([7, 14])
+    .style(move |_theme: &Theme| container::Style {
+        background: Some(Background::Color(p.bg_elevated)),
+        border: Border {
+            color: border_col,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..Default::default()
+    });
 
     container(pill)
         .width(Length::Fill)
@@ -745,7 +784,9 @@ pub fn view_track_slot_menu<'a, M: Clone + 'a>(
             button(
                 row![
                     icon_svg(IconKind::Plug, 12.0, p.text_secondary),
-                    text(slot.label.clone()).size(12).color(p.text_primary),
+                    text(slot.label.clone())
+                        .size(crate::ui::theme::fs(12.0))
+                        .color(p.text_primary),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
@@ -824,7 +865,9 @@ pub fn view_context_slot_menu<'a, M: Clone + 'a>(
             button(
                 row![
                     icon_svg(IconKind::Plug, 12.0, p.text_secondary),
-                    text(slot.label.clone()).size(12).color(p.text_primary),
+                    text(slot.label.clone())
+                        .size(crate::ui::theme::fs(12.0))
+                        .color(p.text_primary),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),

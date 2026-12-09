@@ -120,13 +120,17 @@ pub fn view<'a, M: Clone + 'a>(
     );
 
     // 3. 分组小标题 "歌单"
-    let section_header =
-        container(text(t.playlists).size(10).color(p.text_tertiary)).padding(Padding {
-            top: 12.0,
-            right: 7.0,
-            bottom: 5.0,
-            left: 7.0,
-        });
+    let section_header = container(
+        text(t.playlists)
+            .size(crate::ui::theme::fs(10.0))
+            .color(p.text_tertiary),
+    )
+    .padding(Padding {
+        top: 12.0,
+        right: 7.0,
+        bottom: 5.0,
+        left: 7.0,
+    });
 
     // 4. 用户歌单滚动列表
     let mut pl_col = column![].spacing(1).width(Length::Fill);
@@ -178,9 +182,13 @@ pub fn view<'a, M: Clone + 'a>(
     if let Some(undo_rec) = props.deleted_undo {
         let undo_msg = t.playlist_deleted(&undo_rec.playlist.name);
         let undo_btn = button(
-            container(text(t.undo).size(11).color(p.accent))
-                .height(Length::Fill)
-                .align_y(Alignment::Center),
+            container(
+                text(t.undo)
+                    .size(crate::ui::theme::fs(11.0))
+                    .color(p.accent),
+            )
+            .height(Length::Fill)
+            .align_y(Alignment::Center),
         )
         .height(20.0)
         .padding([0, 6])
@@ -205,7 +213,7 @@ pub fn view<'a, M: Clone + 'a>(
         let undo_bar = container(
             row![
                 text(undo_msg)
-                    .size(11)
+                    .size(crate::ui::theme::fs(11.0))
                     .color(p.text_secondary)
                     .wrapping(Wrapping::None)
                     .width(Length::Fill),
@@ -248,7 +256,7 @@ pub fn view<'a, M: Clone + 'a>(
         let create_btn = button(
             row![
                 icon_svg(IconKind::Plus, 13.0, p.text_tertiary),
-                text(t.new_playlist).size(12),
+                text(t.new_playlist).size(crate::ui::theme::fs(12.0)),
             ]
             .spacing(6)
             .align_y(Alignment::Center)
@@ -284,7 +292,7 @@ pub fn view<'a, M: Clone + 'a>(
         let slot_btn = button(
             row![
                 icon_svg(IconKind::Plug, 13.0, p.text_tertiary),
-                text(slot.label.clone()).size(12),
+                text(slot.label.clone()).size(crate::ui::theme::fs(12.0)),
             ]
             .spacing(6)
             .align_y(Alignment::Center)
@@ -374,7 +382,7 @@ fn fixed_side_item<'a, M: Clone + 'a>(
         .into()
     } else {
         text(label)
-            .size(12)
+            .size(crate::ui::theme::fs(12.0))
             .font(font_regular())
             .color(fg)
             .wrapping(Wrapping::None)
@@ -389,7 +397,9 @@ fn fixed_side_item<'a, M: Clone + 'a>(
             .align_x(Alignment::Center)
             .align_y(Alignment::Center),
         label_el,
-        text(count.to_string()).size(10).color(count_color),
+        text(count.to_string())
+            .size(crate::ui::theme::fs(10.0))
+            .color(count_color),
     ]
     .spacing(7)
     .align_y(Alignment::Center)
@@ -513,7 +523,7 @@ fn user_playlist_row<'a, M: Clone + 'a>(
         .into()
     } else {
         text(pl.track_ids.len().to_string())
-            .size(10)
+            .size(crate::ui::theme::fs(10.0))
             .color(count_color)
             .into()
     };
@@ -610,7 +620,7 @@ fn inline_input_box<'a, M: Clone + 'a>(
         .id(id)
         .on_input(on_input)
         .on_submit(on_confirm.clone())
-        .size(12)
+        .size(crate::ui::theme::fs(12.0))
         .padding([3, 6])
         .width(Length::Fill)
         .style(
@@ -638,8 +648,11 @@ fn inline_input_box<'a, M: Clone + 'a>(
     let mut col = column![top].spacing(3).width(Length::Fill);
     if let Some(err) = error {
         col = col.push(
-            row![Space::with_width(4.0), text(err).size(10).color(p.danger)]
-                .align_y(Alignment::Center),
+            row![
+                Space::with_width(4.0),
+                text(err).size(crate::ui::theme::fs(10.0)).color(p.danger)
+            ]
+            .align_y(Alignment::Center),
         );
     }
 

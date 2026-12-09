@@ -240,6 +240,12 @@ pub enum Message {
     SettingsSetAccent(String),
     /// 设置页：选择系统已安装字体（None 恢复默认微软雅黑）
     SettingsSelectFont(Option<String>),
+    /// 设置页：调节软件界面字体大小百分比（实时预览）
+    SettingsUiFontScaleChanged(u32),
+    /// 设置页：松手落盘软件界面字体大小
+    SettingsUiFontScaleReleased,
+    /// 设置页：重置软件界面字体大小为默认 100%
+    SettingsUiFontScaleReset,
     /// 设置页：打开系统字体选择弹窗
     SettingsOpenFontPicker,
     /// 设置页：关闭系统字体选择弹窗
@@ -535,6 +541,7 @@ impl App {
         let taskbar_is_dark = win::system_taskbar_is_dark();
         let system_fonts = fonts::list_system_fonts();
         crate::ui::theme::set_active_font(state.font_family.as_deref());
+        crate::ui::theme::set_active_font_scale(state.ui_font_scale);
         let plugin_packs = plugins::scan_plugins();
         let mut appearance_layers: Vec<AppearanceLayer> = Vec::new();
         for enabled_id in &state.plugins.enabled_ids {
@@ -2383,6 +2390,22 @@ impl App {
                 self.state.font_family = normalized;
                 crate::ui::theme::set_active_font(self.state.font_family.as_deref());
                 self.push_desktop_lyrics_snapshot();
+                let _ = storage::save_state(&self.state.to_persisted());
+                Task::none()
+            }
+            Message::SettingsUiFontScaleChanged(pct) => {
+                let normalized = crate::models::normalize_ui_font_scale(pct);
+                self.state.ui_font_scale = normalized;
+                crate::ui::theme::set_active_font_scale(normalized);
+                Task::none()
+            }
+            Message::SettingsUiFontScaleReleased => {
+                let _ = storage::save_state(&self.state.to_persisted());
+                Task::none()
+            }
+            Message::SettingsUiFontScaleReset => {
+                self.state.ui_font_scale = crate::models::DEFAULT_UI_FONT_SCALE;
+                crate::ui::theme::set_active_font_scale(self.state.ui_font_scale);
                 let _ = storage::save_state(&self.state.to_persisted());
                 Task::none()
             }

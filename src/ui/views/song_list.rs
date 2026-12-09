@@ -452,16 +452,24 @@ fn song_row<'a, 'b, M: Clone + 'a>(
             ));
         } else {
             content_row = content_row.push(
-                container(text(dur_text).size(11).color(dur_color))
-                    .width(52.0)
-                    .align_x(Alignment::End),
+                container(
+                    text(dur_text)
+                        .size(crate::ui::theme::fs(11.0))
+                        .color(dur_color),
+                )
+                .width(52.0)
+                .align_x(Alignment::End),
             );
         }
     } else if is_hovered {
         content_row = content_row.push(
-            container(text(dur_text).size(10).color(dur_color))
-                .width(36.0)
-                .align_x(Alignment::End),
+            container(
+                text(dur_text)
+                    .size(crate::ui::theme::fs(10.0))
+                    .color(dur_color),
+            )
+            .width(36.0)
+            .align_x(Alignment::End),
         );
         content_row = content_row.push(Space::with_width(30.0));
     }
@@ -794,8 +802,14 @@ pub fn view_playlist_menu<'a, M: Clone + 'a>(
     let mut list_col = column![].spacing(1).width(Length::Fill);
 
     if playlists.is_empty() {
-        list_col = list_col
-            .push(container(text(t.no_playlists).size(11).color(p.text_tertiary)).padding([6, 6]));
+        list_col = list_col.push(
+            container(
+                text(t.no_playlists)
+                    .size(crate::ui::theme::fs(11.0))
+                    .color(p.text_tertiary),
+            )
+            .padding([6, 6]),
+        );
     } else {
         for pl in playlists {
             let contains = pl.track_ids.iter().any(|id| id == track_id);
@@ -844,7 +858,7 @@ pub fn view_playlist_menu<'a, M: Clone + 'a>(
             .id(menu_create_playlist_input_id())
             .on_input(on_create_input)
             .on_submit(on_create_confirm.clone())
-            .size(11)
+            .size(crate::ui::theme::fs(11.0))
             .padding([3, 5])
             .width(Length::Fill)
             .style(
@@ -869,14 +883,14 @@ pub fn view_playlist_menu<'a, M: Clone + 'a>(
         .align_y(Alignment::Center)]
         .spacing(2);
         if let Some(err) = create_error {
-            c = c.push(text(err).size(10).color(p.danger));
+            c = c.push(text(err).size(crate::ui::theme::fs(10.0)).color(p.danger));
         }
         c.into()
     } else {
         button(
             row![
                 icon_svg(IconKind::Plus, 12.0, p.text_tertiary),
-                text(t.new_playlist).size(11),
+                text(t.new_playlist).size(crate::ui::theme::fs(11.0)),
             ]
             .spacing(5)
             .align_y(Alignment::Center)
@@ -907,7 +921,12 @@ pub fn view_playlist_menu<'a, M: Clone + 'a>(
 
     let menu_card = container(
         column![
-            container(text(t.add_to_playlist).size(10).color(p.text_tertiary)).padding([2, 6]),
+            container(
+                text(t.add_to_playlist)
+                    .size(crate::ui::theme::fs(10.0))
+                    .color(p.text_tertiary)
+            )
+            .padding([2, 6]),
             container(scroll_list).max_height(168.0),
             container(Space::with_height(1.0))
                 .width(Length::Fill)
@@ -1009,7 +1028,7 @@ fn renaming_track_row<'a, M: Clone + 'a>(
         .id(rename_track_input_id())
         .on_input(on_input)
         .on_submit(on_confirm.clone())
-        .size(12)
+        .size(crate::ui::theme::fs(12.0))
         .padding([3, 6])
         .width(Length::Fill)
         .style(
@@ -1036,7 +1055,7 @@ fn renaming_track_row<'a, M: Clone + 'a>(
 
     let mut col = column![top].spacing(3).width(Length::Fill);
     let height = if let Some(err) = error {
-        col = col.push(text(err).size(10).color(p.danger));
+        col = col.push(text(err).size(crate::ui::theme::fs(10.0)).color(p.danger));
         52.0
     } else {
         ROW_HEIGHT
@@ -1075,13 +1094,19 @@ fn empty_state_view<'a, 'b, M: Clone + 'a>(
             64.0,
             with_alpha(p.text_tertiary, 0.50)
         ),
-        text(title).size(14).color(p.text_secondary),
+        text(title)
+            .size(crate::ui::theme::fs(14.0))
+            .color(p.text_secondary),
     ]
     .spacing(10)
     .align_x(Alignment::Center);
 
     if let Some(h) = hint {
-        col = col.push(text(h).size(12).color(p.text_tertiary));
+        col = col.push(
+            text(h)
+                .size(crate::ui::theme::fs(12.0))
+                .color(p.text_tertiary),
+        );
     }
 
     // 仅当曲库完全为空且无搜索词时显示「＋ 添加歌曲」实心主题色按钮
@@ -1089,7 +1114,9 @@ fn empty_state_view<'a, 'b, M: Clone + 'a>(
         let add_btn = button(
             row![
                 icon_svg(IconKind::Plus, 14.0, Color::WHITE),
-                text(t.add_songs).size(12).color(Color::WHITE),
+                text(t.add_songs)
+                    .size(crate::ui::theme::fs(12.0))
+                    .color(Color::WHITE),
             ]
             .spacing(6)
             .align_y(Alignment::Center),

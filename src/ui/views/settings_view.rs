@@ -101,6 +101,7 @@ pub struct SettingsViewProps<'a> {
     pub theme: &'a str,
     pub system_fonts: &'a [SystemFontItem],
     pub font_family: Option<&'a str>,
+    pub ui_font_scale: u32,
     pub font_picker_open: bool,
     pub font_search: &'a str,
     pub accent_color: &'a str,
@@ -140,6 +141,9 @@ pub struct SettingsViewCallbacks<M> {
     pub on_select_tab: fn(SettingsTab) -> M,
     pub on_set_theme: fn(&'static str) -> M,
     pub on_select_font: fn(Option<String>) -> M,
+    pub on_ui_font_scale_change: fn(u32) -> M,
+    pub on_ui_font_scale_release: M,
+    pub on_ui_font_scale_reset: M,
     pub on_open_font_picker: M,
     pub on_close_font_picker: M,
     pub on_font_search_input: fn(String) -> M,
@@ -870,7 +874,7 @@ pub fn view<'a, M: Clone + 'a>(
             row![
                 back_btn,
                 text(t.settings_title)
-                    .size(13)
+                    .size(crate::ui::theme::fs(13.0))
                     .font(font_semibold())
                     .color(p.text_primary),
             ]
@@ -905,7 +909,10 @@ pub fn view<'a, M: Clone + 'a>(
         let tab_label: Element<'a, M> = if active {
             gradient_text(label, 12.0, p.brand_from, p.brand_to, font_regular())
         } else {
-            text(label).size(12).color(p.text_secondary).into()
+            text(label)
+                .size(crate::ui::theme::fs(12.0))
+                .color(p.text_secondary)
+                .into()
         };
         let btn = nav_item_button(
             p,
@@ -1012,7 +1019,7 @@ pub fn view<'a, M: Clone + 'a>(
         let hex_input = text_input("#8b5cf6", props.color_picker_hex)
             .on_input(cb.on_color_hex_input)
             .on_submit(cb.on_color_picker_confirm.clone())
-            .size(12)
+            .size(crate::ui::theme::fs(12.0))
             .padding([6, 8])
             .width(104.0)
             .style(move |_theme: &Theme, status: text_input::Status| {
@@ -1060,7 +1067,7 @@ pub fn view<'a, M: Clone + 'a>(
 
         let picker_header = row![
             text(t.custom_color)
-                .size(12)
+                .size(crate::ui::theme::fs(12.0))
                 .font(font_semibold())
                 .color(p.text_primary)
                 .width(Length::Fill),
@@ -1168,7 +1175,7 @@ pub fn view<'a, M: Clone + 'a>(
 
         let modal_header = row![
             text(t.font_modal_title)
-                .size(13)
+                .size(crate::ui::theme::fs(13.0))
                 .font(font_semibold())
                 .color(p.text_primary)
                 .width(Length::Fill),
@@ -1179,7 +1186,7 @@ pub fn view<'a, M: Clone + 'a>(
         let search_input = text_input(t.font_search_placeholder, props.font_search)
             .id(font_search_input_id())
             .on_input(cb.on_font_search_input)
-            .size(12)
+            .size(crate::ui::theme::fs(12.0))
             .padding([7, 10])
             .width(Length::Fill)
             .style(move |_theme: &Theme, status: text_input::Status| {
@@ -1259,7 +1266,9 @@ pub fn view<'a, M: Clone + 'a>(
                 modal_header,
                 search_input,
                 font_scroll,
-                text(t.font_hint).size(11).color(p.text_tertiary),
+                text(t.font_hint)
+                    .size(crate::ui::theme::fs(11.0))
+                    .color(p.text_tertiary),
             ]
             .spacing(10),
         )
@@ -1321,11 +1330,13 @@ fn view_general<'a, M: Clone + 'a>(
     } else {
         t.check_updates
     };
-    let mut check_btn = button(text(check_label).size(11).color(if is_busy {
-        p.text_tertiary
-    } else {
-        p.text_primary
-    }))
+    let mut check_btn = button(text(check_label).size(crate::ui::theme::fs(11.0)).color(
+        if is_busy {
+            p.text_tertiary
+        } else {
+            p.text_primary
+        },
+    ))
     .padding([4, 10])
     .style(move |_theme: &Theme, status| {
         let hovered = matches!(status, button::Status::Hovered) && !is_busy;
@@ -1350,18 +1361,20 @@ fn view_general<'a, M: Clone + 'a>(
     let mut about_col = column![
         row![
             text("FlashMusic")
-                .size(14)
+                .size(crate::ui::theme::fs(14.0))
                 .font(font_semibold())
                 .color(p.text_primary),
             text(format!("v{CURRENT_VERSION}"))
-                .size(11)
+                .size(crate::ui::theme::fs(11.0))
                 .color(p.text_tertiary),
             Space::with_width(Length::Fill),
             check_btn,
         ]
         .spacing(8)
         .align_y(Alignment::Center),
-        text(t.about_desc).size(12).color(p.text_secondary),
+        text(t.about_desc)
+            .size(crate::ui::theme::fs(12.0))
+            .color(p.text_secondary),
     ]
     .spacing(6);
 
@@ -1369,12 +1382,16 @@ fn view_general<'a, M: Clone + 'a>(
     match props.update_status {
         UpdateUiStatus::Idle | UpdateUiStatus::Checking => {}
         UpdateUiStatus::UpToDate => {
-            about_col = about_col.push(text(t.update_up_to_date).size(11).color(p.accent));
+            about_col = about_col.push(
+                text(t.update_up_to_date)
+                    .size(crate::ui::theme::fs(11.0))
+                    .color(p.accent),
+            );
         }
         UpdateUiStatus::Available(info) => {
             let mut action_row = row![
                 text(t.update_available(&info.version))
-                    .size(11)
+                    .size(crate::ui::theme::fs(11.0))
                     .font(font_semibold())
                     .color(p.accent),
                 Space::with_width(Length::Fill),
@@ -1385,7 +1402,7 @@ fn view_general<'a, M: Clone + 'a>(
             if info.download_url.is_some() {
                 let update_btn = button(
                     text(t.update_now)
-                        .size(11)
+                        .size(crate::ui::theme::fs(11.0))
                         .font(font_semibold())
                         .color(Color::WHITE),
                 )
@@ -1410,7 +1427,7 @@ fn view_general<'a, M: Clone + 'a>(
 
             let notes_btn = button(
                 text(t.update_release_notes)
-                    .size(11)
+                    .size(crate::ui::theme::fs(11.0))
                     .color(p.text_secondary),
             )
             .padding([4, 8])
@@ -1470,24 +1487,36 @@ fn view_general<'a, M: Clone + 'a>(
                     ..Default::default()
                 });
             about_col = about_col
-                .push(text(label).size(11).color(p.text_secondary))
+                .push(
+                    text(label)
+                        .size(crate::ui::theme::fs(11.0))
+                        .color(p.text_secondary),
+                )
                 .push(bar);
         }
         UpdateUiStatus::Launching => {
-            about_col = about_col.push(text(t.update_launching).size(11).color(p.accent));
+            about_col = about_col.push(
+                text(t.update_launching)
+                    .size(crate::ui::theme::fs(11.0))
+                    .color(p.accent),
+            );
         }
         UpdateUiStatus::CheckFailed(err) => {
-            about_col = about_col.push(text(t.update_failed(err)).size(11).color(p.danger));
+            about_col = about_col.push(
+                text(t.update_failed(err))
+                    .size(crate::ui::theme::fs(11.0))
+                    .color(p.danger),
+            );
         }
         UpdateUiStatus::DownloadFailed { error, .. } => {
             let retry_row = row![
                 text(t.update_download_failed(error))
-                    .size(11)
+                    .size(crate::ui::theme::fs(11.0))
                     .color(p.danger)
                     .width(Length::Fill),
                 button(
                     text(t.update_release_notes)
-                        .size(11)
+                        .size(crate::ui::theme::fs(11.0))
                         .color(p.text_secondary)
                 )
                 .padding([4, 8])
@@ -1519,7 +1548,7 @@ fn view_general<'a, M: Clone + 'a>(
         container(
             row![
                 text(t.auto_check_updates)
-                    .size(11)
+                    .size(crate::ui::theme::fs(11.0))
                     .color(p.text_secondary)
                     .width(Length::Fill),
                 capsule_switch(
@@ -1665,25 +1694,29 @@ fn view_general<'a, M: Clone + 'a>(
     );
     color_row = color_row.push(custom_ring);
 
-    let reset_btn = button(text(t.reset_color).size(11).color(p.text_secondary))
-        .padding([4, 8])
-        .style(move |_theme: &Theme, status: button::Status| {
-            let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            button::Style {
-                background: if h {
-                    Some(Background::Color(p.hover))
-                } else {
-                    None
-                },
-                text_color: if h { p.accent } else { p.text_secondary },
-                border: Border {
-                    radius: 5.0.into(),
-                    ..Default::default()
-                },
-                shadow: Shadow::default(),
-            }
-        })
-        .on_press((cb.on_set_accent)("default".to_string()));
+    let reset_btn = button(
+        text(t.reset_color)
+            .size(crate::ui::theme::fs(11.0))
+            .color(p.text_secondary),
+    )
+    .padding([4, 8])
+    .style(move |_theme: &Theme, status: button::Status| {
+        let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: if h {
+                Some(Background::Color(p.hover))
+            } else {
+                None
+            },
+            text_color: if h { p.accent } else { p.text_secondary },
+            border: Border {
+                radius: 5.0.into(),
+                ..Default::default()
+            },
+            shadow: Shadow::default(),
+        }
+    })
+    .on_press((cb.on_set_accent)("default".to_string()));
     color_row = color_row.push(reset_btn);
 
     // 3.5 当前字体紧凑卡片（点击弹出系统字体选择弹窗）
@@ -1702,12 +1735,14 @@ fn view_general<'a, M: Clone + 'a>(
     let font_card = button(
         row![
             text(current_font_label)
-                .size(12)
+                .size(crate::ui::theme::fs(12.0))
                 .font(font_regular())
                 .color(p.text_primary)
                 .wrapping(Wrapping::None)
                 .width(Length::Fill),
-            text(t.font_choose).size(11).color(p.accent),
+            text(t.font_choose)
+                .size(crate::ui::theme::fs(11.0))
+                .color(p.accent),
         ]
         .spacing(10)
         .align_y(Alignment::Center),
@@ -1751,7 +1786,7 @@ fn view_general<'a, M: Clone + 'a>(
     let dl_switch_row = container(
         row![
             text(t.desktop_lyrics)
-                .size(12)
+                .size(crate::ui::theme::fs(12.0))
                 .color(p.text_primary)
                 .width(Length::Fill),
             capsule_switch(
@@ -1790,15 +1825,60 @@ fn view_general<'a, M: Clone + 'a>(
     }
     let font_row = row![
         text(t.desktop_lyrics_font_size)
-            .size(12)
+            .size(crate::ui::theme::fs(12.0))
             .color(with_alpha(p.text_secondary, font_alpha)),
         font_slider,
         text(format!("{}px", props.desktop_lyrics_font_size))
-            .size(11)
+            .size(crate::ui::theme::fs(11.0))
             .color(with_alpha(p.text_tertiary, font_alpha)),
     ]
     .spacing(12)
     .align_y(Alignment::Center);
+
+    let ui_font_slider = slider(
+        crate::models::MIN_UI_FONT_SCALE..=crate::models::MAX_UI_FONT_SCALE,
+        props.ui_font_scale,
+        cb.on_ui_font_scale_change,
+    )
+    .step(5u32)
+    .width(160.0)
+    .on_release(cb.on_ui_font_scale_release.clone());
+    let mut ui_font_row = row![
+        text(t.ui_font_size)
+            .size(crate::ui::theme::fs(12.0))
+            .color(p.text_secondary),
+        ui_font_slider,
+        text(format!("{}%", props.ui_font_scale))
+            .size(crate::ui::theme::fs(11.0))
+            .color(p.text_tertiary),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+    if props.ui_font_scale != crate::models::DEFAULT_UI_FONT_SCALE {
+        let reset_btn = button(
+            text(t.ui_font_size_reset)
+                .size(crate::ui::theme::fs(11.0))
+                .color(p.accent),
+        )
+        .padding([3, 8])
+        .style(move |_t, status| button::Style {
+            background: Some(Background::Color(
+                if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                    p.accent_soft
+                } else {
+                    Color::TRANSPARENT
+                },
+            )),
+            text_color: p.accent,
+            border: Border {
+                radius: 5.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .on_press(cb.on_ui_font_scale_reset.clone());
+        ui_font_row = ui_font_row.push(reset_btn);
+    }
 
     column![
         about_card,
@@ -1806,15 +1886,20 @@ fn view_general<'a, M: Clone + 'a>(
         theme_cards,
         section_title(p, t.accent_color),
         color_row,
-        text(t.accent_hint).size(11).color(p.text_tertiary),
+        text(t.accent_hint)
+            .size(crate::ui::theme::fs(11.0))
+            .color(p.text_tertiary),
         section_title(p, t.font_family),
         font_card,
+        ui_font_row,
         section_title(p, t.close_behavior),
         close_cards,
         section_title(p, t.desktop_lyrics),
         dl_switch_row,
         font_row,
-        text(t.desktop_lyrics_hint).size(11).color(p.text_tertiary),
+        text(t.desktop_lyrics_hint)
+            .size(crate::ui::theme::fs(11.0))
+            .color(p.text_tertiary),
     ]
     .spacing(10)
     .into()
@@ -1830,12 +1915,18 @@ fn view_default_apps<'a, M: Clone + 'a>(
     let mut list = column![].spacing(6).max_width(440.0);
     for st in props.default_apps {
         let status_el: Element<'a, M> = if st.is_default {
-            text(t.default_yes).size(12).color(p.accent).into()
+            text(t.default_yes)
+                .size(crate::ui::theme::fs(12.0))
+                .color(p.accent)
+                .into()
         } else if st.handler_name.is_empty() {
-            text(t.default_none).size(12).color(p.text_tertiary).into()
+            text(t.default_none)
+                .size(crate::ui::theme::fs(12.0))
+                .color(p.text_tertiary)
+                .into()
         } else {
             text(t.default_by(&st.handler_name))
-                .size(12)
+                .size(crate::ui::theme::fs(12.0))
                 .color(p.text_secondary)
                 .into()
         };
@@ -1843,7 +1934,7 @@ fn view_default_apps<'a, M: Clone + 'a>(
         let card = container(
             row![
                 text(st.ext.to_ascii_uppercase())
-                    .size(12)
+                    .size(crate::ui::theme::fs(12.0))
                     .font(font_semibold())
                     .color(p.text_primary)
                     .width(Length::Fill),
@@ -1865,26 +1956,32 @@ fn view_default_apps<'a, M: Clone + 'a>(
         list = list.push(card);
     }
 
-    let primary_btn = button(text(t.set_as_default).size(12).color(Color::WHITE))
-        .padding([7, 14])
-        .style(move |_theme: &Theme, status: button::Status| {
-            let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            button::Style {
-                background: Some(Background::Color(if h { p.brand_from } else { p.accent })),
-                text_color: Color::WHITE,
-                border: Border {
-                    radius: 6.0.into(),
-                    ..Default::default()
-                },
-                shadow: Shadow::default(),
-            }
-        })
-        .on_press(cb.on_set_as_default.clone());
+    let primary_btn = button(
+        text(t.set_as_default)
+            .size(crate::ui::theme::fs(12.0))
+            .color(Color::WHITE),
+    )
+    .padding([7, 14])
+    .style(move |_theme: &Theme, status: button::Status| {
+        let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: Some(Background::Color(if h { p.brand_from } else { p.accent })),
+            text_color: Color::WHITE,
+            border: Border {
+                radius: 6.0.into(),
+                ..Default::default()
+            },
+            shadow: Shadow::default(),
+        }
+    })
+    .on_press(cb.on_set_as_default.clone());
 
     let refresh_btn = outlined_btn(p, t.refresh_status, cb.on_refresh_default_apps.clone());
 
     column![
-        text(t.default_apps_hint).size(12).color(p.text_secondary),
+        text(t.default_apps_hint)
+            .size(crate::ui::theme::fs(12.0))
+            .color(p.text_secondary),
         section_title(p, t.default_apps_formats),
         list,
         Space::with_height(4.0),
@@ -1917,7 +2014,7 @@ fn view_library<'a, M: Clone + 'a>(
     }
     let mut add_music_btn = button(
         text(if scanning { t.scanning } else { t.add_folder })
-            .size(12)
+            .size(crate::ui::theme::fs(12.0))
             .color(Color::WHITE),
     )
     .padding([6, 12])
@@ -1950,7 +2047,7 @@ fn view_library<'a, M: Clone + 'a>(
     if props.lyric_folders.is_empty() {
         lyric_folders_col = lyric_folders_col.push(
             text(t.no_lyrics_folders_hint)
-                .size(11)
+                .size(crate::ui::theme::fs(11.0))
                 .color(p.text_tertiary),
         );
     } else {
@@ -1968,38 +2065,37 @@ fn view_library<'a, M: Clone + 'a>(
 
     // 3. 底部统计与 3 秒二次确认「清空列表」按钮
     let clear_label = if clear_armed { "?" } else { t.clear_list };
-    let clear_btn =
-        button(
-            text(clear_label)
-                .size(12)
-                .color(if clear_armed { Color::WHITE } else { p.danger }),
-        )
-        .padding([6, 12])
-        .style(move |_theme: &Theme, status: button::Status| {
-            let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            button::Style {
-                background: Some(Background::Color(if clear_armed {
-                    p.danger
-                } else if h {
-                    with_alpha(p.danger, 0.14)
-                } else {
-                    Color::TRANSPARENT
-                })),
-                text_color: if clear_armed { Color::WHITE } else { p.danger },
-                border: Border {
-                    color: with_alpha(p.danger, 0.55),
-                    width: 1.0,
-                    radius: 6.0.into(),
-                },
-                shadow: Shadow::default(),
-            }
-        })
-        .on_press(cb.on_clear_list_click.clone());
+    let clear_btn = button(
+        text(clear_label)
+            .size(crate::ui::theme::fs(12.0))
+            .color(if clear_armed { Color::WHITE } else { p.danger }),
+    )
+    .padding([6, 12])
+    .style(move |_theme: &Theme, status: button::Status| {
+        let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: Some(Background::Color(if clear_armed {
+                p.danger
+            } else if h {
+                with_alpha(p.danger, 0.14)
+            } else {
+                Color::TRANSPARENT
+            })),
+            text_color: if clear_armed { Color::WHITE } else { p.danger },
+            border: Border {
+                color: with_alpha(p.danger, 0.55),
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            shadow: Shadow::default(),
+        }
+    })
+    .on_press(cb.on_clear_list_click.clone());
 
     let footer = container(
         row![
             text(t.imported_songs(props.total_tracks))
-                .size(12)
+                .size(crate::ui::theme::fs(12.0))
                 .color(p.text_secondary)
                 .width(Length::Fill),
             clear_btn,
@@ -2048,7 +2144,7 @@ fn view_sound<'a, M: Clone + 'a>(
     let bypassed = !props.eq.enabled;
     let bypass_row = row![
         text(t.eq_bypass)
-            .size(13)
+            .size(crate::ui::theme::fs(13.0))
             .font(font_semibold())
             .color(p.text_primary),
         Space::with_width(Length::Fill),
@@ -2062,11 +2158,11 @@ fn view_sound<'a, M: Clone + 'a>(
     let mut presets_row1 = row![].spacing(6).align_y(Alignment::Center);
     for (idx, preset) in BUILTIN_PRESETS.iter().enumerate() {
         let active = props.eq.active_preset_id.as_deref() == Some(preset.id);
-        let btn = button(text(builtin_names[idx]).size(11).color(if active {
-            p.accent
-        } else {
-            p.text_secondary
-        }))
+        let btn = button(
+            text(builtin_names[idx])
+                .size(crate::ui::theme::fs(11.0))
+                .color(if active { p.accent } else { p.text_secondary }),
+        )
         .padding([4, 10])
         .style(move |_theme: &Theme, status: button::Status| {
             let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
@@ -2095,11 +2191,11 @@ fn view_sound<'a, M: Clone + 'a>(
     let mut custom_row = row![].spacing(6).align_y(Alignment::Center);
     for cp in &props.eq.custom_presets {
         let active = props.eq.active_preset_id.as_deref() == Some(cp.id.as_str());
-        let apply_btn = button(text(cp.name.as_str()).size(11).color(if active {
-            p.accent
-        } else {
-            p.text_secondary
-        }))
+        let apply_btn = button(
+            text(cp.name.as_str())
+                .size(crate::ui::theme::fs(11.0))
+                .color(if active { p.accent } else { p.text_secondary }),
+        )
         .padding([4, 6])
         .style(|_theme: &Theme, _status: button::Status| button::Style {
             background: None,
@@ -2143,7 +2239,7 @@ fn view_sound<'a, M: Clone + 'a>(
             .id(eq_preset_input_id())
             .on_input(cb.on_eq_preset_input)
             .on_submit(cb.on_eq_preset_confirm.clone())
-            .size(11)
+            .size(crate::ui::theme::fs(11.0))
             .padding([3, 6])
             .width(120.0)
             .style(
@@ -2178,7 +2274,9 @@ fn view_sound<'a, M: Clone + 'a>(
         let save_btn = button(
             row![
                 icon_svg(IconKind::Plus, 11.0, p.text_secondary),
-                text(t.eq_save_current).size(11).color(p.text_secondary),
+                text(t.eq_save_current)
+                    .size(crate::ui::theme::fs(11.0))
+                    .color(p.text_secondary),
             ]
             .spacing(4)
             .align_y(Alignment::Center),
@@ -2221,29 +2319,35 @@ fn view_sound<'a, M: Clone + 'a>(
     .width(Length::Fill)
     .height(166.0);
 
-    let reset_btn = button(text(t.eq_reset_flat).size(11).color(p.text_secondary))
-        .padding([4, 8])
-        .style(move |_theme: &Theme, status: button::Status| {
-            let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            button::Style {
-                background: if h {
-                    Some(Background::Color(p.hover))
-                } else {
-                    None
-                },
-                text_color: if h { p.accent } else { p.text_secondary },
-                border: Border {
-                    radius: 5.0.into(),
-                    ..Default::default()
-                },
-                shadow: Shadow::default(),
-            }
-        })
-        .on_press(cb.on_eq_reset_flat.clone());
+    let reset_btn = button(
+        text(t.eq_reset_flat)
+            .size(crate::ui::theme::fs(11.0))
+            .color(p.text_secondary),
+    )
+    .padding([4, 8])
+    .style(move |_theme: &Theme, status: button::Status| {
+        let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: if h {
+                Some(Background::Color(p.hover))
+            } else {
+                None
+            },
+            text_color: if h { p.accent } else { p.text_secondary },
+            border: Border {
+                radius: 5.0.into(),
+                ..Default::default()
+            },
+            shadow: Shadow::default(),
+        }
+    })
+    .on_press(cb.on_eq_reset_flat.clone());
 
     let mut col = column![
         bypass_row,
-        text(t.eq_bypass_hint).size(11).color(p.text_tertiary),
+        text(t.eq_bypass_hint)
+            .size(crate::ui::theme::fs(11.0))
+            .color(p.text_tertiary),
         section_title(p, t.eq_presets),
         presets_row1,
         custom_row,
@@ -2252,7 +2356,7 @@ fn view_sound<'a, M: Clone + 'a>(
     .max_width(560.0);
 
     if let Some(err) = props.eq_preset_error {
-        col = col.push(text(err).size(10).color(p.danger));
+        col = col.push(text(err).size(crate::ui::theme::fs(10.0)).color(p.danger));
     }
 
     col = col
@@ -2278,7 +2382,7 @@ fn view_sound<'a, M: Clone + 'a>(
         .push(
             row![
                 text("-12 ~ +12 dB")
-                    .size(11)
+                    .size(crate::ui::theme::fs(11.0))
                     .color(p.text_tertiary)
                     .width(Length::Fill),
                 reset_btn,
@@ -2297,7 +2401,9 @@ fn view_language<'a, M: Clone + 'a>(
     let t = props.texts;
 
     column![
-        text(t.language_hint).size(12).color(p.text_secondary),
+        text(t.language_hint)
+            .size(crate::ui::theme::fs(12.0))
+            .color(p.text_secondary),
         column![
             radio_card(
                 p,
@@ -2332,14 +2438,18 @@ fn view_language<'a, M: Clone + 'a>(
 }
 
 fn section_title<'a, M: 'a>(p: UiPalette, label: &'a str) -> Element<'a, M> {
-    container(text(label).size(11).color(p.text_tertiary))
-        .padding(Padding {
-            top: 6.0,
-            right: 0.0,
-            bottom: 0.0,
-            left: 0.0,
-        })
-        .into()
+    container(
+        text(label)
+            .size(crate::ui::theme::fs(11.0))
+            .color(p.text_tertiary),
+    )
+    .padding(Padding {
+        top: 6.0,
+        right: 0.0,
+        bottom: 0.0,
+        left: 0.0,
+    })
+    .into()
 }
 
 fn font_option_row<'a, M: Clone + 'a>(
@@ -2349,7 +2459,7 @@ fn font_option_row<'a, M: Clone + 'a>(
     on_press: M,
 ) -> Element<'a, M> {
     let mut r = row![text(label)
-        .size(12)
+        .size(crate::ui::theme::fs(12.0))
         .font(font_regular())
         .color(if selected { p.accent } else { p.text_primary })
         .wrapping(Wrapping::None)
@@ -2402,7 +2512,7 @@ fn radio_card<'a, M: Clone + 'a>(
         .into()
     } else {
         text(label)
-            .size(12)
+            .size(crate::ui::theme::fs(12.0))
             .color(p.text_primary)
             .width(Length::Fill)
             .into()
@@ -2472,27 +2582,31 @@ fn capsule_switch<'a, M: Clone + 'a>(p: UiPalette, on: bool, on_toggle: M) -> El
 }
 
 fn outlined_btn<'a, M: Clone + 'a>(p: UiPalette, label: &'a str, on_press: M) -> Element<'a, M> {
-    button(text(label).size(12).color(p.text_secondary))
-        .padding([6, 12])
-        .style(move |_theme: &Theme, status: button::Status| {
-            let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            button::Style {
-                background: if h {
-                    Some(Background::Color(p.hover))
-                } else {
-                    None
-                },
-                text_color: if h { p.text_primary } else { p.text_secondary },
-                border: Border {
-                    color: p.border_strong,
-                    width: 1.0,
-                    radius: 6.0.into(),
-                },
-                shadow: Shadow::default(),
-            }
-        })
-        .on_press(on_press)
-        .into()
+    button(
+        text(label)
+            .size(crate::ui::theme::fs(12.0))
+            .color(p.text_secondary),
+    )
+    .padding([6, 12])
+    .style(move |_theme: &Theme, status: button::Status| {
+        let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: if h {
+                Some(Background::Color(p.hover))
+            } else {
+                None
+            },
+            text_color: if h { p.text_primary } else { p.text_secondary },
+            border: Border {
+                color: p.border_strong,
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            shadow: Shadow::default(),
+        }
+    })
+    .on_press(on_press)
+    .into()
 }
 
 fn folder_row<'a, M: Clone + 'a>(
@@ -2501,7 +2615,7 @@ fn folder_row<'a, M: Clone + 'a>(
     folder: &str,
     on_remove: M,
 ) -> Element<'a, M> {
-    let del_btn = button(text(remove_label).size(11))
+    let del_btn = button(text(remove_label).size(crate::ui::theme::fs(11.0)))
         .padding([3, 7])
         .style(move |_theme: &Theme, status: button::Status| {
             let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
@@ -2524,7 +2638,7 @@ fn folder_row<'a, M: Clone + 'a>(
     container(
         row![
             text(folder.to_string())
-                .size(12)
+                .size(crate::ui::theme::fs(12.0))
                 .color(p.text_primary)
                 .wrapping(Wrapping::None)
                 .width(Length::Fill),
@@ -2571,28 +2685,34 @@ fn view_plugins<'a, M: Clone + 'a>(
     let mut col = column![row![
         column![
             text(t.plugins)
-                .size(13)
+                .size(crate::ui::theme::fs(13.0))
                 .font(font_semibold())
                 .color(p.text_primary),
-            text(t.plugins_hint).size(11).color(p.text_tertiary),
+            text(t.plugins_hint)
+                .size(crate::ui::theme::fs(11.0))
+                .color(p.text_tertiary),
         ]
         .spacing(3)
         .width(Length::Fill),
-        button(text(t.plugins_import).size(12).color(Color::WHITE))
-            .padding([6, 12])
-            .style(move |_theme: &Theme, status: button::Status| {
-                let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
-                button::Style {
-                    background: Some(Background::Color(if h { p.brand_from } else { p.accent })),
-                    text_color: Color::WHITE,
-                    border: Border {
-                        radius: 6.0.into(),
-                        ..Default::default()
-                    },
-                    shadow: Shadow::default(),
-                }
-            })
-            .on_press(cb.on_import_plugin_zip.clone()),
+        button(
+            text(t.plugins_import)
+                .size(crate::ui::theme::fs(12.0))
+                .color(Color::WHITE)
+        )
+        .padding([6, 12])
+        .style(move |_theme: &Theme, status: button::Status| {
+            let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: Some(Background::Color(if h { p.brand_from } else { p.accent })),
+                text_color: Color::WHITE,
+                border: Border {
+                    radius: 6.0.into(),
+                    ..Default::default()
+                },
+                shadow: Shadow::default(),
+            }
+        })
+        .on_press(cb.on_import_plugin_zip.clone()),
         outlined_btn(p, t.plugins_open_dir, cb.on_open_plugins_dir.clone()),
         outlined_btn(p, t.plugins_refresh, cb.on_refresh_plugins.clone()),
     ]
@@ -2602,18 +2722,22 @@ fn view_plugins<'a, M: Clone + 'a>(
     .width(Length::Fill);
 
     if props.plugin_packs.is_empty() {
-        let empty_card = container(text(t.plugins_empty).size(12).color(p.text_tertiary))
-            .width(Length::Fill)
-            .padding([20, 16])
-            .style(move |_theme: &Theme| container::Style {
-                background: Some(Background::Color(p.bg_secondary)),
-                border: Border {
-                    color: p.border,
-                    width: 1.0,
-                    radius: 8.0.into(),
-                },
-                ..Default::default()
-            });
+        let empty_card = container(
+            text(t.plugins_empty)
+                .size(crate::ui::theme::fs(12.0))
+                .color(p.text_tertiary),
+        )
+        .width(Length::Fill)
+        .padding([20, 16])
+        .style(move |_theme: &Theme| container::Style {
+            background: Some(Background::Color(p.bg_secondary)),
+            border: Border {
+                color: p.border,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..Default::default()
+        });
         col = col.push(empty_card);
         return col.into();
     }
@@ -2636,11 +2760,11 @@ fn view_plugins<'a, M: Clone + 'a>(
         let mut title_row = row![
             icon_svg(chevron_kind, 13.0, p.text_tertiary),
             text(pack.manifest.name.resolve(lang).to_string())
-                .size(13)
+                .size(crate::ui::theme::fs(13.0))
                 .font(font_semibold())
                 .color(p.text_primary),
             text(format!("v{}", pack.manifest.version))
-                .size(11)
+                .size(crate::ui::theme::fs(11.0))
                 .color(p.text_tertiary),
         ]
         .spacing(6)
@@ -2650,23 +2774,27 @@ fn view_plugins<'a, M: Clone + 'a>(
             if !author.trim().is_empty() {
                 title_row = title_row.push(
                     text(format!("· {}", author.trim()))
-                        .size(11)
+                        .size(crate::ui::theme::fs(11.0))
                         .color(p.text_tertiary),
                 );
             }
         }
         if !pack.has_command() {
             title_row = title_row.push(
-                container(text(t.plugins_static_badge).size(10).color(p.accent))
-                    .padding([1, 6])
-                    .style(move |_theme: &Theme| container::Style {
-                        background: Some(Background::Color(p.accent_soft)),
-                        border: Border {
-                            radius: 4.0.into(),
-                            ..Default::default()
-                        },
+                container(
+                    text(t.plugins_static_badge)
+                        .size(crate::ui::theme::fs(10.0))
+                        .color(p.accent),
+                )
+                .padding([1, 6])
+                .style(move |_theme: &Theme| container::Style {
+                    background: Some(Background::Color(p.accent_soft)),
+                    border: Border {
+                        radius: 4.0.into(),
                         ..Default::default()
-                    }),
+                    },
+                    ..Default::default()
+                }),
             );
         }
 
@@ -2698,7 +2826,7 @@ fn view_plugins<'a, M: Clone + 'a>(
             } else {
                 t.plugins_disabled
             })
-            .size(11)
+            .size(crate::ui::theme::fs(11.0))
             .color(if enabled { p.accent } else { p.text_tertiary }),
             capsule_switch(p, enabled, (cb.on_toggle_plugin)(pid.clone())),
             button(
@@ -2707,7 +2835,7 @@ fn view_plugins<'a, M: Clone + 'a>(
                 } else {
                     t.plugins_uninstall
                 })
-                .size(11)
+                .size(crate::ui::theme::fs(11.0))
                 .color(if uninstall_armed {
                     Color::WHITE
                 } else {
@@ -2754,8 +2882,11 @@ fn view_plugins<'a, M: Clone + 'a>(
             if let Some(ref desc) = pack.manifest.description {
                 let desc_text = desc.resolve(lang).trim();
                 if !desc_text.is_empty() {
-                    card_col =
-                        card_col.push(text(desc_text.to_string()).size(11).color(p.text_secondary));
+                    card_col = card_col.push(
+                        text(desc_text.to_string())
+                            .size(crate::ui::theme::fs(11.0))
+                            .color(p.text_secondary),
+                    );
                 }
             }
 
@@ -2766,7 +2897,7 @@ fn view_plugins<'a, M: Clone + 'a>(
                     perm_row = perm_row.push(
                         container(
                             text(permission_label(t, perm))
-                                .size(10)
+                                .size(crate::ui::theme::fs(10.0))
                                 .color(p.text_secondary),
                         )
                         .padding([2, 7])
@@ -2802,7 +2933,7 @@ fn view_plugins<'a, M: Clone + 'a>(
                             let next_val = if is_on { "false" } else { "true" }.to_string();
                             row![
                                 text(field_label)
-                                    .size(12)
+                                    .size(crate::ui::theme::fs(12.0))
                                     .color(p.text_secondary)
                                     .width(Length::Fill),
                                 capsule_switch(p, is_on, on_cfg(pid_f, key_f, next_val)),
@@ -2826,11 +2957,11 @@ fn view_plugins<'a, M: Clone + 'a>(
                                 let pid_opt = pid_f.clone();
                                 let key_opt = key_f.clone();
                                 opt_row = opt_row.push(
-                                    button(text(opt_display).size(11).color(if sel {
-                                        p.accent
-                                    } else {
-                                        p.text_secondary
-                                    }))
+                                    button(
+                                        text(opt_display)
+                                            .size(crate::ui::theme::fs(11.0))
+                                            .color(if sel { p.accent } else { p.text_secondary }),
+                                    )
                                     .padding([4, 10])
                                     .style(move |_theme: &Theme, status: button::Status| {
                                         let h = matches!(
@@ -2863,7 +2994,7 @@ fn view_plugins<'a, M: Clone + 'a>(
                             }
                             row![
                                 text(field_label)
-                                    .size(12)
+                                    .size(crate::ui::theme::fs(12.0))
                                     .color(p.text_secondary)
                                     .width(Length::Fill),
                                 opt_row,
@@ -2878,7 +3009,7 @@ fn view_plugins<'a, M: Clone + 'a>(
                             let on_pick = cb.on_pick_plugin_dir;
                             let input = text_input("", &current_val)
                                 .on_input(move |v| on_cfg(pid_f.clone(), key_f.clone(), v))
-                                .size(11)
+                                .size(crate::ui::theme::fs(11.0))
                                 .padding([5, 8])
                                 .width(Length::Fill)
                                 .style(move |_theme: &Theme, status: text_input::Status| {
@@ -2897,7 +3028,9 @@ fn view_plugins<'a, M: Clone + 'a>(
                                     }
                                 });
                             column![
-                                text(field_label).size(11).color(p.text_secondary),
+                                text(field_label)
+                                    .size(crate::ui::theme::fs(11.0))
+                                    .color(p.text_secondary),
                                 row![
                                     input,
                                     outlined_btn(
@@ -2918,7 +3051,7 @@ fn view_plugins<'a, M: Clone + 'a>(
                             let input = text_input("", &current_val)
                                 .secure(is_secret)
                                 .on_input(move |v| on_cfg(pid_f.clone(), key_f.clone(), v))
-                                .size(11)
+                                .size(crate::ui::theme::fs(11.0))
                                 .padding([5, 8])
                                 .width(Length::Fill)
                                 .style(move |_theme: &Theme, status: text_input::Status| {
@@ -2936,10 +3069,15 @@ fn view_plugins<'a, M: Clone + 'a>(
                                         selection: p.accent_soft,
                                     }
                                 });
-                            column![text(field_label).size(11).color(p.text_secondary), input,]
-                                .spacing(4)
-                                .width(Length::Fill)
-                                .into()
+                            column![
+                                text(field_label)
+                                    .size(crate::ui::theme::fs(11.0))
+                                    .color(p.text_secondary),
+                                input,
+                            ]
+                            .spacing(4)
+                            .width(Length::Fill)
+                            .into()
                         }
                     };
                     form_col = form_col.push(field_widget);

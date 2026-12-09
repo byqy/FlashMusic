@@ -592,7 +592,7 @@ pub fn view<'a, M: Clone + 'a>(
     let progress_row = row![
         container(
             text(format_time(display_pos))
-                .size(11)
+                .size(crate::ui::theme::fs(11.0))
                 .font(Font::with_name("Segoe UI"))
                 .color(p.text_tertiary),
         )
@@ -618,7 +618,7 @@ pub fn view<'a, M: Clone + 'a>(
         .height(28.0),
         container(
             text(format_time(props.duration))
-                .size(11)
+                .size(crate::ui::theme::fs(11.0))
                 .font(Font::with_name("Segoe UI"))
                 .color(p.text_tertiary),
         )
@@ -656,7 +656,7 @@ pub fn view<'a, M: Clone + 'a>(
                     .align_x(Alignment::Center)
                     .align_y(Alignment::Center),
                 text(title)
-                    .size(13)
+                    .size(crate::ui::theme::fs(13.0))
                     .font(font_semibold())
                     .color(p.text_primary)
                     .wrapping(Wrapping::None)
@@ -683,10 +683,14 @@ pub fn view<'a, M: Clone + 'a>(
 
         app_tooltip(p, info_btn, t.lyrics, tooltip::Position::Top)
     } else {
-        container(text(t.no_songs).size(12).color(p.text_tertiary))
-            .height(40.0)
-            .align_y(Alignment::Center)
-            .into()
+        container(
+            text(t.no_songs)
+                .size(crate::ui::theme::fs(12.0))
+                .color(p.text_tertiary),
+        )
+        .height(40.0)
+        .align_y(Alignment::Center)
+        .into()
     };
 
     let left_col = container(left_info)
@@ -855,7 +859,7 @@ pub fn view<'a, M: Clone + 'a>(
             .height(20.0),
             container(
                 text(vol_pct_text)
-                    .size(10)
+                    .size(crate::ui::theme::fs(10.0))
                     .font(Font::with_name("Segoe UI"))
                     .color(p.text_tertiary),
             )

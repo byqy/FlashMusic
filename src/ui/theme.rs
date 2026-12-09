@@ -221,6 +221,27 @@ pub fn scale_alpha(color: Color, factor: f32) -> Color {
 /// 默认主界面与桌面歌词字体族名
 pub const DEFAULT_FONT_FAMILY: &str = "Microsoft YaHei";
 
+static ACTIVE_FONT_SCALE_PCT: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(crate::models::DEFAULT_UI_FONT_SCALE);
+
+/// 更新全局软件界面字体缩放百分比（80..=130，100 为原始 1:1 字号）
+pub fn set_active_font_scale(percent: u32) {
+    let clamped = crate::models::normalize_ui_font_scale(percent);
+    ACTIVE_FONT_SCALE_PCT.store(clamped, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 获取当前全局软件界面字体缩放系数（0.80..=1.30）
+#[inline]
+pub fn active_font_scale() -> f32 {
+    ACTIVE_FONT_SCALE_PCT.load(std::sync::atomic::Ordering::Relaxed) as f32 / 100.0
+}
+
+/// 按当前软件字体缩放系数计算字号（四舍五入至整像素，保证 tiny-skia 渲染清晰）
+#[inline]
+pub fn fs(base: f32) -> f32 {
+    (base * active_font_scale()).round().max(9.0)
+}
+
 fn active_font_lock() -> &'static std::sync::RwLock<(&'static str, bool)> {
     static ACTIVE: std::sync::OnceLock<std::sync::RwLock<(&'static str, bool)>> =
         std::sync::OnceLock::new();

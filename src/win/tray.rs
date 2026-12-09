@@ -270,10 +270,9 @@ impl SystemTray {
         menu.append(&item_adjust).map_err(|e| e.to_string())?;
         menu.append(&item_quit).map_err(|e| e.to_string())?;
 
-        // 不绑定 with_menu，彻底禁止 tray-icon 自动弹出默认右键菜单；
-        // 右键菜单完全由下方 show_tray_context_menu_win32 按工作区夹紧后单次弹出。
+        // 不绑定 with_menu（右键菜单由下方 Win32 工作区夹紧单次弹出），
+        // 且不设置系统 tooltip，避免鼠标悬浮时原生 "FlashMusic" 提示框遮挡迷你小窗。
         let tray = TrayIconBuilder::new()
-            .with_tooltip("FlashMusic")
             .with_icon(icon)
             .with_menu_on_left_click(false)
             .build()

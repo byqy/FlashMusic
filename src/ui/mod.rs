@@ -1087,8 +1087,9 @@ impl App {
             Ok(None) => {
                 self.state.is_playing = true;
             }
-            Err(_) => {
+            Err(err) => {
                 self.state.is_playing = false;
+                self.show_toast(err, "error");
             }
         }
         self.sync_tray_and_taskbar(false);
@@ -1109,8 +1110,10 @@ impl App {
             let path = self.state.tracks.get(cur_idx).map(|t| t.path.clone());
             if let Some(p) = path {
                 if self.audio.has_loaded_path(&p) {
-                    self.audio.play();
-                    self.state.is_playing = true;
+                    match self.audio.play(self.state.position, self.state.volume) {
+                        Ok(()) => self.state.is_playing = true,
+                        Err(err) => self.show_toast(err, "error"),
+                    }
                 } else {
                     let start = if self.state.needs_resume {
                         self.state.position
@@ -1118,13 +1121,12 @@ impl App {
                         0.0
                     };
                     self.load_lyrics_for_path(&p);
-                    if self
-                        .audio
-                        .load_and_play(&p, start, self.state.volume)
-                        .is_ok()
-                    {
-                        self.state.needs_resume = false;
-                        self.state.is_playing = true;
+                    match self.audio.load_and_play(&p, start, self.state.volume) {
+                        Ok(_) => {
+                            self.state.needs_resume = false;
+                            self.state.is_playing = true;
+                        }
+                        Err(err) => self.show_toast(err, "error"),
                     }
                 }
                 self.pending_play_state_hook_at = Some(Instant::now() + Duration::from_millis(300));
@@ -3354,7 +3356,7 @@ impl App {
                 self.search_anim.tick(now);
                 self.handle_fade.tick(now);
 
-                // 同步原生音频实时进度并处理自然播完自动切歌
+                // 同步原生音频实时进度、巡检输出流健康并在自然播完时自动切歌
                 if self.state.is_playing {
                     if self.audio.is_finished() {
                         if let Some(next_idx) = self.state.resolve_next_track() {
@@ -3364,9 +3366,13 @@ impl App {
                             self.state.position = 0.0;
                             self.audio.stop();
                         }
-                    } else if !self.seeking {
-                        if let Some(pos) = self.audio.current_position() {
-                            self.state.position = pos;
+                    } else {
+                        self.audio
+                            .poll_health(now, self.state.position, self.state.volume);
+                        if !self.seeking {
+                            if let Some(pos) = self.audio.current_position() {
+                                self.state.position = pos;
+                            }
                         }
                     }
                 }
@@ -3466,9 +3472,13 @@ impl App {
                             self.state.is_playing = false;
                             self.sync_tray_and_taskbar(false);
                         }
-                    } else if !self.seeking {
-                        if let Some(pos) = self.audio.current_position() {
-                            self.state.position = pos;
+                    } else {
+                        self.audio
+                            .poll_health(now, self.state.position, self.state.volume);
+                        if !self.seeking {
+                            if let Some(pos) = self.audio.current_position() {
+                                self.state.position = pos;
+                            }
                         }
                     }
                     self.push_desktop_lyrics_snapshot();

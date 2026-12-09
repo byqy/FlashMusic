@@ -1,4 +1,5 @@
 use std::io::{Read, Seek};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::{error, fmt};
 
@@ -15,6 +16,8 @@ use cpal::{Sample, SupportedStreamConfig};
 pub struct OutputStream {
     mixer: Arc<DynamicMixerController<f32>>,
     _stream: cpal::Stream,
+    stream_failed: Arc<AtomicBool>,
+    device_name: Option<String>,
 }
 
 /// More flexible handle to a `OutputStream` that provides playback.
@@ -43,13 +46,36 @@ impl OutputStream {
         device: &cpal::Device,
         config: SupportedStreamConfig,
     ) -> Result<(Self, OutputStreamHandle), StreamError> {
-        let (mixer, _stream) = device.try_new_output_stream_config(config)?;
+        let (mixer, _stream, stream_failed) = device.try_new_output_stream_config(config)?;
         _stream.play().map_err(StreamError::PlayStreamError)?;
-        let out = Self { mixer, _stream };
+        let device_name = Self::current_default_device_name().or_else(|| device.name().ok());
+        let out = Self {
+            mixer,
+            _stream,
+            stream_failed,
+            device_name,
+        };
         let handle = OutputStreamHandle {
             mixer: Arc::downgrade(&out.mixer),
         };
         Ok((out, handle))
+    }
+
+    /// 检测底层 cpal/WASAPI 输出流是否已发生错误（如设备断开、休眠失效等）
+    pub fn is_failed(&self) -> bool {
+        self.stream_failed.load(Ordering::Acquire)
+    }
+
+    /// 返回当前输出流绑定的音频设备名称
+    pub fn device_name(&self) -> Option<&str> {
+        self.device_name.as_deref()
+    }
+
+    /// 查询系统当前默认音频输出设备名称（用于检测暂停期间默认播放设备切换）
+    pub fn current_default_device_name() -> Option<String> {
+        cpal::default_host()
+            .default_output_device()
+            .and_then(|d| d.name().ok())
     }
 
     /// Return a new stream & handle using the default output device.
@@ -179,23 +205,47 @@ pub(crate) trait CpalDeviceExt {
     fn new_output_stream_with_format(
         &self,
         format: cpal::SupportedStreamConfig,
-    ) -> Result<(Arc<DynamicMixerController<f32>>, cpal::Stream), cpal::BuildStreamError>;
+    ) -> Result<
+        (
+            Arc<DynamicMixerController<f32>>,
+            cpal::Stream,
+            Arc<AtomicBool>,
+        ),
+        cpal::BuildStreamError,
+    >;
 
     fn try_new_output_stream_config(
         &self,
         config: cpal::SupportedStreamConfig,
-    ) -> Result<(Arc<DynamicMixerController<f32>>, cpal::Stream), StreamError>;
+    ) -> Result<
+        (
+            Arc<DynamicMixerController<f32>>,
+            cpal::Stream,
+            Arc<AtomicBool>,
+        ),
+        StreamError,
+    >;
 }
 
 impl CpalDeviceExt for cpal::Device {
     fn new_output_stream_with_format(
         &self,
         format: cpal::SupportedStreamConfig,
-    ) -> Result<(Arc<DynamicMixerController<f32>>, cpal::Stream), cpal::BuildStreamError> {
+    ) -> Result<
+        (
+            Arc<DynamicMixerController<f32>>,
+            cpal::Stream,
+            Arc<AtomicBool>,
+        ),
+        cpal::BuildStreamError,
+    > {
         let (mixer_tx, mut mixer_rx) =
             dynamic_mixer::mixer::<f32>(format.channels(), format.sample_rate().0);
 
-        let error_callback = |err| {
+        let stream_failed = Arc::new(AtomicBool::new(false));
+        let failed_flag = stream_failed.clone();
+        let error_callback = move |err| {
+            failed_flag.store(true, Ordering::SeqCst);
             #[cfg(feature = "tracing")]
             tracing::error!("an error occurred on output stream: {err}");
             #[cfg(not(feature = "tracing"))]
@@ -311,13 +361,20 @@ impl CpalDeviceExt for cpal::Device {
             ),
             _ => return Err(cpal::BuildStreamError::StreamConfigNotSupported),
         }
-        .map(|stream| (mixer_tx, stream))
+        .map(|stream| (mixer_tx, stream, stream_failed))
     }
 
     fn try_new_output_stream_config(
         &self,
         config: SupportedStreamConfig,
-    ) -> Result<(Arc<DynamicMixerController<f32>>, cpal::Stream), StreamError> {
+    ) -> Result<
+        (
+            Arc<DynamicMixerController<f32>>,
+            cpal::Stream,
+            Arc<AtomicBool>,
+        ),
+        StreamError,
+    > {
         self.new_output_stream_with_format(config).or_else(|err| {
             // look through all supported formats to see if another works
             supported_output_formats(self)?

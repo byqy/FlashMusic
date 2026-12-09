@@ -1,11 +1,13 @@
 pub mod eq;
+#[cfg(target_os = "windows")]
+pub mod mf_decoder;
 
 use eq::{EqShared, EqSource};
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// 限制最大可读/可定位字节长度的包装流，用于屏蔽 ISO-MP4/M4A 末尾的非标准附加垃圾数据（如酷狗 `kgmp3hash...`、尾部标签等）
 struct BoundedReader<R> {
@@ -142,6 +144,9 @@ pub struct AudioEngine {
     sink: Option<Sink>,
     loaded_path: Option<String>,
     eq_shared: Arc<EqShared>,
+    last_frames_pulled: u64,
+    last_progress_at: Instant,
+    last_recovery_at: Option<Instant>,
 }
 
 impl Default for AudioEngine {
@@ -161,6 +166,56 @@ impl AudioEngine {
             sink: None,
             loaded_path: None,
             eq_shared: Arc::new(EqShared::new(eq_enabled, arr)),
+            last_frames_pulled: 0,
+            last_progress_at: Instant::now(),
+            last_recovery_at: None,
+        }
+    }
+
+    fn is_output_failed(&self) -> bool {
+        self.output
+            .as_ref()
+            .is_some_and(|(stream, _)| stream.is_failed())
+    }
+
+    fn default_device_changed(&self) -> bool {
+        let Some((stream, _)) = self.output.as_ref() else {
+            return false;
+        };
+        let Some(bound) = stream.device_name() else {
+            return false;
+        };
+        let Some(current) = OutputStream::current_default_device_name() else {
+            return false;
+        };
+        bound != current
+    }
+
+    fn reset_stall_watchdog(&mut self, now: Instant) {
+        self.last_frames_pulled = self.eq_shared.frames_pulled();
+        self.last_progress_at = now;
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn open_mf_fallback(
+        &self,
+        path: &str,
+        primary_err: String,
+    ) -> Result<(Option<u64>, Box<dyn Source<Item = f32> + Send>), String> {
+        #[cfg(target_os = "windows")]
+        {
+            match mf_decoder::MediaFoundationSource::open(path) {
+                Ok(src) => {
+                    let dur = src.total_duration().map(|d| d.as_secs());
+                    Ok((dur, Box::new(EqSource::new(src, self.eq_shared.clone()))))
+                }
+                Err(_) => Err(primary_err),
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = path;
+            Err(primary_err)
         }
     }
 
@@ -186,46 +241,114 @@ impl AudioEngine {
         let mut reader = BufReader::new(file);
         let (duration_secs, eq_source): (Option<u64>, Box<dyn Source<Item = f32> + Send>) =
             if let Some(valid_len) = detect_isomp4_valid_len(&mut reader) {
-                let decoder = Decoder::new(BoundedReader::new(reader, valid_len))
-                    .map_err(|e| format!("解码音频失败: {e}"))?;
-                let dur = decoder.total_duration().map(|d| d.as_secs());
-                (
-                    dur,
-                    Box::new(EqSource::new(
-                        decoder.convert_samples::<f32>(),
-                        self.eq_shared.clone(),
-                    )),
-                )
+                match Decoder::new(BoundedReader::new(reader, valid_len)) {
+                    Ok(decoder) => {
+                        let dur = decoder.total_duration().map(|d| d.as_secs());
+                        (
+                            dur,
+                            Box::new(EqSource::new(
+                                decoder.convert_samples::<f32>(),
+                                self.eq_shared.clone(),
+                            )),
+                        )
+                    }
+                    Err(err) => self.open_mf_fallback(path, format!("解码音频失败: {err}"))?,
+                }
             } else {
-                let decoder = Decoder::new(reader).map_err(|e| format!("解码音频失败: {e}"))?;
-                let dur = decoder.total_duration().map(|d| d.as_secs());
-                (
-                    dur,
-                    Box::new(EqSource::new(
-                        decoder.convert_samples::<f32>(),
-                        self.eq_shared.clone(),
-                    )),
-                )
+                match Decoder::new(reader) {
+                    Ok(decoder) => {
+                        let dur = decoder.total_duration().map(|d| d.as_secs());
+                        (
+                            dur,
+                            Box::new(EqSource::new(
+                                decoder.convert_samples::<f32>(),
+                                self.eq_shared.clone(),
+                            )),
+                        )
+                    }
+                    Err(err) => self.open_mf_fallback(path, format!("解码音频失败: {err}"))?,
+                }
             };
 
+        // 保留目标路径：若此刻暂时无可用音频设备（例如刚拔掉唯一耳机），后续 poll_health 仍可在设备恢复后自动续播
+        self.loaded_path = Some(path.to_string());
         let handle = self.ensure_output()?;
         let sink = Sink::try_new(handle).map_err(|e| format!("创建音频输出通道失败: {e}"))?;
         sink.set_volume(volume.clamp(0.0, 1.0));
         sink.append(eq_source);
-        if start_pos > 0.0 {
+        if start_pos.is_finite() && start_pos > 0.0 {
             let _ = sink.try_seek(Duration::from_secs_f64(start_pos));
         }
         sink.play();
 
         self.sink = Some(sink);
-        self.loaded_path = Some(path.to_string());
+        self.reset_stall_watchdog(Instant::now());
         Ok(duration_secs)
     }
 
-    pub fn play(&self) {
-        if let Some(sink) = &self.sink {
-            sink.play();
+    /// 恢复播放：若底层 WASAPI 输出流已失效或系统默认音频设备已切换，则自动在最新设备上重建并续播
+    pub fn play(&mut self, resume_pos: f64, volume: f32) -> Result<(), String> {
+        let need_recreate = self.is_output_failed()
+            || self.default_device_changed()
+            || self.sink.as_ref().is_none_or(|s| s.empty());
+        if need_recreate {
+            if let Some(path) = self.loaded_path.clone() {
+                let pos = self
+                    .current_position()
+                    .filter(|p| *p > 0.0)
+                    .unwrap_or(resume_pos);
+                self.load_and_play(&path, pos, volume)?;
+                return Ok(());
+            }
+            return Err("当前无可恢复的音频曲目".to_string());
         }
+        if let Some(sink) = &self.sink {
+            sink.set_volume(volume.clamp(0.0, 1.0));
+            sink.play();
+            self.reset_stall_watchdog(Instant::now());
+            Ok(())
+        } else {
+            Err("音频通道未就绪".to_string())
+        }
+    }
+
+    /// 播放期健康巡检：检测 WASAPI 流报错、无设备后恢复或输出线程无声卡死（>750ms 未拉取新样本），自动重建输出流续播
+    pub fn poll_health(&mut self, now: Instant, fallback_pos: f64, volume: f32) -> bool {
+        let stalled = match self.sink.as_ref() {
+            None => self.loaded_path.is_some(),
+            Some(sink) => {
+                if sink.is_paused() || sink.empty() {
+                    return false;
+                }
+                let frames = self.eq_shared.frames_pulled();
+                if frames != self.last_frames_pulled {
+                    self.last_frames_pulled = frames;
+                    self.last_progress_at = now;
+                    return false;
+                }
+                self.is_output_failed()
+                    || now.saturating_duration_since(self.last_progress_at)
+                        >= Duration::from_millis(750)
+            }
+        };
+        if !stalled {
+            return false;
+        }
+        if self
+            .last_recovery_at
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(2))
+        {
+            return false;
+        }
+        self.last_recovery_at = Some(now);
+        if let Some(path) = self.loaded_path.clone() {
+            let resume_pos = self
+                .current_position()
+                .filter(|p| *p > 0.0)
+                .unwrap_or(fallback_pos);
+            return self.load_and_play(&path, resume_pos, volume).is_ok();
+        }
+        false
     }
 
     pub fn pause(&self) {
@@ -245,8 +368,13 @@ impl AudioEngine {
     }
 
     pub fn seek(&mut self, seconds: f64) {
+        if !seconds.is_finite() {
+            return;
+        }
         let target_secs = seconds.max(0.0);
-        let need_recover = if let Some(sink) = &self.sink {
+        let need_recover = if self.is_output_failed() || self.default_device_changed() {
+            self.sink.as_ref().map(|s| (s.is_paused(), s.volume()))
+        } else if let Some(sink) = &self.sink {
             if sink.try_seek(Duration::from_secs_f64(target_secs)).is_err() {
                 Some((sink.is_paused(), sink.volume()))
             } else {
@@ -256,13 +384,16 @@ impl AudioEngine {
             None
         };
 
-        // 若当前音频输出流已失效（try_seek 超时/失败），自动在最新默认音频设备上重建并定位继续
+        // 若当前音频输出流已失效（报错/切换设备/try_seek 超时），自动在最新默认音频设备上重建并定位继续
         if let Some((was_paused, vol)) = need_recover {
             if let Some(path) = self.loaded_path.clone() {
                 if self.load_and_play(&path, target_secs, vol).is_ok() && was_paused {
                     self.pause();
                 }
             }
+        } else if self.sink.is_some() {
+            // 慢速 seek 完成后重置卡死计时器，避免误判为输出流卡顿
+            self.reset_stall_watchdog(Instant::now());
         }
     }
 

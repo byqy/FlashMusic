@@ -11,6 +11,8 @@ pub struct EqShared {
     enabled: AtomicBool,
     gains: RwLock<[f64; 10]>,
     version: AtomicU64,
+    /// 音频线程拉取帧计数（用于检测 WASAPI 输出线程无声卡死并触发自动重建）
+    frames_pulled: AtomicU64,
 }
 
 impl Default for EqShared {
@@ -25,6 +27,7 @@ impl EqShared {
             enabled: AtomicBool::new(enabled),
             gains: RwLock::new(gains.map(clamp_gain)),
             version: AtomicU64::new(1),
+            frames_pulled: AtomicU64::new(0),
         }
     }
 
@@ -48,6 +51,15 @@ impl EqShared {
 
     pub fn gains_snapshot(&self) -> [f64; 10] {
         self.gains.read().map(|g| *g).unwrap_or([0.0; 10])
+    }
+
+    #[inline]
+    pub fn record_frame_pulled(&self) {
+        self.frames_pulled.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn frames_pulled(&self) -> u64 {
+        self.frames_pulled.load(Ordering::Relaxed)
     }
 }
 
@@ -222,6 +234,7 @@ where
         self.channel_cursor = (self.channel_cursor + 1) % self.channels.max(1);
 
         if ch_idx == 0 {
+            self.shared.record_frame_pulled();
             self.sync_if_needed();
         }
 

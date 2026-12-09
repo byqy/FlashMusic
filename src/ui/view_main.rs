@@ -159,6 +159,8 @@ impl App {
                 volume_hovered: self.volume_hovered,
                 volume_dragging: self.volume_dragging,
                 anim_elapsed_secs: self.anim_elapsed_secs,
+                next_up_count: self.state.next_up_queue.len(),
+                next_up_open: self.next_up_queue_open,
             },
             player_controls::PlayerControlsCallbacks {
                 on_seek_start: Message::SeekStart,
@@ -169,6 +171,7 @@ impl App {
                 on_toggle_play: Message::TogglePlay,
                 on_next: Message::PlayNextTrack,
                 on_cycle_mode: Message::CyclePlayMode,
+                on_toggle_next_up: Message::ToggleNextUpQueue,
                 on_toggle_mute: Message::ToggleMute,
                 on_volume_change: Message::VolumeChanged,
                 on_volume_hover: Message::VolumeHovered,
@@ -257,6 +260,32 @@ impl App {
                 Message::PlaylistMenuCreateInput,
                 Message::PlaylistMenuCreateConfirm,
                 Message::PlaylistMenuCreateCancel,
+            ));
+        }
+
+        // 底部控制栏「待播放队列」弹出面板
+        if self.next_up_queue_open && !self.state.next_up_queue.is_empty() {
+            let items: Vec<(usize, String)> = self
+                .state
+                .next_up_queue
+                .iter()
+                .enumerate()
+                .filter_map(|(i, item)| {
+                    self.state
+                        .tracks
+                        .iter()
+                        .find(|tr| tr.id == item.track_id)
+                        .map(|tr| (i, tr.title.clone()))
+                })
+                .collect();
+            root_layers.push(player_controls::view_next_up_popover(
+                p,
+                t,
+                items,
+                Message::CloseNextUpQueue,
+                Message::NextUpPlayAt,
+                Message::NextUpRemoveAt,
+                Message::NextUpClear,
             ));
         }
 

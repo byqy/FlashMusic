@@ -34,6 +34,8 @@ pub struct PlayerControlsProps<'a> {
     pub volume_hovered: bool,
     pub volume_dragging: bool,
     pub anim_elapsed_secs: f32,
+    pub next_up_count: usize,
+    pub next_up_open: bool,
 }
 
 /// 底部播放控制栏消息回调
@@ -46,6 +48,7 @@ pub struct PlayerControlsCallbacks<M> {
     pub on_toggle_play: M,
     pub on_next: M,
     pub on_cycle_mode: M,
+    pub on_toggle_next_up: M,
     pub on_toggle_mute: M,
     pub on_volume_change: fn(f32, bool) -> M,
     pub on_volume_hover: fn(bool) -> M,
@@ -872,13 +875,51 @@ pub fn view<'a, M: Clone + 'a>(
     .on_enter((cb.on_volume_hover)(true))
     .on_exit((cb.on_volume_hover)(false));
 
-    let right_col = container(
-        row![mode_btn, vol_group]
-            .spacing(14)
-            .align_y(Alignment::Center),
-    )
-    .width(Length::FillPortion(1))
-    .align_x(Alignment::End);
+    let mut right_row = row![].spacing(10).align_y(Alignment::Center);
+    if props.next_up_count > 0 {
+        let is_open = props.next_up_open;
+        let queue_btn = app_tooltip(
+            p,
+            button(
+                row![
+                    icon_svg(IconKind::PlayNext, 14.0, p.accent),
+                    text(props.next_up_count.to_string())
+                        .size(crate::ui::theme::fs(11.0))
+                        .font(font_semibold())
+                        .color(p.accent),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding([4, 8])
+            .style(move |_theme: &Theme, status: button::Status| {
+                let h =
+                    is_open || matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: Some(Background::Color(if h {
+                        p.accent_soft
+                    } else {
+                        with_alpha(p.accent, 0.10)
+                    })),
+                    text_color: p.accent,
+                    border: Border {
+                        radius: 6.0.into(),
+                        ..Default::default()
+                    },
+                    shadow: Shadow::default(),
+                }
+            })
+            .on_press(cb.on_toggle_next_up),
+            t.next_up_queue_title,
+            tooltip::Position::Top,
+        );
+        right_row = right_row.push(queue_btn);
+    }
+    right_row = right_row.push(mode_btn).push(vol_group);
+
+    let right_col = container(right_row)
+        .width(Length::FillPortion(1))
+        .align_x(Alignment::End);
 
     let main_row = row![left_col, center_controls, right_col]
         .align_y(Alignment::Center)
@@ -909,4 +950,175 @@ pub fn view<'a, M: Clone + 'a>(
     ]
     .width(Length::Fill)
     .into()
+}
+
+/// 底部控制栏上方浮出的「待播放队列」弹出面板（支持查看顺序、点击立即播、单条移除与一键清空）
+#[allow(clippy::too_many_arguments)]
+pub fn view_next_up_popover<'a, M: Clone + 'a>(
+    p: UiPalette,
+    t: &'a Texts,
+    items: Vec<(usize, String)>,
+    on_close: M,
+    on_play_at: fn(usize) -> M,
+    on_remove_at: fn(usize) -> M,
+    on_clear: M,
+) -> Element<'a, M> {
+    use iced::widget::{opaque, scrollable};
+
+    let count = items.len();
+    let header_title = text(format!("{} ({})", t.next_up_queue_title, count))
+        .size(crate::ui::theme::fs(12.0))
+        .font(font_semibold())
+        .color(p.text_primary);
+
+    let mut header = row![header_title, Space::with_width(Length::Fill)]
+        .align_y(Alignment::Center)
+        .padding(Padding {
+            top: 8.0,
+            right: 10.0,
+            bottom: 6.0,
+            left: 12.0,
+        });
+    if count > 0 {
+        let clear_btn = button(
+            text(t.next_up_clear)
+                .size(crate::ui::theme::fs(11.0))
+                .color(p.accent),
+        )
+        .padding([2, 6])
+        .style(move |_t, status| button::Style {
+            background: if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                Some(Background::Color(p.accent_soft))
+            } else {
+                None
+            },
+            text_color: p.accent,
+            border: Border {
+                radius: 4.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .on_press(on_clear);
+        header = header.push(clear_btn);
+    }
+
+    let list_body: Element<'a, M> = if items.is_empty() {
+        container(
+            text(t.next_up_empty)
+                .size(crate::ui::theme::fs(12.0))
+                .color(p.text_tertiary),
+        )
+        .width(Length::Fill)
+        .padding([18, 12])
+        .align_x(Alignment::Center)
+        .into()
+    } else {
+        let mut col = column![].spacing(2).padding([4, 6]);
+        for (idx, title) in items {
+            let play_btn = button(
+                row![
+                    text(format!("{}.", idx + 1))
+                        .size(crate::ui::theme::fs(11.0))
+                        .color(p.text_tertiary),
+                    text(title)
+                        .size(crate::ui::theme::fs(12.0))
+                        .color(p.text_primary)
+                        .wrapping(Wrapping::None)
+                        .width(Length::Fill),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([5, 6])
+            .style(move |_t, status| button::Style {
+                background: if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                    Some(Background::Color(p.hover))
+                } else {
+                    None
+                },
+                text_color: p.text_primary,
+                border: Border {
+                    radius: 5.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .on_press(on_play_at(idx));
+
+            let del_btn = button(
+                container(icon_svg(IconKind::Cross, 13.0, p.text_tertiary))
+                    .width(22.0)
+                    .height(22.0)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+            )
+            .padding(0)
+            .style(move |_t, status| button::Style {
+                background: if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                    Some(Background::Color(p.hover))
+                } else {
+                    None
+                },
+                border: Border {
+                    radius: 4.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .on_press(on_remove_at(idx));
+
+            col = col.push(
+                row![play_btn, del_btn]
+                    .spacing(4)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
+            );
+        }
+        scrollable(col)
+            .height(Length::Shrink)
+            .width(Length::Fill)
+            .into()
+    };
+
+    let divider = container(Space::with_height(1.0))
+        .width(Length::Fill)
+        .height(1.0)
+        .style(move |_t| container::Style {
+            background: Some(Background::Color(p.border)),
+            ..Default::default()
+        });
+
+    let card = opaque(
+        container(column![header, divider, container(list_body).max_height(220.0)].width(268.0))
+            .style(move |_t| container::Style {
+                background: Some(Background::Color(p.bg_secondary)),
+                border: Border {
+                    color: p.border,
+                    width: 1.0,
+                    radius: 8.0.into(),
+                },
+                shadow: Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, if p.is_dark { 0.45 } else { 0.16 }),
+                    offset: iced::Vector::new(0.0, 4.0),
+                    blur_radius: 14.0,
+                },
+                ..Default::default()
+            }),
+    );
+
+    let positioned = container(card)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::End)
+        .align_y(Alignment::End)
+        .padding(Padding {
+            top: 0.0,
+            right: 20.0,
+            bottom: 82.0,
+            left: 0.0,
+        });
+
+    mouse_area(positioned).on_press(on_close).into()
 }

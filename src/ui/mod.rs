@@ -218,6 +218,16 @@ pub enum Message {
     PlayPrev,
     /// 下一首
     PlayNextTrack,
+    /// 打开/关闭「待播放队列」浮层
+    ToggleNextUpQueue,
+    /// 关闭「待播放队列」浮层
+    CloseNextUpQueue,
+    /// 立即播放待播放队列中指定索引项
+    NextUpPlayAt(usize),
+    /// 从待播放队列移除指定索引项
+    NextUpRemoveAt(usize),
+    /// 清空全部待播放队列
+    NextUpClear,
     /// 切换播放模式
     CyclePlayMode,
     /// 静音切换
@@ -479,6 +489,7 @@ pub struct App {
     pub seek_preview: f64,
     pub volume_hovered: bool,
     pub volume_dragging: bool,
+    pub next_up_queue_open: bool,
     pub lyric_active_index: isize,
     pub lyric_prev_active_index: isize,
     pub lyric_scroll_from: f32,
@@ -682,6 +693,7 @@ impl App {
             seek_preview: 0.0,
             volume_hovered: false,
             volume_dragging: false,
+            next_up_queue_open: false,
             lyric_active_index: -1,
             lyric_prev_active_index: -1,
             lyric_scroll_from: 0.0,
@@ -797,8 +809,8 @@ impl App {
             }
             if let Some(idx) = first_index {
                 self.state.playing_from_playlist_id = None;
-                self.state.next_up_id = None;
-                self.state.next_up_view_id = None;
+                self.state.next_up_queue.clear();
+                self.next_up_queue_open = false;
                 self.play_track_at(idx, true, false);
             }
         }
@@ -2315,6 +2327,40 @@ impl App {
                 if let Some(idx) = self.state.resolve_next_track_manual() {
                     self.play_track_at(idx, true, true);
                 }
+                if self.state.next_up_queue.is_empty() {
+                    self.next_up_queue_open = false;
+                }
+                Task::none()
+            }
+            Message::ToggleNextUpQueue => {
+                self.playlist_menu = None;
+                self.next_up_queue_open =
+                    !self.next_up_queue_open && !self.state.next_up_queue.is_empty();
+                Task::none()
+            }
+            Message::CloseNextUpQueue => {
+                self.next_up_queue_open = false;
+                Task::none()
+            }
+            Message::NextUpPlayAt(queue_idx) => {
+                if let Some(idx) = self.state.take_next_up_at(queue_idx) {
+                    self.play_track_at(idx, true, true);
+                }
+                if self.state.next_up_queue.is_empty() {
+                    self.next_up_queue_open = false;
+                }
+                Task::none()
+            }
+            Message::NextUpRemoveAt(queue_idx) => {
+                self.state.remove_next_up_at(queue_idx);
+                if self.state.next_up_queue.is_empty() {
+                    self.next_up_queue_open = false;
+                }
+                Task::none()
+            }
+            Message::NextUpClear => {
+                self.state.clear_next_up();
+                self.next_up_queue_open = false;
                 Task::none()
             }
             Message::CyclePlayMode => {

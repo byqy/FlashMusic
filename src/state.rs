@@ -46,6 +46,13 @@ pub struct DeletedPlaylistRecord {
     pub expires_at: Instant,
 }
 
+/// 「添加到下一曲」待播放队列条目（记录曲目 ID 与登记时所在的浏览视图）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NextUpItem {
+    pub track_id: String,
+    pub view_id: Option<String>,
+}
+
 /// 核心业务状态机（完全与 UI 渲染层解耦，便于单元测试全量覆盖）
 pub struct PlayerState {
     // ---- 持久化状态 ----
@@ -84,8 +91,7 @@ pub struct PlayerState {
     pub needs_resume: bool,
     pub play_token: u64,
     pub search_query: String,
-    pub next_up_id: Option<String>,
-    pub next_up_view_id: Option<String>,
+    pub next_up_queue: Vec<NextUpItem>,
     pub play_history: Vec<String>,
     pub main_is_lyrics: bool,
     pub side_content: SideContent,
@@ -203,8 +209,7 @@ impl PlayerState {
             needs_resume,
             play_token: 0,
             search_query: String::new(),
-            next_up_id: None,
-            next_up_view_id: None,
+            next_up_queue: Vec::new(),
             play_history: Vec::new(),
             main_is_lyrics: false,
             side_content,
@@ -321,8 +326,7 @@ impl PlayerState {
         self.current_path = Some(target.path.clone());
         if !keep_source {
             self.playing_from_playlist_id = self.active_playlist_id.clone();
-            self.next_up_id = None;
-            self.next_up_view_id = None;
+            self.next_up_queue.clear();
         }
         self.position = 0.0;
         self.needs_resume = false;
@@ -352,10 +356,52 @@ impl PlayerState {
         self.tracks.iter().position(|t| &t.id == target_id)
     }
 
-    /// 「添加到下一曲」延迟登记：只记录 ID 与所在视图，不改队列、不改来源、不重排列表
+    /// 「添加到下一曲」延迟登记：按添加顺序追加到待播放队列末尾（去重防误双击），不改原列表顺序与播放来源
     pub fn play_next_track(&mut self, track_id: &str) {
-        self.next_up_id = Some(track_id.to_string());
-        self.next_up_view_id = self.active_playlist_id.clone();
+        if let Some(pos) = self
+            .next_up_queue
+            .iter()
+            .position(|item| item.track_id == track_id)
+        {
+            self.next_up_queue.remove(pos);
+        }
+        self.next_up_queue.push(NextUpItem {
+            track_id: track_id.to_string(),
+            view_id: self.active_playlist_id.clone(),
+        });
+    }
+
+    /// 从待播放队列移除指定索引项
+    pub fn remove_next_up_at(&mut self, queue_idx: usize) {
+        if queue_idx < self.next_up_queue.len() {
+            self.next_up_queue.remove(queue_idx);
+        }
+    }
+
+    /// 清空全部待播放队列
+    pub fn clear_next_up(&mut self) {
+        self.next_up_queue.clear();
+    }
+
+    /// 消费并取出待播放队列中指定索引项对应的全局曲目索引（同步更新播放来源视图）
+    pub fn take_next_up_at(&mut self, queue_idx: usize) -> Option<usize> {
+        if queue_idx >= self.next_up_queue.len() {
+            return None;
+        }
+        let item = self.next_up_queue.remove(queue_idx);
+        self.activate_next_up_item(item)
+    }
+
+    fn activate_next_up_item(&mut self, item: NextUpItem) -> Option<usize> {
+        let pending_idx = self.tracks.iter().position(|t| t.id == item.track_id)?;
+        let effective_view = match item.view_id.as_deref() {
+            None => None,
+            Some(FAVORITES_VIEW_ID) => Some(FAVORITES_VIEW_ID.to_string()),
+            Some(pid) if self.playlists.iter().any(|p| p.id == pid) => Some(pid.to_string()),
+            Some(_) => None,
+        };
+        self.playing_from_playlist_id = effective_view;
+        Some(pending_idx)
     }
 
     /// 自动播完时计算并消费下一曲目标索引（含延迟 next_up 优先判定，单曲循环重播当前曲）
@@ -369,18 +415,9 @@ impl PlayerState {
     }
 
     fn resolve_next_track_inner(&mut self, manual: bool) -> Option<usize> {
-        if let Some(pending_id) = self.next_up_id.take() {
-            let pending_view = self.next_up_view_id.take();
-            if let Some(pending_idx) = self.tracks.iter().position(|t| t.id == pending_id) {
-                let effective_view = match pending_view.as_deref() {
-                    None => None,
-                    Some(FAVORITES_VIEW_ID) => Some(FAVORITES_VIEW_ID.to_string()),
-                    Some(pid) if self.playlists.iter().any(|p| p.id == pid) => {
-                        Some(pid.to_string())
-                    }
-                    Some(_) => None,
-                };
-                self.playing_from_playlist_id = effective_view;
+        while !self.next_up_queue.is_empty() {
+            let item = self.next_up_queue.remove(0);
+            if let Some(pending_idx) = self.activate_next_up_item(item) {
                 return Some(pending_idx);
             }
         }
@@ -406,8 +443,7 @@ impl PlayerState {
 
     /// 计算上一曲目标索引（取消未生效 next_up；随机模式仅在历史命中队列时弹出）
     pub fn resolve_prev_track(&mut self) -> Option<usize> {
-        self.next_up_id = None;
-        self.next_up_view_id = None;
+        self.next_up_queue.clear();
         let queue = self.queue_tracks();
         if self.mode == PlayMode::Shuffle {
             for i in (0..self.play_history.len()).rev() {
@@ -537,15 +573,8 @@ impl PlayerState {
         self.favorite_track_ids = prune_track_ids(&self.favorite_track_ids, &valid_ids);
         self.play_history
             .retain(|id| valid_ids.contains(id.as_str()));
-        if self
-            .next_up_id
-            .as_ref()
-            .map(|id| removed_ids.contains(id))
-            .unwrap_or(false)
-        {
-            self.next_up_id = None;
-            self.next_up_view_id = None;
-        }
+        self.next_up_queue
+            .retain(|item| !removed_ids.contains(&item.track_id));
 
         if was_current_removed && auto_play_next {
             if self.tracks.is_empty() {
@@ -623,8 +652,10 @@ impl PlayerState {
         }
         replace_track_id(&mut self.favorite_track_ids, old_id, &new_id);
         replace_track_id(&mut self.play_history, old_id, &new_id);
-        if self.next_up_id.as_deref() == Some(old_id) {
-            self.next_up_id = Some(new_id);
+        for item in &mut self.next_up_queue {
+            if item.track_id == old_id {
+                item.track_id = new_id.clone();
+            }
         }
         if is_current || self.current_path.as_deref() == Some(old_path.as_str()) {
             self.current_path = Some(result.path);
@@ -645,10 +676,7 @@ impl PlayerState {
         }
         remove_track_id(&mut self.favorite_track_ids, id);
         self.play_history.retain(|h| h != id);
-        if self.next_up_id.as_deref() == Some(id) {
-            self.next_up_id = None;
-            self.next_up_view_id = None;
-        }
+        self.next_up_queue.retain(|item| item.track_id != id);
         let was_current = self.current_index == Some(idx);
         self.tracks.remove(idx);
 
@@ -691,15 +719,8 @@ impl PlayerState {
         }
         self.favorite_track_ids = prune_track_ids(&self.favorite_track_ids, &valid_ids);
         self.play_history.retain(|id| !removed_ids.contains(id));
-        if self
-            .next_up_id
-            .as_ref()
-            .map(|id| removed_ids.contains(id))
-            .unwrap_or(false)
-        {
-            self.next_up_id = None;
-            self.next_up_view_id = None;
-        }
+        self.next_up_queue
+            .retain(|item| !removed_ids.contains(&item.track_id));
         self.lyric_index_dirty = true;
         self.lyric_index_version = self.lyric_index_version.wrapping_add(1);
 
@@ -724,8 +745,7 @@ impl PlayerState {
 
     pub fn clear_tracks(&mut self) {
         self.is_playing = false;
-        self.next_up_id = None;
-        self.next_up_view_id = None;
+        self.next_up_queue.clear();
         self.play_history.clear();
         self.tracks.clear();
         for pl in &mut self.playlists {
@@ -1063,15 +1083,19 @@ mod tests {
         s.mode = PlayMode::LoopOne;
         s.prepare_play_at(0, true, false);
 
-        // 点击「添加到下一曲」登记 t3，列表顺序保持 [t1, t2, t3] 不变
+        // 连续点击「添加到下一曲」登记 t3、t2，按 FIFO 依次播放且原列表顺序保持 [t1, t2, t3] 不变
         s.play_next_track("t3");
+        s.play_next_track("t2");
+        assert_eq!(s.next_up_queue.len(), 2);
         assert_eq!(
             s.tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
             vec!["t1", "t2", "t3"]
         );
 
-        // next 优先命中 t3，且列表顺序依然不变
+        // 第一次 next 优先命中 t3，第二次命中 t2，列表顺序依然不变
         assert_eq!(s.resolve_next_track(), Some(2));
+        assert_eq!(s.resolve_next_track(), Some(1));
+        assert!(s.next_up_queue.is_empty());
         assert_eq!(
             s.tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
             vec!["t1", "t2", "t3"]
@@ -1108,7 +1132,7 @@ mod tests {
         s.toggle_favorite("t2");
         s.prepare_play_at(1, false, false);
         s.play_history.push("t2".into());
-        s.next_up_id = Some("t2".into());
+        s.play_next_track("t2");
 
         // 把 t2 改名成与 t1 相同的路径/id（模拟磁盘删 A 后将 B 改名为 A）
         let is_cur = s.apply_rename_result(
@@ -1126,7 +1150,10 @@ mod tests {
         assert_eq!(s.playlists[0].track_ids, vec!["t1"]);
         assert_eq!(s.favorite_track_ids, vec!["t1"]);
         assert_eq!(s.play_history, vec!["t1"]);
-        assert_eq!(s.next_up_id.as_deref(), Some("t1"));
+        assert_eq!(
+            s.next_up_queue.first().map(|x| x.track_id.as_str()),
+            Some("t1")
+        );
     }
 
     #[test]

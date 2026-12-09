@@ -3604,8 +3604,8 @@ impl App {
                     }
                     self.push_desktop_lyrics_snapshot();
                 }
-                // 迷你窗失焦或鼠标离开托盘图标与迷你窗区域后自动收起
-                if self.mini_window.is_some() {
+                // 迷你窗失焦或鼠标离开托盘图标与迷你窗区域后自动收起（HWND 尚未就绪时暂不计离开）
+                if self.mini_window.is_some() && self.mini_hwnd.is_some() {
                     let cursor_inside =
                         tray::is_cursor_near_mini_or_tray(self.mini_hwnd, self.tray_icon_rect);
                     if cursor_inside {

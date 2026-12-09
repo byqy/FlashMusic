@@ -286,13 +286,16 @@ impl SystemTray {
         #[cfg(target_os = "windows")]
         let hmenu_raw = menu.hpopupmenu();
 
-        let tray_hovered = Arc::new(AtomicBool::new(false));
         let hover_gen = Arc::new(AtomicU64::new(0));
+        let last_hover_arm = Arc::new(Mutex::new(Option::<Instant>::None));
         let last_click = Arc::new(Mutex::new(Option::<Instant>::None));
 
         let tx_ev = tx;
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| match event {
-            TrayIconEvent::Enter { position, rect, .. } => {
+            // tray-icon 0.25 在 Windows 上存在 entered 状态不复位导致后续悬浮只发 Move 不发 Enter 的已知问题，
+            // 因此同时监听 Enter 与 Move，并用真实 GetCursorPos 复核悬停状态，确保每次悬浮都稳定弹出。
+            TrayIconEvent::Enter { position, rect, .. }
+            | TrayIconEvent::Move { position, rect, .. } => {
                 let within_click = last_click
                     .lock()
                     .ok()
@@ -302,9 +305,13 @@ impl SystemTray {
                 if within_click {
                     return;
                 }
-                tray_hovered.store(true, Ordering::SeqCst);
+                if let Ok(mut guard) = last_hover_arm.lock() {
+                    if guard.is_some_and(|t0| t0.elapsed() < Duration::from_millis(90)) {
+                        return;
+                    }
+                    *guard = Some(Instant::now());
+                }
                 let gen_id = hover_gen.fetch_add(1, Ordering::SeqCst) + 1;
-                let hovered_c = tray_hovered.clone();
                 let gen_c = hover_gen.clone();
                 let last_click_c = last_click.clone();
                 let tx_c = tx_ev.clone();
@@ -322,8 +329,8 @@ impl SystemTray {
                 };
 
                 std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(120));
-                    if !hovered_c.load(Ordering::SeqCst) || gen_c.load(Ordering::SeqCst) != gen_id {
+                    std::thread::sleep(Duration::from_millis(90));
+                    if gen_c.load(Ordering::SeqCst) != gen_id {
                         return;
                     }
                     let clicked_recently = last_click_c
@@ -332,7 +339,7 @@ impl SystemTray {
                         .and_then(|g| *g)
                         .map(|t0| t0.elapsed() < Duration::from_millis(450))
                         .unwrap_or(false);
-                    if !clicked_recently {
+                    if !clicked_recently && is_cursor_near_mini_or_tray(None, Some(icon_rect)) {
                         let _ = tx_c.send(TrayAppEvent::HoverShow {
                             x: px,
                             y: py,
@@ -342,8 +349,6 @@ impl SystemTray {
                 });
             }
             TrayIconEvent::Leave { .. } => {
-                tray_hovered.store(false, Ordering::SeqCst);
-                hover_gen.fetch_add(1, Ordering::SeqCst);
                 let _ = tx_ev.send(TrayAppEvent::HoverLeave);
             }
             TrayIconEvent::Click {
@@ -355,7 +360,6 @@ impl SystemTray {
                 button: MouseButton::Left,
                 ..
             } => {
-                tray_hovered.store(false, Ordering::SeqCst);
                 hover_gen.fetch_add(1, Ordering::SeqCst);
                 if let Ok(mut g) = last_click.lock() {
                     *g = Some(Instant::now());
@@ -374,7 +378,6 @@ impl SystemTray {
                 position,
                 ..
             } => {
-                tray_hovered.store(false, Ordering::SeqCst);
                 hover_gen.fetch_add(1, Ordering::SeqCst);
                 if let Ok(mut g) = last_click.lock() {
                     *g = Some(Instant::now());

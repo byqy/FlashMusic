@@ -314,6 +314,7 @@ fn render_ui_node<'a, M: Clone + 'a>(
             let mut input = text_input(placeholder, cur)
                 .id(plugin_modal_input_id(key))
                 .on_input(move |v| on_in(k.clone(), v))
+                .font(crate::ui::theme::font_regular())
                 .size(crate::ui::theme::fs(12.0))
                 .padding([6, 10])
                 .width(Length::Fill)
@@ -378,6 +379,7 @@ fn render_ui_node<'a, M: Clone + 'a>(
                 .id(plugin_modal_input_id(key))
                 .secure(*secret)
                 .on_input(move |v| on_in(k.clone(), v))
+                .font(crate::ui::theme::font_regular())
                 .size(crate::ui::theme::fs(12.0))
                 .padding([6, 10])
                 .width(Length::Fill)
@@ -430,6 +432,7 @@ fn render_ui_node<'a, M: Clone + 'a>(
             let k = key.clone();
             let on_input = cb.on_input;
             let dropdown = pick_list(options.clone(), selected, move |v| (on_input)(k.clone(), v))
+                .font(crate::ui::theme::font_regular())
                 .text_size(crate::ui::theme::fs(11.0))
                 .padding([5, 10])
                 .style(move |_theme: &Theme, status: pick_list::Status| {

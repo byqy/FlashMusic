@@ -763,6 +763,21 @@ impl PlayerState {
     }
 
     /// 拖拽排序（按 id 移动，搜索过滤时绝不错位）
+    /// 拖拽调整自定义歌单顺序：将 `from_id` 移动到目标槽位 `target_slot`（0..=playlists.len()）
+    pub fn move_playlist_to_index(&mut self, from_id: &str, target_slot: usize) -> bool {
+        let Some(from) = self.playlists.iter().position(|p| p.id == from_id) else {
+            return false;
+        };
+        let slot = target_slot.min(self.playlists.len());
+        let dest = if slot > from { slot - 1 } else { slot };
+        if dest == from {
+            return false;
+        }
+        let item = self.playlists.remove(from);
+        self.playlists.insert(dest, item);
+        true
+    }
+
     pub fn move_track_to_id(&mut self, from_id: &str, to_id: &str) -> bool {
         if self.is_favorites_view() {
             return move_id(&mut self.favorite_track_ids, from_id, to_id);
@@ -1125,6 +1140,35 @@ mod tests {
         assert_eq!(s.playlists[1].id, pl2.id);
         assert_eq!(s.active_playlist_id.as_deref(), Some(pl1.id.as_str()));
         assert_eq!(s.playing_from_playlist_id.as_deref(), Some(pl1.id.as_str()));
+    }
+
+    #[test]
+    fn move_playlist_to_index_reorders_cleanly() {
+        let mut s = state_with_tracks();
+        let p1 = s.create_playlist("A").unwrap();
+        let p2 = s.create_playlist("B").unwrap();
+        let p3 = s.create_playlist("C").unwrap();
+        // 将 A(0) 拖到末尾槽位 3 -> [B, C, A]
+        assert!(s.move_playlist_to_index(&p1.id, 3));
+        assert_eq!(
+            s.playlists
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![p2.id.as_str(), p3.id.as_str(), p1.id.as_str()]
+        );
+        // 将 A(2) 拖回首位槽位 0 -> [A, B, C]
+        assert!(s.move_playlist_to_index(&p1.id, 0));
+        assert_eq!(
+            s.playlists
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![p1.id.as_str(), p2.id.as_str(), p3.id.as_str()]
+        );
+        // 原地拖拽返回 false
+        assert!(!s.move_playlist_to_index(&p2.id, 1));
+        assert!(!s.move_playlist_to_index(&p2.id, 2));
     }
 
     #[test]

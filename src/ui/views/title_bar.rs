@@ -136,6 +136,7 @@ pub fn view<'a, M: Clone + 'a>(
         let input = text_input(t.search, props.search_query)
             .id(search_input_id())
             .on_input(cb.on_search_input)
+            .font(crate::ui::theme::font_regular())
             .size(crate::ui::theme::fs(12.0))
             .padding([0, 0])
             .width(Length::Fill)

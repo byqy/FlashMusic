@@ -414,6 +414,8 @@ impl App {
                         .map(|t0| t0.elapsed().as_secs_f32())
                         .unwrap_or(0.0),
                     hovered_playlist_id: self.hovered_playlist_id.as_deref(),
+                    dragging_playlist_id: self.dragging_playlist_id.as_deref(),
+                    drop_playlist_slot: self.drop_playlist_slot,
                     editing_playlist_id: self.editing_playlist_id.as_deref(),
                     editing_name: &self.editing_playlist_name,
                     editing_error: self.editing_playlist_error,
@@ -428,6 +430,7 @@ impl App {
                     on_select_view: Message::SidebarViewPressed,
                     on_playlist_enter: Message::SidebarPlaylistEntered,
                     on_playlist_exit: Message::SidebarPlaylistExited,
+                    on_drag_start: Message::SidebarDragStart,
                     on_start_rename: Message::SidebarStartRename,
                     on_rename_input: Message::SidebarRenameInput,
                     on_rename_confirm: Message::SidebarConfirmRename,
@@ -835,8 +838,8 @@ impl App {
             iced::time::every(Duration::from_secs(2)).map(Message::SystemPollTick),
             Subscription::run(ime_commit_stream),
         ];
-        // 仅在拖拽歌曲排序时订阅全局鼠标移动，避免平时每像素移动触发全树重绘！
-        if self.dragging_track_id.is_some() {
+        // 仅在拖拽歌曲或歌单排序时订阅全局鼠标移动，避免平时每像素移动触发全树重绘！
+        if self.dragging_track_id.is_some() || self.dragging_playlist_id.is_some() {
             subs.push(event::listen_with(|ev, _status, _id| match ev {
                 iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
                     Some(Message::GlobalCursorMoved(position))
@@ -845,7 +848,10 @@ impl App {
             }));
         }
         // 仅在触摸拖拽排序或边缘横滑手势期间订阅全局触摸移动
-        if self.dragging_track_id.is_some() || self.touch_swipe.is_some() {
+        if self.dragging_track_id.is_some()
+            || self.dragging_playlist_id.is_some()
+            || self.touch_swipe.is_some()
+        {
             subs.push(event::listen_with(|ev, _status, _id| match ev {
                 iced::Event::Touch(touch::Event::FingerMoved {
                     id: finger,

@@ -328,7 +328,7 @@ impl AudioEngine {
                 }
                 self.is_output_failed()
                     || now.saturating_duration_since(self.last_progress_at)
-                        >= Duration::from_millis(750)
+                        >= Duration::from_millis(1200)
             }
         };
         if !stalled {

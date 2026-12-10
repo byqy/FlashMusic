@@ -113,6 +113,8 @@ pub enum Message {
     SidebarPlaylistEntered(String),
     /// 侧栏歌单项悬停离开（按 ID 精准匹配，避免从下往上移动时后触发的 on_exit 覆盖新悬停项）
     SidebarPlaylistExited(String),
+    /// 侧栏开始拖拽调整歌单顺序
+    SidebarDragStart(String),
     /// 侧栏开始重命名歌单
     SidebarStartRename(String),
     /// 侧栏重命名输入变更
@@ -134,7 +136,7 @@ pub enum Message {
     /// 侧栏取消新建歌单
     SidebarCancelCreate,
     /// 侧栏歌单列表滚动（唤醒 2000ms 自动隐藏滚动条）
-    SidebarScrolled,
+    SidebarScrolled(f32),
     /// 歌曲列表滚动（更新虚拟滚动偏移与视口高度，并立即关闭紧凑浮条）
     SongListScrolled(f32, f32),
     /// 歌曲行点击（350ms 内双击起播）
@@ -461,6 +463,9 @@ pub struct App {
     pub hovered_handle: Option<HandleSlot>,
     pub handle_fade: HandleFadeAnim,
     pub hovered_playlist_id: Option<String>,
+    pub dragging_playlist_id: Option<String>,
+    pub drop_playlist_slot: Option<usize>,
+    pub sidebar_scroll_y: f32,
     pub last_sidebar_click: Option<(Option<String>, Instant)>,
     pub editing_playlist_id: Option<String>,
     pub editing_playlist_name: String,
@@ -554,7 +559,17 @@ impl App {
         let init_h = (persisted.window.height as f32).max(400.0);
         let init_size = Size::new(init_w, init_h);
 
-        let state = PlayerState::from_persisted(persisted);
+        let mut state = PlayerState::from_persisted(persisted);
+        // 启动时按磁盘真实存在性清理已删除的失效歌曲条目（不依赖后台补扫，避免残留死链）
+        let exists: Vec<bool> = state
+            .tracks
+            .iter()
+            .map(|t| std::path::Path::new(&t.path).exists())
+            .collect();
+        let (pruned_missing, _) = state.apply_missing_files_mask(&exists, false);
+        if pruned_missing > 0 {
+            let _ = storage::save_state(&state.to_persisted());
+        }
         let audio = AudioEngine::new(state.eq.enabled, &state.eq.gains);
 
         let system_dark = win::system_uses_dark_theme();
@@ -672,6 +687,9 @@ impl App {
             hovered_handle: None,
             handle_fade: HandleFadeAnim::new(),
             hovered_playlist_id: None,
+            dragging_playlist_id: None,
+            drop_playlist_slot: None,
+            sidebar_scroll_y: 0.0,
             last_sidebar_click: None,
             editing_playlist_id: None,
             editing_playlist_name: String::new(),
@@ -915,8 +933,14 @@ impl App {
                     (dur_sec * 1000.0).round() as u32,
                 )
             } else {
+                // 前奏期间（尚未到达第一句歌词时间戳）：首行静态展示歌曲名，次行预告第一句歌词，避免首句重复出现两次
+                let intro_title = if track_title.is_empty() {
+                    "FlashMusic".to_string()
+                } else {
+                    track_title.clone()
+                };
                 let first = self.state.current_lyrics[0].text.clone();
-                (0, first, String::new(), 0.0, 5000)
+                (-1, intro_title, first, 0.0, 0)
             }
         } else {
             (0, String::new(), String::new(), 0.0, 5000)
@@ -986,6 +1010,7 @@ impl App {
 
     /// 按需打开或唤起主窗口
     fn open_or_focus_main_window(&mut self) -> Task<Message> {
+        self.close_btn_hovered = false;
         if let Some(id) = self.main_window {
             if let Some(hwnd) = self.main_hwnd {
                 win::force_window_foreground(hwnd);
@@ -1038,6 +1063,7 @@ impl App {
         self.mini_unfocus_deadline = None;
         self.mini_hover_leave_deadline = None;
         self.mini_hwnd = None;
+        tray::set_mini_hwnd(None);
         self.mini_window.take().map(window::close)
     }
 
@@ -1282,7 +1308,7 @@ impl App {
                 | Message::CompactFloatHovered(_)
                 | Message::SidebarPlaylistEntered(_)
                 | Message::SidebarPlaylistExited(_)
-                | Message::SidebarScrolled
+                | Message::SidebarScrolled(_)
                 | Message::PanelEntered(_)
                 | Message::PanelExited(_)
                 | Message::HandleEntered(_)
@@ -1308,6 +1334,7 @@ impl App {
         match message {
             Message::MainWindowOpened(id) => {
                 self.main_window = Some(id);
+                self.close_btn_hovered = false;
                 window::run_with_handle(id, |handle| {
                     use raw_window_handle::RawWindowHandle;
                     match handle.as_raw() {
@@ -1360,6 +1387,7 @@ impl App {
             }
             Message::MiniWindowHwndReady(hwnd) => {
                 self.mini_hwnd = hwnd;
+                tray::set_mini_hwnd(hwnd);
                 Task::none()
             }
             Message::MiniDragWindow => {
@@ -1468,6 +1496,7 @@ impl App {
                     }
                     if self.state.close_behavior != "exit" {
                         // 最小化到托盘：关闭主窗但守护进程常驻，内存瞬间回落至 ~12MB
+                        self.close_btn_hovered = false;
                         self.main_window = None;
                         self.main_hwnd = None;
                         #[cfg(target_os = "windows")]
@@ -1703,7 +1732,7 @@ impl App {
                 Task::none()
             }
             Message::SidebarPlaylistExited(id) => {
-                if self.dragging_track_id.is_some() {
+                if self.dragging_track_id.is_some() || self.dragging_playlist_id.is_some() {
                     return Task::none();
                 }
                 if self.hovered_playlist_id.as_deref() == Some(id.as_str()) {
@@ -1711,6 +1740,14 @@ impl App {
                     if self.hovered_track.is_none() {
                         self.marquee_started_at = None;
                     }
+                }
+                Task::none()
+            }
+            Message::SidebarDragStart(id) => {
+                if self.state.playlists.len() > 1 {
+                    let slot = self.state.playlists.iter().position(|p| p.id == id);
+                    self.dragging_playlist_id = Some(id);
+                    self.drop_playlist_slot = slot;
                 }
                 Task::none()
             }
@@ -1820,7 +1857,8 @@ impl App {
                 self.creating_playlist_error = None;
                 Task::none()
             }
-            Message::SidebarScrolled => {
+            Message::SidebarScrolled(y) => {
+                self.sidebar_scroll_y = y;
                 self.sidebar_last_scroll = Some(Instant::now());
                 Task::none()
             }
@@ -1922,7 +1960,12 @@ impl App {
                 Task::none()
             }
             Message::GlobalCursorMoved(pt) => {
-                if self.dragging_track_id.is_some() {
+                if self.dragging_playlist_id.is_some() {
+                    let rel_y = (pt.y - 141.0 + self.sidebar_scroll_y).max(0.0);
+                    let total = self.state.playlists.len();
+                    let slot = ((rel_y / 31.0).round() as usize).min(total);
+                    self.drop_playlist_slot = Some(slot);
+                } else if self.dragging_track_id.is_some() {
                     self.drag_pointer_y = Some(pt.y);
                     // 标题栏高 36px，列表顶内边距 6px；按四舍五入定位到最近的两个条目缝隙（0..=total）
                     let rel_y = (pt.y - 36.0 - 6.0 + self.song_scroll_y).max(0.0);
@@ -1958,6 +2001,18 @@ impl App {
             }
             Message::GlobalMouseReleased => {
                 self.drag_pointer_y = None;
+                if let (Some(from_id), Some(slot)) = (
+                    self.dragging_playlist_id.take(),
+                    self.drop_playlist_slot.take(),
+                ) {
+                    if self.state.move_playlist_to_index(&from_id, slot) {
+                        let _ = storage::save_state(&self.state.to_persisted());
+                    }
+                    return Task::none();
+                } else {
+                    self.dragging_playlist_id = None;
+                    self.drop_playlist_slot = None;
+                }
                 if let (Some(from_id), Some(slot)) =
                     (self.dragging_track_id.take(), self.drop_target_slot.take())
                 {
@@ -2056,6 +2111,9 @@ impl App {
                 Task::none()
             }
             Message::GlobalTouchMoved(finger, pt) => {
+                if self.dragging_playlist_id.is_some() {
+                    return self.update(Message::GlobalCursorMoved(pt));
+                }
                 if self.dragging_track_id.is_some() {
                     self.drag_pointer_y = Some(pt.y);
                     let rel_y = (pt.y - 36.0 - 6.0 + self.song_scroll_y).max(0.0);
@@ -2100,7 +2158,7 @@ impl App {
                 if self.touch_swipe.is_some_and(|(f, _, _)| f == finger) {
                     self.touch_swipe = None;
                 }
-                if self.dragging_track_id.is_some() {
+                if self.dragging_track_id.is_some() || self.dragging_playlist_id.is_some() {
                     return self.update(Message::GlobalMouseReleased);
                 }
                 Task::none()
@@ -2119,6 +2177,8 @@ impl App {
                 }
                 self.dragging_track_id = None;
                 self.drop_target_slot = None;
+                self.dragging_playlist_id = None;
+                self.drop_playlist_slot = None;
                 self.clear_compact_float();
                 Task::none()
             }
@@ -3325,39 +3385,44 @@ impl App {
                 if committed.is_empty() {
                     return Task::none();
                 }
+                use crate::ui::widgets::splice_ime_at_focused_cursor;
                 if let Some(ref mut modal) = self.plugin_modal {
                     if let Some(ref key) = modal.active_input_key {
                         let entry = modal.form.entry(key.clone()).or_default();
-                        entry.push_str(&committed);
-                        return text_input::move_cursor_to_end(plugin_modal_input_id(key));
+                        let pos = splice_ime_at_focused_cursor(entry, &committed);
+                        return text_input::move_cursor_to(plugin_modal_input_id(key), pos);
                     }
                     return Task::none();
                 } else if self.font_picker_open {
-                    self.font_search.push_str(&committed);
-                    return text_input::move_cursor_to_end(font_search_input_id());
+                    let pos = splice_ime_at_focused_cursor(&mut self.font_search, &committed);
+                    return text_input::move_cursor_to(font_search_input_id(), pos);
                 } else if self.eq_saving_preset {
-                    self.eq_preset_name.push_str(&committed);
+                    let pos = splice_ime_at_focused_cursor(&mut self.eq_preset_name, &committed);
                     self.eq_preset_error = None;
-                    return text_input::move_cursor_to_end(eq_preset_input_id());
+                    return text_input::move_cursor_to(eq_preset_input_id(), pos);
                 } else if self.renaming_track_id.is_some() {
-                    self.renaming_track_text.push_str(&committed);
+                    let pos =
+                        splice_ime_at_focused_cursor(&mut self.renaming_track_text, &committed);
                     self.renaming_track_error = None;
-                    return text_input::move_cursor_to_end(rename_track_input_id());
+                    return text_input::move_cursor_to(rename_track_input_id(), pos);
                 } else if self.creating_playlist {
-                    self.creating_playlist_name.push_str(&committed);
+                    let pos =
+                        splice_ime_at_focused_cursor(&mut self.creating_playlist_name, &committed);
                     self.creating_playlist_error = None;
-                    return text_input::move_cursor_to_end(create_playlist_input_id());
+                    return text_input::move_cursor_to(create_playlist_input_id(), pos);
                 } else if self.editing_playlist_id.is_some() {
-                    self.editing_playlist_name.push_str(&committed);
+                    let pos =
+                        splice_ime_at_focused_cursor(&mut self.editing_playlist_name, &committed);
                     self.editing_playlist_error = None;
-                    return text_input::move_cursor_to_end(rename_playlist_input_id());
+                    return text_input::move_cursor_to(rename_playlist_input_id(), pos);
                 } else if self.menu_creating {
-                    self.menu_create_name.push_str(&committed);
+                    let pos = splice_ime_at_focused_cursor(&mut self.menu_create_name, &committed);
                     self.menu_create_error = None;
-                    return text_input::move_cursor_to_end(menu_create_playlist_input_id());
+                    return text_input::move_cursor_to(menu_create_playlist_input_id(), pos);
                 } else if self.search_focused && !self.show_settings {
-                    self.state.search_query.push_str(&committed);
-                    return text_input::move_cursor_to_end(search_input_id());
+                    let pos =
+                        splice_ime_at_focused_cursor(&mut self.state.search_query, &committed);
+                    return text_input::move_cursor_to(search_input_id(), pos);
                 }
                 Task::none()
             }

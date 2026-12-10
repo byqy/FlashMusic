@@ -269,7 +269,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TouchScroll<'_, Message
             _ => {}
         }
 
-        self.content.as_widget_mut().on_event(
+        let status = self.content.as_widget_mut().on_event(
             &mut tree.children[0],
             event,
             layout,
@@ -278,7 +278,11 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TouchScroll<'_, Message
             clipboard,
             shell,
             viewport,
-        )
+        );
+        if !self.enabled {
+            sync_focused_text_input_cursor(&tree.children[0]);
+        }
+        status
     }
 
     fn mouse_interaction(
@@ -308,6 +312,9 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TouchScroll<'_, Message
         self.content
             .as_widget()
             .operate(&mut tree.children[0], layout, renderer, operation);
+        if !self.enabled {
+            sync_focused_text_input_cursor(&tree.children[0]);
+        }
     }
 
     fn overlay<'b>(
@@ -321,6 +328,75 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TouchScroll<'_, Message
             .as_widget_mut()
             .overlay(&mut tree.children[0], layout, renderer, translation)
     }
+}
+
+static FOCUSED_TEXT_INPUT_CURSOR: std::sync::Mutex<Option<iced::widget::text_input::Cursor>> =
+    std::sync::Mutex::new(None);
+
+fn find_focused_cursor_in_tree(node: &Tree) -> Option<iced::widget::text_input::Cursor> {
+    type TiState = iced::widget::text_input::State<
+        <iced::Renderer as iced::advanced::text::Renderer>::Paragraph,
+    >;
+    if node.tag == iced::advanced::widget::tree::Tag::of::<TiState>() {
+        let st = node.state.downcast_ref::<TiState>();
+        if st.is_focused() {
+            return Some(st.cursor());
+        }
+    }
+    for child in &node.children {
+        if let Some(c) = find_focused_cursor_in_tree(child) {
+            return Some(c);
+        }
+    }
+    None
+}
+
+fn sync_focused_text_input_cursor(root: &Tree) {
+    if let Some(cursor) = find_focused_cursor_in_tree(root) {
+        if let Ok(mut guard) = FOCUSED_TEXT_INPUT_CURSOR.lock() {
+            *guard = Some(cursor);
+        }
+    }
+}
+
+/// 将 IME 上屏文本插入到当前聚焦输入框的光标/选区位置（而非无脑追加到末尾），并返回插入后的新字符光标索引
+pub fn splice_ime_at_focused_cursor(buf: &mut String, committed: &str) -> usize {
+    use iced::widget::text_input::{cursor, Value};
+
+    let char_len = buf.chars().count();
+    let (start_char, end_char) = FOCUSED_TEXT_INPUT_CURSOR
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .map(|c| {
+            let val = Value::new(buf);
+            match c.state(&val) {
+                cursor::State::Index(idx) => (idx.min(char_len), idx.min(char_len)),
+                cursor::State::Selection { start, end } => {
+                    let s = start.min(end).min(char_len);
+                    let e = start.max(end).min(char_len);
+                    (s, e)
+                }
+            }
+        })
+        .unwrap_or((char_len, char_len));
+
+    let char_to_byte = |s: &str, char_idx: usize| -> usize {
+        s.char_indices()
+            .nth(char_idx)
+            .map(|(b, _)| b)
+            .unwrap_or(s.len())
+    };
+    let b_start = char_to_byte(buf, start_char);
+    let b_end = char_to_byte(buf, end_char);
+    buf.replace_range(b_start..b_end, committed);
+
+    let new_pos = start_char + committed.chars().count();
+    // 同步清空缓存 cursor，待 move_cursor_to 生效后由 operate 立即更新为精确光标
+    if let Ok(mut guard) = FOCUSED_TEXT_INPUT_CURSOR.lock() {
+        *guard = None;
+    }
+    new_pos
 }
 
 /// 当上层模态弹窗打开时彻底隔离底层内容的所有鼠标/触摸事件、悬停态与提示气泡，杜绝任何穿透

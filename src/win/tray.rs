@@ -1,10 +1,29 @@
 //! Windows 系统托盘：鼠标悬浮显示迷你小窗、左键单击唤起主窗、右键工作区夹紧菜单（严格遵守 Shell WM_NULL 协议）
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use tokio::sync::mpsc;
 
 use crate::i18n::Texts;
+
+static MINI_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
+
+/// 同步当前迷你小窗 HWND 给托盘模块（右键弹出菜单前可同步立即隐藏小窗，避免二者重叠）
+pub fn set_mini_hwnd(hwnd: Option<isize>) {
+    MINI_HWND_RAW.store(hwnd.unwrap_or(0), Ordering::SeqCst);
+}
+
+#[cfg(target_os = "windows")]
+fn hide_mini_window_immediately() {
+    let raw = MINI_HWND_RAW.load(Ordering::SeqCst);
+    if raw != 0 {
+        unsafe {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+            let _ = ShowWindow(HWND(raw as *mut core::ffi::c_void), SW_HIDE);
+        }
+    }
+}
 
 /// 托盘发往主应用循环的事件
 #[derive(Debug, Clone, Copy)]
@@ -385,6 +404,8 @@ impl SystemTray {
                 let _ = tx_ev.send(TrayAppEvent::CloseMini);
                 #[cfg(target_os = "windows")]
                 {
+                    // 先同步隐藏迷你小窗，确保右键菜单与小窗绝不同时出现
+                    hide_mini_window_immediately();
                     let px = position.x.round() as i32;
                     let py = position.y.round() as i32;
                     show_tray_context_menu_win32(menu_hwnd_raw, hmenu_raw, px, py, &tx_ev);

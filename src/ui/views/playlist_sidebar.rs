@@ -39,6 +39,8 @@ pub struct PlaylistSidebarProps<'a> {
     pub anim_elapsed_secs: f32,
     pub marquee_elapsed_secs: f32,
     pub hovered_playlist_id: Option<&'a str>,
+    pub dragging_playlist_id: Option<&'a str>,
+    pub drop_playlist_slot: Option<usize>,
     pub editing_playlist_id: Option<&'a str>,
     pub editing_name: &'a str,
     pub editing_error: Option<&'a str>,
@@ -55,6 +57,7 @@ pub struct PlaylistSidebarCallbacks<M> {
     pub on_select_view: fn(Option<String>) -> M,
     pub on_playlist_enter: fn(String) -> M,
     pub on_playlist_exit: fn(String) -> M,
+    pub on_drag_start: fn(String) -> M,
     pub on_start_rename: fn(String) -> M,
     pub on_rename_input: fn(String) -> M,
     pub on_rename_confirm: M,
@@ -66,7 +69,7 @@ pub struct PlaylistSidebarCallbacks<M> {
     pub on_create_confirm: M,
     pub on_create_cancel: M,
     pub on_plugin_slot: fn(String, String) -> M,
-    pub on_scroll: M,
+    pub on_scroll: fn(f32) -> M,
 }
 
 /// 渲染 250px 歌单侧栏主体（不含外层 16px 边缘把手槽与右侧分隔线）
@@ -132,9 +135,26 @@ pub fn view<'a, M: Clone + 'a>(
         left: 7.0,
     });
 
-    // 4. 用户歌单滚动列表
+    // 4. 用户歌单滚动列表（支持拖拽调整顺序及 2px 强调色落点指示线）
     let mut pl_col = column![].spacing(1).width(Length::Fill);
-    for pl in props.playlists {
+    let drop_line = |p: UiPalette| -> Element<'a, M> {
+        container(Space::with_height(2.0))
+            .width(Length::Fill)
+            .height(2.0)
+            .style(move |_theme: &Theme| container::Style {
+                background: Some(Background::Color(p.accent)),
+                border: Border {
+                    radius: 1.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .into()
+    };
+    for (idx, pl) in props.playlists.iter().enumerate() {
+        if props.drop_playlist_slot == Some(idx) {
+            pl_col = pl_col.push(drop_line(p));
+        }
         let is_editing = props.editing_playlist_id == Some(pl.id.as_str());
         if is_editing {
             pl_col = pl_col.push(editing_playlist_row(
@@ -154,6 +174,7 @@ pub fn view<'a, M: Clone + 'a>(
                 props.has_current_track,
             );
             let hovered = props.hovered_playlist_id == Some(pl.id.as_str());
+            let is_dragging = props.dragging_playlist_id == Some(pl.id.as_str());
             pl_col = pl_col.push(user_playlist_row(
                 p,
                 t,
@@ -161,6 +182,8 @@ pub fn view<'a, M: Clone + 'a>(
                 active,
                 source,
                 hovered,
+                is_dragging,
+                props.playlists.len() > 1,
                 props.is_playing,
                 props.anim_elapsed_secs,
                 props.marquee_elapsed_secs,
@@ -168,11 +191,14 @@ pub fn view<'a, M: Clone + 'a>(
             ));
         }
     }
+    if !props.playlists.is_empty() && props.drop_playlist_slot == Some(props.playlists.len()) {
+        pl_col = pl_col.push(drop_line(p));
+    }
 
-    let on_scroll_msg = cb.on_scroll.clone();
+    let on_scroll_fn = cb.on_scroll;
     let pl_scroll = touch_scroll(
         auto_hide_scroll(p, pl_col, props.scrollbar_visible, 8.0)
-            .on_scroll(move |_| on_scroll_msg.clone()),
+            .on_scroll(move |vp| on_scroll_fn(vp.absolute_offset().y)),
         true,
     );
 
@@ -416,6 +442,8 @@ fn user_playlist_row<'a, M: Clone + 'a>(
     active: bool,
     is_source: bool,
     hovered: bool,
+    is_dragging: bool,
+    can_drag: bool,
     is_playing: bool,
     elapsed_secs: f32,
     marquee_elapsed_secs: f32,
@@ -514,13 +542,28 @@ fn user_playlist_row<'a, M: Clone + 'a>(
         })
         .on_press((cb.on_delete_playlist)(pl.id.clone()));
 
-        row![
-            app_tooltip(p, rename_btn, t.rename, tooltip::Position::Top),
-            app_tooltip(p, delete_btn, t.delete_playlist, tooltip::Position::Top),
-        ]
-        .spacing(1)
-        .align_y(Alignment::Center)
-        .into()
+        let mut ops = row![].spacing(1).align_y(Alignment::Center);
+        if can_drag {
+            let drag_handle = mouse_area(
+                container(icon_svg(IconKind::DragSixDots, 13.0, p.text_tertiary))
+                    .width(20.0)
+                    .height(24.0)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+            )
+            .interaction(iced::mouse::Interaction::Grab)
+            .on_press((cb.on_drag_start)(pl.id.clone()));
+            ops = ops.push(drag_handle);
+        }
+        ops = ops
+            .push(app_tooltip(p, rename_btn, t.rename, tooltip::Position::Top))
+            .push(app_tooltip(
+                p,
+                delete_btn,
+                t.delete_playlist,
+                tooltip::Position::Top,
+            ));
+        ops.into()
     } else {
         text(pl.track_ids.len().to_string())
             .size(crate::ui::theme::fs(10.0))
@@ -528,7 +571,7 @@ fn user_playlist_row<'a, M: Clone + 'a>(
             .into()
     };
 
-    let bg = if active {
+    let bg = if is_dragging || active {
         Some(Background::Color(p.accent_soft))
     } else if hovered {
         Some(Background::Color(p.hover))
@@ -620,6 +663,7 @@ fn inline_input_box<'a, M: Clone + 'a>(
         .id(id)
         .on_input(on_input)
         .on_submit(on_confirm.clone())
+        .font(crate::ui::theme::font_regular())
         .size(crate::ui::theme::fs(12.0))
         .padding([3, 6])
         .width(Length::Fill)

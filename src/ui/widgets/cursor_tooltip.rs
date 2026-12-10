@@ -13,7 +13,7 @@ use iced::{
     Vector,
 };
 
-use crate::ui::theme::{fs, UiPalette};
+use crate::ui::theme::{font_regular, fs, UiPalette};
 
 /// 鼠标指针到提示气泡左上角的默认偏移（右下方，避开标准光标箭头）
 const OFFSET_X: f32 = 12.0;
@@ -36,10 +36,14 @@ pub struct CursorTooltip<'a, Message> {
 
 impl<'a, Message: 'a> CursorTooltip<'a, Message> {
     pub fn new(palette: UiPalette, content: impl Into<Element<'a, Message>>, tip: &'a str) -> Self {
-        let tip_el: Element<'a, Message> =
-            container(text(tip).size(fs(11.0)).color(palette.text_primary))
-                .padding([3, 6])
-                .into();
+        let tip_el: Element<'a, Message> = container(
+            text(tip)
+                .size(fs(11.0))
+                .font(font_regular())
+                .color(palette.text_primary),
+        )
+        .padding([3, 6])
+        .into();
         Self {
             content: content.into(),
             tip: tip_el,

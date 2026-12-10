@@ -184,7 +184,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TouchScroll<'_, Message
         if !self.enabled {
             state.finger = None;
             state.dragging = false;
-            return self.content.as_widget_mut().on_event(
+            let status = self.content.as_widget_mut().on_event(
                 &mut tree.children[0],
                 event,
                 layout,
@@ -194,6 +194,8 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TouchScroll<'_, Message
                 shell,
                 viewport,
             );
+            sync_focused_text_input_cursor(&tree.children[0]);
+            return status;
         }
 
         match event {
@@ -269,7 +271,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TouchScroll<'_, Message
             _ => {}
         }
 
-        let status = self.content.as_widget_mut().on_event(
+        self.content.as_widget_mut().on_event(
             &mut tree.children[0],
             event,
             layout,
@@ -278,11 +280,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TouchScroll<'_, Message
             clipboard,
             shell,
             viewport,
-        );
-        if !self.enabled {
-            sync_focused_text_input_cursor(&tree.children[0]);
-        }
-        status
+        )
     }
 
     fn mouse_interaction(
@@ -330,7 +328,13 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TouchScroll<'_, Message
     }
 }
 
-static FOCUSED_TEXT_INPUT_CURSOR: std::sync::Mutex<Option<iced::widget::text_input::Cursor>> =
+#[derive(Debug, Clone, Copy)]
+enum TrackedCursor {
+    Iced(iced::widget::text_input::Cursor),
+    Index(usize),
+}
+
+static FOCUSED_TEXT_INPUT_CURSOR: std::sync::Mutex<Option<TrackedCursor>> =
     std::sync::Mutex::new(None);
 
 fn find_focused_cursor_in_tree(node: &Tree) -> Option<iced::widget::text_input::Cursor> {
@@ -354,7 +358,7 @@ fn find_focused_cursor_in_tree(node: &Tree) -> Option<iced::widget::text_input::
 fn sync_focused_text_input_cursor(root: &Tree) {
     if let Some(cursor) = find_focused_cursor_in_tree(root) {
         if let Ok(mut guard) = FOCUSED_TEXT_INPUT_CURSOR.lock() {
-            *guard = Some(cursor);
+            *guard = Some(TrackedCursor::Iced(cursor));
         }
     }
 }
@@ -368,16 +372,19 @@ pub fn splice_ime_at_focused_cursor(buf: &mut String, committed: &str) -> usize 
         .lock()
         .ok()
         .and_then(|g| *g)
-        .map(|c| {
-            let val = Value::new(buf);
-            match c.state(&val) {
-                cursor::State::Index(idx) => (idx.min(char_len), idx.min(char_len)),
-                cursor::State::Selection { start, end } => {
-                    let s = start.min(end).min(char_len);
-                    let e = start.max(end).min(char_len);
-                    (s, e)
+        .map(|tracked| match tracked {
+            TrackedCursor::Iced(c) => {
+                let val = Value::new(buf);
+                match c.state(&val) {
+                    cursor::State::Index(idx) => (idx.min(char_len), idx.min(char_len)),
+                    cursor::State::Selection { start, end } => {
+                        let s = start.min(end).min(char_len);
+                        let e = start.max(end).min(char_len);
+                        (s, e)
+                    }
                 }
             }
+            TrackedCursor::Index(idx) => (idx.min(char_len), idx.min(char_len)),
         })
         .unwrap_or((char_len, char_len));
 
@@ -392,9 +399,9 @@ pub fn splice_ime_at_focused_cursor(buf: &mut String, committed: &str) -> usize 
     buf.replace_range(b_start..b_end, committed);
 
     let new_pos = start_char + committed.chars().count();
-    // 同步清空缓存 cursor，待 move_cursor_to 生效后由 operate 立即更新为精确光标
+    // 立即推进追踪光标，确保同帧连续多次 IME 上屏也按序插入而不跳回末尾
     if let Ok(mut guard) = FOCUSED_TEXT_INPUT_CURSOR.lock() {
-        *guard = None;
+        *guard = Some(TrackedCursor::Index(new_pos));
     }
     new_pos
 }
@@ -541,5 +548,26 @@ impl<'a, M> Widget<M, Theme, iced::Renderer> for PointerBlocker<'a, M> {
         self.content
             .as_widget_mut()
             .overlay(&mut tree.children[0], layout, renderer, translation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ime_splice_inserts_at_front_middle_and_advances_sequentially() {
+        let mut s = "世界".to_string();
+        if let Ok(mut guard) = FOCUSED_TEXT_INPUT_CURSOR.lock() {
+            *guard = Some(TrackedCursor::Index(0));
+        }
+        let pos1 = splice_ime_at_focused_cursor(&mut s, "你好");
+        assert_eq!(s, "你好世界");
+        assert_eq!(pos1, 2);
+
+        // 连续第二次上屏应紧接在索引 2 后插入，而不是跳到末尾
+        let pos2 = splice_ime_at_focused_cursor(&mut s, "呀");
+        assert_eq!(s, "你好呀世界");
+        assert_eq!(pos2, 3);
     }
 }

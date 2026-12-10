@@ -1529,10 +1529,16 @@ impl App {
                 if self.locate_btn_hovered {
                     return Task::none();
                 }
+                let was_focused = self.search_focused;
                 self.search_expanded = true;
                 self.search_focused = true;
                 self.sync_search_target(true);
-                text_input::focus(search_input_id())
+                if was_focused {
+                    // 已聚焦时不再重复调用 text_input::focus，避免把刚点到前面的光标重设回末尾
+                    Task::none()
+                } else {
+                    text_input::focus(search_input_id())
+                }
             }
             Message::SearchBoxHovered(hovered) => {
                 self.search_box_hovered = hovered;

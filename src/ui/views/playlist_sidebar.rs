@@ -455,37 +455,50 @@ fn user_playlist_row<'a, M: Clone + 'a>(
     } else {
         p.text_tertiary
     };
-    let lead: Element<'a, M> = if is_source {
-        playing_bars(12.0, p.accent, elapsed_secs, is_playing)
-    } else {
-        icon_svg(IconKind::Bookmark, 14.0, fg).into()
-    };
-
-    // 左侧标题区独立捕获单击/双击，不包裹右侧重命名/删除按钮，彻底防止点击按钮误播
-    let main_click = mouse_area(
-        row![
-            container(lead)
-                .width(14.0)
-                .height(14.0)
+    let show_drag_handle = can_drag && (hovered || is_dragging);
+    let lead_el: Element<'a, M> = if show_drag_handle {
+        mouse_area(
+            container(icon_svg(IconKind::DragSixDots, 14.0, p.text_tertiary))
+                .width(16.0)
+                .height(24.0)
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center),
-            marquee_text_styled(
-                &pl.name,
-                12.0,
-                fg,
-                if active {
-                    Some((p.brand_from, p.brand_to))
-                } else {
-                    None
-                },
-                hovered,
-                marquee_elapsed_secs,
-                if hovered { 118.0 } else { 155.0 },
-            ),
-        ]
-        .spacing(7)
+        )
+        .interaction(iced::mouse::Interaction::Grab)
+        .on_press((cb.on_drag_start)(pl.id.clone()))
+        .into()
+    } else {
+        let icon: Element<'a, M> = if is_source {
+            playing_bars(12.0, p.accent, elapsed_secs, is_playing)
+        } else {
+            icon_svg(IconKind::Bookmark, 14.0, fg).into()
+        };
+        container(icon)
+            .width(16.0)
+            .height(24.0)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .into()
+    };
+
+    // 左侧标题区独立捕获单击/双击，不包裹最左侧拖拽把手与右侧重命名/删除按钮，防止拖拽或点按钮误播
+    let main_click = mouse_area(
+        container(marquee_text_styled(
+            &pl.name,
+            12.0,
+            fg,
+            if active {
+                Some((p.brand_from, p.brand_to))
+            } else {
+                None
+            },
+            hovered,
+            marquee_elapsed_secs,
+            if hovered { 118.0 } else { 155.0 },
+        ))
         .align_y(Alignment::Center)
-        .height(Length::Fill),
+        .height(Length::Fill)
+        .width(Length::Fill),
     )
     .on_press((cb.on_select_view)(Some(pl.id.clone())));
 
@@ -542,28 +555,13 @@ fn user_playlist_row<'a, M: Clone + 'a>(
         })
         .on_press((cb.on_delete_playlist)(pl.id.clone()));
 
-        let mut ops = row![].spacing(1).align_y(Alignment::Center);
-        if can_drag {
-            let drag_handle = mouse_area(
-                container(icon_svg(IconKind::DragSixDots, 13.0, p.text_tertiary))
-                    .width(20.0)
-                    .height(24.0)
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center),
-            )
-            .interaction(iced::mouse::Interaction::Grab)
-            .on_press((cb.on_drag_start)(pl.id.clone()));
-            ops = ops.push(drag_handle);
-        }
-        ops = ops
-            .push(app_tooltip(p, rename_btn, t.rename, tooltip::Position::Top))
-            .push(app_tooltip(
-                p,
-                delete_btn,
-                t.delete_playlist,
-                tooltip::Position::Top,
-            ));
-        ops.into()
+        row![
+            app_tooltip(p, rename_btn, t.rename, tooltip::Position::Top),
+            app_tooltip(p, delete_btn, t.delete_playlist, tooltip::Position::Top),
+        ]
+        .spacing(1)
+        .align_y(Alignment::Center)
+        .into()
     } else {
         text(pl.track_ids.len().to_string())
             .size(crate::ui::theme::fs(10.0))
@@ -580,8 +578,8 @@ fn user_playlist_row<'a, M: Clone + 'a>(
     };
 
     let item_box = container(
-        row![main_click, right_slot]
-            .spacing(4)
+        row![lead_el, main_click, right_slot]
+            .spacing(5)
             .align_y(Alignment::Center)
             .height(Length::Fill),
     )

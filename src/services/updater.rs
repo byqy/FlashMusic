@@ -256,7 +256,7 @@ pub fn download_installer_streaming(
     let final_path = std::env::temp_dir().join(&file_name);
     let part_path = std::env::temp_dir().join(format!("{file_name}.part"));
 
-    match winhttp_download_to_file(url, &part_path, expected_size, tx) {
+    match winhttp_download_to_file(url, &part_path, expected_size, b"MZ", tx) {
         Ok(()) => {
             if let Err(e) = fs::rename(&part_path, &final_path) {
                 // 若目标旧文件存在，尝试先删除再重命名
@@ -264,6 +264,177 @@ pub fn download_installer_streaming(
                 if let Err(e2) = fs::rename(&part_path, &final_path) {
                     let _ = fs::remove_file(&part_path);
                     let _ = tx.send(DownloadEvent::Failed(format!("保存安装包失败: {e} / {e2}")));
+                    return;
+                }
+            }
+            let _ = tx.send(DownloadEvent::Finished(final_path));
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&part_path);
+            let _ = tx.send(DownloadEvent::Failed(err));
+        }
+    }
+}
+
+/// 校验并清理 `.fmplugin` 插件包文件名，严防路径穿越
+fn sanitize_plugin_filename(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || !trimmed.to_ascii_lowercase().ends_with(".fmplugin")
+    {
+        return None;
+    }
+    let base = Path::new(trimmed).file_name()?.to_str()?;
+    Some(base.to_string())
+}
+
+/// 从 GitHub Releases JSON 响应解析插件最新版本（`current_version = None` 表示首次安装，恒返回最新 Release）
+pub fn parse_plugin_release_response(
+    json_bytes: &[u8],
+    owner: &str,
+    repo: &str,
+    current_version: Option<&str>,
+) -> Result<UpdateCheckOutcome, String> {
+    let dto: GithubReleaseDto =
+        serde_json::from_slice(json_bytes).map_err(|e| format!("解析插件版本信息失败: {e}"))?;
+
+    let normalized = dto
+        .tag_name
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_string();
+    if let Some(cur) = current_version {
+        if !is_newer_version(&normalized, cur) {
+            return Ok(UpdateCheckOutcome::UpToDate {
+                current_version: cur.to_string(),
+            });
+        }
+    }
+
+    let chosen_asset = dto
+        .assets
+        .iter()
+        .find(|a| a.name.to_ascii_lowercase().ends_with(".fmplugin"));
+
+    let (download_url, asset_name, asset_size) = match chosen_asset {
+        Some(asset) => (
+            Some(asset.browser_download_url.clone()),
+            Some(asset.name.clone()),
+            asset.size,
+        ),
+        None => return Err("最新 Release 中未找到 .fmplugin 插件包".to_string()),
+    };
+
+    let html_url = if dto.html_url.trim().is_empty() {
+        format!("https://github.com/{owner}/{repo}/releases/latest")
+    } else {
+        dto.html_url
+    };
+
+    Ok(UpdateCheckOutcome::UpdateAvailable(ReleaseInfo {
+        version: normalized,
+        tag_name: dto.tag_name,
+        html_url,
+        download_url,
+        asset_name,
+        asset_size,
+        body: dto.body.unwrap_or_default(),
+    }))
+}
+
+/// 免限流兜底：从插件仓库 `releases/latest` 的 302 Location 提取标签并构造 `.fmplugin` 直链
+pub fn parse_plugin_redirect_location(
+    location: &str,
+    owner: &str,
+    repo: &str,
+    asset_template: &str,
+    current_version: Option<&str>,
+) -> Result<UpdateCheckOutcome, String> {
+    let trimmed = location.trim();
+    let tag_part = trimmed
+        .rsplit("/releases/tag/")
+        .next()
+        .filter(|s| *s != trimmed)
+        .map(|s| {
+            s.split(['?', '#', '/'])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("无法从重定向地址解析插件版本号: {trimmed}"))?;
+
+    let normalized = tag_part.trim_start_matches(['v', 'V']).to_string();
+    if let Some(cur) = current_version {
+        if !is_newer_version(&normalized, cur) {
+            return Ok(UpdateCheckOutcome::UpToDate {
+                current_version: cur.to_string(),
+            });
+        }
+    }
+
+    let asset_name = asset_template.replace("{version}", &normalized);
+    let download_url =
+        format!("https://github.com/{owner}/{repo}/releases/download/{tag_part}/{asset_name}");
+    let html_url = format!("https://github.com/{owner}/{repo}/releases/tag/{tag_part}");
+
+    Ok(UpdateCheckOutcome::UpdateAvailable(ReleaseInfo {
+        version: normalized,
+        tag_name: tag_part,
+        html_url,
+        download_url: Some(download_url),
+        asset_name: Some(asset_name),
+        asset_size: None,
+        body: String::new(),
+    }))
+}
+
+/// 检查指定 GitHub 仓库预制插件的最新版本（优先 API，403/429 自动回退 302 免限流通道）
+pub fn check_plugin_release(
+    owner: &str,
+    repo: &str,
+    asset_template: &str,
+    current_version: Option<&str>,
+) -> Result<UpdateCheckOutcome, String> {
+    let api_url = format!("https://api.github.com/repos/{owner}/{repo}/releases/latest");
+    let page_url = format!("https://github.com/{owner}/{repo}/releases/latest");
+    match winhttp_get_bytes(&api_url, true)
+        .and_then(|bytes| parse_plugin_release_response(&bytes, owner, repo, current_version))
+    {
+        Ok(outcome) => Ok(outcome),
+        Err(api_err) => match winhttp_head_redirect_location(&page_url).and_then(|loc| {
+            parse_plugin_redirect_location(&loc, owner, repo, asset_template, current_version)
+        }) {
+            Ok(outcome) => Ok(outcome),
+            Err(_) => Err(api_err),
+        },
+    }
+}
+
+/// 流式下载 `.fmplugin` 插件包至 `%TEMP%`，通过 `tx` 持续上报进度与完成路径
+pub fn download_plugin_archive_streaming(
+    url: &str,
+    asset_name: Option<&str>,
+    expected_size: Option<u64>,
+    tx: &Sender<DownloadEvent>,
+) {
+    let file_name = asset_name
+        .and_then(sanitize_plugin_filename)
+        .unwrap_or_else(|| "flashmusic_preset_plugin.fmplugin".to_string());
+    let final_path = std::env::temp_dir().join(&file_name);
+    let part_path = std::env::temp_dir().join(format!("{file_name}.part"));
+
+    match winhttp_download_to_file(url, &part_path, expected_size, b"PK", tx) {
+        Ok(()) => {
+            if let Err(e) = fs::rename(&part_path, &final_path) {
+                let _ = fs::remove_file(&final_path);
+                if let Err(e2) = fs::rename(&part_path, &final_path) {
+                    let _ = fs::remove_file(&part_path);
+                    let _ = tx.send(DownloadEvent::Failed(format!("保存插件包失败: {e} / {e2}")));
                     return;
                 }
             }
@@ -654,6 +825,7 @@ fn winhttp_download_to_file(
     url: &str,
     dest_path: &Path,
     expected_size: Option<u64>,
+    expected_magic: &[u8; 2],
     tx: &Sender<DownloadEvent>,
 ) -> Result<(), String> {
     use windows::Win32::Networking::WinHttp::{WinHttpQueryDataAvailable, WinHttpReadData};
@@ -714,8 +886,8 @@ fn winhttp_download_to_file(
         }
     }
 
-    if downloaded < 64 || &magic != b"MZ" {
-        return Err("下载的安装包格式无效或已损坏".to_string());
+    if downloaded < 64 || &magic != expected_magic {
+        return Err("下载的文件格式无效或已损坏".to_string());
     }
     file.flush()
         .and_then(|_| file.sync_all())
@@ -739,6 +911,7 @@ fn winhttp_download_to_file(
     _url: &str,
     _dest_path: &Path,
     _expected_size: Option<u64>,
+    _expected_magic: &[u8; 2],
     _tx: &Sender<DownloadEvent>,
 ) -> Result<(), String> {
     Err("仅支持在 Windows 平台下载安装包".to_string())
@@ -855,5 +1028,83 @@ mod tests {
                 current_version: "1.2.0".to_string()
             }
         );
+    }
+
+    #[test]
+    fn parse_plugin_release_handles_install_upgrade_and_up_to_date() {
+        let payload = br###"{
+            "tag_name": "v1.0.1",
+            "html_url": "https://github.com/byqy/fmp-lrc/releases/tag/v1.0.1",
+            "assets": [
+                {
+                    "name": "fmp-lrc-v1.0.1-windows-x64.fmplugin",
+                    "browser_download_url": "https://github.com/byqy/fmp-lrc/releases/download/v1.0.1/fmp-lrc-v1.0.1-windows-x64.fmplugin",
+                    "size": 959120
+                }
+            ]
+        }"###;
+
+        // 首次安装（current_version = None）应直接返回可下载版本
+        let fresh = parse_plugin_release_response(payload, "byqy", "fmp-lrc", None).unwrap();
+        match fresh {
+            UpdateCheckOutcome::UpdateAvailable(info) => {
+                assert_eq!(info.version, "1.0.1");
+                assert_eq!(
+                    info.asset_name.as_deref(),
+                    Some("fmp-lrc-v1.0.1-windows-x64.fmplugin")
+                );
+                assert_eq!(info.asset_size, Some(959120));
+            }
+            _ => panic!("expected UpdateAvailable for fresh install"),
+        }
+
+        // 旧版本检查更新应返回新版本
+        let upgrade =
+            parse_plugin_release_response(payload, "byqy", "fmp-lrc", Some("1.0.0")).unwrap();
+        assert!(matches!(upgrade, UpdateCheckOutcome::UpdateAvailable(_)));
+
+        // 同版本应返回已是最新
+        let same =
+            parse_plugin_release_response(payload, "byqy", "fmp-lrc", Some("1.0.1")).unwrap();
+        assert_eq!(
+            same,
+            UpdateCheckOutcome::UpToDate {
+                current_version: "1.0.1".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn parse_plugin_redirect_builds_download_url() {
+        let outcome = parse_plugin_redirect_location(
+            "https://github.com/byqy/fmp-lrc/releases/tag/v1.0.1",
+            "byqy",
+            "fmp-lrc",
+            "fmp-lrc-v{version}-windows-x64.fmplugin",
+            None,
+        )
+        .unwrap();
+        match outcome {
+            UpdateCheckOutcome::UpdateAvailable(info) => {
+                assert_eq!(info.version, "1.0.1");
+                assert_eq!(
+                    info.download_url.as_deref(),
+                    Some(
+                        "https://github.com/byqy/fmp-lrc/releases/download/v1.0.1/fmp-lrc-v1.0.1-windows-x64.fmplugin"
+                    )
+                );
+            }
+            _ => panic!("expected UpdateAvailable"),
+        }
+    }
+
+    #[test]
+    fn sanitize_plugin_filename_blocks_invalid_names() {
+        assert_eq!(
+            sanitize_plugin_filename("fmp-lrc-v1.0.1-windows-x64.fmplugin"),
+            Some("fmp-lrc-v1.0.1-windows-x64.fmplugin".to_string())
+        );
+        assert_eq!(sanitize_plugin_filename("evil.exe"), None);
+        assert_eq!(sanitize_plugin_filename("../a.fmplugin"), None);
     }
 }

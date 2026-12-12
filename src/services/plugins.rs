@@ -1417,6 +1417,69 @@ pub fn uninstall_plugin(plugin_id: &str) -> Result<(), String> {
 }
 
 // ============================================================================
+// 8.5 官方预制 / 推荐插件目录（在线按需下载，不随主安装包捆绑）
+// ============================================================================
+
+/// 预制推荐插件元信息（支持一键下载安装与 GitHub Releases 检查更新）
+#[derive(Debug, Clone, Copy)]
+pub struct PresetPlugin {
+    pub id: &'static str,
+    pub repo_owner: &'static str,
+    pub repo_name: &'static str,
+    /// 免限流 302 回退时拼接 `.fmplugin` 资产文件名的模板（`{version}` 替换为去 `v` 版本号）
+    pub asset_template: &'static str,
+    pub author: &'static str,
+    pub name_zh: &'static str,
+    pub name_en: &'static str,
+    pub name_ru: &'static str,
+    pub desc_zh: &'static str,
+    pub desc_en: &'static str,
+    pub desc_ru: &'static str,
+}
+
+impl PresetPlugin {
+    pub fn name(&self, lang: &str) -> &'static str {
+        match lang {
+            "en" => self.name_en,
+            "ru" => self.name_ru,
+            _ => self.name_zh,
+        }
+    }
+
+    pub fn description(&self, lang: &str) -> &'static str {
+        match lang {
+            "en" => self.desc_en,
+            "ru" => self.desc_ru,
+            _ => self.desc_zh,
+        }
+    }
+
+    pub fn repo_url(&self) -> String {
+        format!("https://github.com/{}/{}", self.repo_owner, self.repo_name)
+    }
+}
+
+/// 内置官方推荐插件列表
+pub const PRESET_PLUGINS: &[PresetPlugin] = &[PresetPlugin {
+    id: "fmp-lrc",
+    repo_owner: "byqy",
+    repo_name: "fmp-lrc",
+    asset_template: "fmp-lrc-v{version}-windows-x64.fmplugin",
+    author: "byqy",
+    name_zh: "多源歌词 (LRCLIB / 网易云 / 酷狗)",
+    name_en: "Multi-Source Lyrics (LRCLIB / NetEase / Kugou)",
+    name_ru: "Мульти-источник текстов (LRCLIB / NetEase / Kugou)",
+    desc_zh: "聚合 LRCLIB、网易云、酷狗多平台歌词源，支持缺失歌词自动下载与手动搜索更换",
+    desc_en: "Aggregates LRCLIB, NetEase, and Kugou lyrics with auto-download and manual search",
+    desc_ru: "Агрегирует тексты из LRCLIB, NetEase и Kugou с автозагрузкой и ручным поиском",
+}];
+
+/// 按插件 ID 查询预制插件定义
+pub fn find_preset_plugin(id: &str) -> Option<&'static PresetPlugin> {
+    PRESET_PLUGINS.iter().find(|p| p.id == id)
+}
+
+// ============================================================================
 // 9. 单元测试
 // ============================================================================
 

@@ -37,7 +37,7 @@ use crate::ui::views::lyrics_panel::LYRIC_LINE_HEIGHT;
 use crate::ui::views::playlist_sidebar::{create_playlist_input_id, rename_playlist_input_id};
 use crate::ui::views::plugin_modal::{plugin_modal_input_id, MountedSlotItem};
 use crate::ui::views::settings_view::{
-    self, eq_preset_input_id, font_search_input_id, SettingsTab,
+    self, eq_preset_input_id, font_search_input_id, PresetPluginUiStatus, SettingsTab,
 };
 use crate::ui::views::song_list::{
     menu_create_playlist_input_id, rename_track_input_id, song_list_scroll_id, ROW_HEIGHT,
@@ -349,6 +349,21 @@ pub enum Message {
     SettingsPluginImportFinished(Option<Result<plugins::PluginInstallResult, String>>),
     /// 设置页：卸载指定插件
     SettingsUninstallPlugin(String),
+    /// 设置页：下载并安装（或更新）指定官方预制插件
+    SettingsInstallPresetPlugin(String),
+    /// 设置页：检查指定官方预制插件的新版本
+    SettingsCheckPresetPluginUpdate(String),
+    /// 预制插件版本检查完成回调（auto_install 为 true 时发现版本后立即启动下载安装）
+    SettingsPresetPluginCheckDone {
+        plugin_id: String,
+        auto_install: bool,
+        result: Result<UpdateCheckOutcome, String>,
+    },
+    /// 预制插件压缩包下载完成并解压安装后的回调
+    SettingsPresetPluginArchiveInstalled {
+        plugin_id: String,
+        result: Result<plugins::PluginInstallResult, String>,
+    },
     /// 设置页：展开/折叠指定插件卡片详情
     SettingsTogglePluginExpanded(String),
     /// 设置页：重新扫描插件目录
@@ -549,6 +564,10 @@ pub struct App {
     pub expanded_plugin_ids: HashSet<String>,
     /// 插件卸载二次确认倒计时（plugin_id, 截止时间，4 秒内二次点击才执行卸载）
     pub uninstall_confirm: Option<(String, Instant)>,
+    /// 官方预制插件检查更新 / 下载安装状态（key 为 plugin_id）
+    pub preset_plugin_statuses: HashMap<String, PresetPluginUiStatus>,
+    /// 官方预制插件流式下载事件接收端（key 为 plugin_id）
+    pub preset_download_rxs: HashMap<String, std::sync::mpsc::Receiver<DownloadEvent>>,
 }
 
 impl App {
@@ -764,6 +783,8 @@ impl App {
             ipc_rx: None,
             expanded_plugin_ids: HashSet::new(),
             uninstall_confirm: None,
+            preset_plugin_statuses: HashMap::new(),
+            preset_download_rxs: HashMap::new(),
         };
 
         let (initial_external_files, ipc_rx) = single_instance::take_startup_context();
@@ -3147,6 +3168,8 @@ impl App {
                         self.state.plugins.enabled_ids.retain(|id| id != &plugin_id);
                         self.state.plugins.configs.remove(&plugin_id);
                         self.expanded_plugin_ids.remove(&plugin_id);
+                        self.preset_plugin_statuses.remove(&plugin_id);
+                        self.preset_download_rxs.remove(&plugin_id);
                         self.plugin_packs = plugins::scan_plugins();
                         self.sync_appearance_layers();
                         self.refresh_visuals();
@@ -3155,6 +3178,150 @@ impl App {
                         self.show_toast(self.texts.plugin_uninstalled(&display_name), "info");
                     }
                     Err(err) => {
+                        self.show_toast(err, "error");
+                    }
+                }
+                Task::none()
+            }
+            Message::SettingsInstallPresetPlugin(plugin_id) => {
+                if matches!(
+                    self.preset_plugin_statuses.get(&plugin_id),
+                    Some(PresetPluginUiStatus::Checking | PresetPluginUiStatus::Installing { .. })
+                ) {
+                    return Task::none();
+                }
+                // 若此前检查更新已缓存可下载版本，直接进入流式下载安装
+                if let Some(PresetPluginUiStatus::UpdateAvailable(info)) =
+                    self.preset_plugin_statuses.get(&plugin_id).cloned()
+                {
+                    self.start_preset_plugin_download(plugin_id, info);
+                    return Task::none();
+                }
+                let Some(preset) = plugins::find_preset_plugin(&plugin_id) else {
+                    return Task::none();
+                };
+                self.preset_plugin_statuses
+                    .insert(plugin_id.clone(), PresetPluginUiStatus::Checking);
+                let owner = preset.repo_owner;
+                let repo = preset.repo_name;
+                let tpl = preset.asset_template;
+                let pid = plugin_id.clone();
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            updater::check_plugin_release(owner, repo, tpl, None)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("获取插件版本失败: {e}")))
+                    },
+                    move |result| Message::SettingsPresetPluginCheckDone {
+                        plugin_id: pid.clone(),
+                        auto_install: true,
+                        result,
+                    },
+                )
+            }
+            Message::SettingsCheckPresetPluginUpdate(plugin_id) => {
+                if matches!(
+                    self.preset_plugin_statuses.get(&plugin_id),
+                    Some(PresetPluginUiStatus::Checking | PresetPluginUiStatus::Installing { .. })
+                ) {
+                    return Task::none();
+                }
+                let Some(preset) = plugins::find_preset_plugin(&plugin_id) else {
+                    return Task::none();
+                };
+                let installed_ver = self
+                    .plugin_packs
+                    .iter()
+                    .find(|p| p.id == plugin_id)
+                    .map(|p| p.manifest.version.clone());
+                self.preset_plugin_statuses
+                    .insert(plugin_id.clone(), PresetPluginUiStatus::Checking);
+                let owner = preset.repo_owner;
+                let repo = preset.repo_name;
+                let tpl = preset.asset_template;
+                let pid = plugin_id.clone();
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            updater::check_plugin_release(
+                                owner,
+                                repo,
+                                tpl,
+                                installed_ver.as_deref(),
+                            )
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("检查插件更新失败: {e}")))
+                    },
+                    move |result| Message::SettingsPresetPluginCheckDone {
+                        plugin_id: pid.clone(),
+                        auto_install: false,
+                        result,
+                    },
+                )
+            }
+            Message::SettingsPresetPluginCheckDone {
+                plugin_id,
+                auto_install,
+                result,
+            } => {
+                match result {
+                    Ok(UpdateCheckOutcome::UpdateAvailable(info)) => {
+                        if auto_install {
+                            self.start_preset_plugin_download(plugin_id, info);
+                        } else {
+                            self.preset_plugin_statuses
+                                .insert(plugin_id, PresetPluginUiStatus::UpdateAvailable(info));
+                        }
+                    }
+                    Ok(UpdateCheckOutcome::UpToDate { .. }) => {
+                        self.preset_plugin_statuses
+                            .insert(plugin_id, PresetPluginUiStatus::UpToDate);
+                    }
+                    Err(err) => {
+                        self.preset_plugin_statuses
+                            .insert(plugin_id, PresetPluginUiStatus::Idle);
+                        self.show_toast(err, "error");
+                    }
+                }
+                Task::none()
+            }
+            Message::SettingsPresetPluginArchiveInstalled { plugin_id, result } => {
+                match result {
+                    Ok(info) => {
+                        self.preset_plugin_statuses
+                            .insert(plugin_id.clone(), PresetPluginUiStatus::UpToDate);
+                        self.plugin_packs = plugins::scan_plugins();
+                        // 首次点击「安装」预制插件后自动启用，免去用户再手动开关一次
+                        if !info.upgraded
+                            && !self
+                                .state
+                                .plugins
+                                .enabled_ids
+                                .iter()
+                                .any(|id| id == &info.plugin_id)
+                        {
+                            self.state.plugins.enabled_ids.push(info.plugin_id.clone());
+                            let _ = storage::save_state(&self.state.to_persisted());
+                            self.dispatch_plugin_hook(&info.plugin_id, PluginHook::OnEnable);
+                        }
+                        self.sync_appearance_layers();
+                        self.refresh_visuals();
+                        self.push_desktop_lyrics_snapshot();
+                        let lang = resolve_language(&self.state.language).code();
+                        let pname = info.plugin_name.resolve(lang);
+                        let msg = if info.upgraded {
+                            self.texts.plugin_upgraded(pname)
+                        } else {
+                            self.texts.plugin_installed(pname)
+                        };
+                        self.show_toast(msg, "success");
+                    }
+                    Err(err) => {
+                        self.preset_plugin_statuses
+                            .insert(plugin_id, PresetPluginUiStatus::Idle);
                         self.show_toast(err, "error");
                     }
                 }
@@ -3905,6 +4072,71 @@ impl App {
                     self.update_download_rx = None;
                 }
 
+                // 消费官方预制插件流式下载进度与完成事件
+                let preset_ids: Vec<String> = self.preset_download_rxs.keys().cloned().collect();
+                for pid in preset_ids {
+                    let mut p_events = Vec::new();
+                    let mut p_disconnected = false;
+                    if let Some(rx) = self.preset_download_rxs.get(&pid) {
+                        loop {
+                            match rx.try_recv() {
+                                Ok(ev) => p_events.push(ev),
+                                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                    p_disconnected = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    for ev in p_events {
+                        match ev {
+                            DownloadEvent::Progress { downloaded, total } => {
+                                let prev_total = match self.preset_plugin_statuses.get(&pid) {
+                                    Some(PresetPluginUiStatus::Installing { total: t, .. }) => *t,
+                                    _ => None,
+                                };
+                                self.preset_plugin_statuses.insert(
+                                    pid.clone(),
+                                    PresetPluginUiStatus::Installing {
+                                        downloaded,
+                                        total: total.or(prev_total),
+                                    },
+                                );
+                            }
+                            DownloadEvent::Finished(archive_path) => {
+                                self.preset_download_rxs.remove(&pid);
+                                let pid_for_task = pid.clone();
+                                tasks.push(Task::perform(
+                                    async move {
+                                        tokio::task::spawn_blocking(move || {
+                                            let res =
+                                                plugins::install_plugin_from_zip(&archive_path);
+                                            let _ = std::fs::remove_file(&archive_path);
+                                            res
+                                        })
+                                        .await
+                                        .unwrap_or_else(|e| Err(format!("安装插件任务异常: {e}")))
+                                    },
+                                    move |result| Message::SettingsPresetPluginArchiveInstalled {
+                                        plugin_id: pid_for_task.clone(),
+                                        result,
+                                    },
+                                ));
+                            }
+                            DownloadEvent::Failed(err) => {
+                                self.preset_download_rxs.remove(&pid);
+                                self.preset_plugin_statuses
+                                    .insert(pid.clone(), PresetPluginUiStatus::Idle);
+                                self.show_toast(err, "error");
+                            }
+                        }
+                    }
+                    if p_disconnected {
+                        self.preset_download_rxs.remove(&pid);
+                    }
+                }
+
                 // 消费前台插件流式进度与完成事件（严格按 request_id 过滤过期响应）
                 let mut stream_events = Vec::new();
                 while let Ok(ev) = self.plugin_stream_rx.try_recv() {
@@ -4042,6 +4274,35 @@ impl App {
             }
             Message::Noop => Task::none(),
         }
+    }
+
+    /// 启动官方预制插件的后台流式下载
+    fn start_preset_plugin_download(&mut self, plugin_id: String, info: updater::ReleaseInfo) {
+        let Some(url) = info.download_url else {
+            updater::open_url_in_browser(&info.html_url);
+            self.preset_plugin_statuses
+                .insert(plugin_id, PresetPluginUiStatus::Idle);
+            return;
+        };
+        let asset_name = info.asset_name;
+        let asset_size = info.asset_size;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.preset_download_rxs.insert(plugin_id.clone(), rx);
+        self.preset_plugin_statuses.insert(
+            plugin_id,
+            PresetPluginUiStatus::Installing {
+                downloaded: 0,
+                total: asset_size,
+            },
+        );
+        std::thread::spawn(move || {
+            updater::download_plugin_archive_streaming(
+                &url,
+                asset_name.as_deref(),
+                asset_size,
+                &tx,
+            );
+        });
     }
 }
 

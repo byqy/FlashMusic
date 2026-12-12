@@ -72,6 +72,20 @@ pub fn font_search_input_id() -> text_input::Id {
     text_input::Id::new("settings-font-search-input")
 }
 
+/// 单个预制插件的在线安装与检查更新 UI 状态
+#[derive(Debug, Clone, Default)]
+pub enum PresetPluginUiStatus {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    UpdateAvailable(ReleaseInfo),
+    Installing {
+        downloaded: u64,
+        total: Option<u64>,
+    },
+}
+
 /// 设置页更新检查与下载 UI 状态
 #[derive(Debug, Clone, Default)]
 pub enum UpdateUiStatus {
@@ -130,6 +144,7 @@ pub struct SettingsViewProps<'a> {
     pub plugins_state: &'a PluginsState,
     pub expanded_plugin_ids: &'a HashSet<String>,
     pub uninstall_confirm_plugin_id: Option<&'a str>,
+    pub preset_plugin_statuses: &'a std::collections::HashMap<String, PresetPluginUiStatus>,
     pub auto_check_updates: bool,
     pub update_status: &'a UpdateUiStatus,
     pub scrollbar_visible: bool,
@@ -182,6 +197,8 @@ pub struct SettingsViewCallbacks<M> {
     pub on_plugin_config_change: fn(String, String, String) -> M,
     pub on_pick_plugin_dir: fn(String, String) -> M,
     pub on_import_plugin_zip: M,
+    pub on_install_preset_plugin: fn(String) -> M,
+    pub on_check_preset_plugin_update: fn(String) -> M,
     pub on_uninstall_plugin: fn(String) -> M,
     pub on_open_plugins_dir: M,
     pub on_refresh_plugins: M,
@@ -2724,7 +2741,13 @@ fn view_plugins<'a, M: Clone + 'a>(
     .spacing(12)
     .width(Length::Fill);
 
-    if props.plugin_packs.is_empty() {
+    let uninstalled_presets: Vec<&crate::services::plugins::PresetPlugin> =
+        crate::services::plugins::PRESET_PLUGINS
+            .iter()
+            .filter(|preset| !props.plugin_packs.iter().any(|p| p.id == preset.id))
+            .collect();
+
+    if props.plugin_packs.is_empty() && uninstalled_presets.is_empty() {
         let empty_card = container(
             text(t.plugins_empty)
                 .size(crate::ui::theme::fs(12.0))
@@ -2822,62 +2845,170 @@ fn view_plugins<'a, M: Clone + 'a>(
             })
             .on_press((cb.on_toggle_plugin_expanded)(pid.clone()));
 
-        let header = row![
-            title_toggle_btn,
-            text(if enabled {
-                t.plugins_enabled
-            } else {
-                t.plugins_disabled
-            })
-            .size(crate::ui::theme::fs(11.0))
-            .color(if enabled { p.accent } else { p.text_tertiary }),
-            capsule_switch(p, enabled, (cb.on_toggle_plugin)(pid.clone())),
-            button(
-                text(if uninstall_armed {
-                    t.plugins_uninstall_confirm
+        let mut header = row![title_toggle_btn].spacing(8).align_y(Alignment::Center);
+
+        if crate::services::plugins::find_preset_plugin(&pack.id).is_some() {
+            let p_status = props
+                .preset_plugin_statuses
+                .get(&pack.id)
+                .cloned()
+                .unwrap_or_default();
+            let update_ctrl: Element<'a, M> = match p_status {
+                PresetPluginUiStatus::Checking => text(t.plugins_checking_update)
+                    .size(crate::ui::theme::fs(11.0))
+                    .color(p.text_tertiary)
+                    .into(),
+                PresetPluginUiStatus::Installing { downloaded, total } => {
+                    let lbl = if let Some(tot) = total.filter(|&n| n > 0) {
+                        let pct = ((downloaded as f64 / tot as f64) * 100.0).round() as u32;
+                        format!("{} {}%", t.plugins_updating, pct.min(100))
+                    } else {
+                        t.plugins_updating.to_string()
+                    };
+                    text(lbl)
+                        .size(crate::ui::theme::fs(11.0))
+                        .color(p.accent)
+                        .into()
+                }
+                PresetPluginUiStatus::UpdateAvailable(rel) => {
+                    let lbl = t.plugins_update_btn_tpl.replace("{version}", &rel.version);
+                    button(
+                        text(lbl)
+                            .size(crate::ui::theme::fs(11.0))
+                            .color(Color::WHITE),
+                    )
+                    .padding([3, 9])
+                    .style(move |_theme: &Theme, status: button::Status| {
+                        let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                        button::Style {
+                            background: Some(Background::Color(if h {
+                                p.brand_from
+                            } else {
+                                p.accent
+                            })),
+                            text_color: Color::WHITE,
+                            border: Border {
+                                radius: 5.0.into(),
+                                ..Default::default()
+                            },
+                            shadow: Shadow::default(),
+                        }
+                    })
+                    .on_press((cb.on_install_preset_plugin)(pid.clone()))
+                    .into()
+                }
+                PresetPluginUiStatus::UpToDate => button(
+                    text(t.plugins_up_to_date)
+                        .size(crate::ui::theme::fs(11.0))
+                        .color(p.text_tertiary),
+                )
+                .padding([3, 7])
+                .style(move |_theme: &Theme, status: button::Status| {
+                    let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                    button::Style {
+                        background: if h {
+                            Some(Background::Color(p.hover))
+                        } else {
+                            None
+                        },
+                        text_color: if h { p.text_primary } else { p.text_tertiary },
+                        border: Border {
+                            radius: 4.0.into(),
+                            ..Default::default()
+                        },
+                        shadow: Shadow::default(),
+                    }
+                })
+                .on_press((cb.on_check_preset_plugin_update)(pid.clone()))
+                .into(),
+                PresetPluginUiStatus::Idle => button(
+                    text(t.plugins_check_update)
+                        .size(crate::ui::theme::fs(11.0))
+                        .color(p.accent),
+                )
+                .padding([3, 8])
+                .style(move |_theme: &Theme, status: button::Status| {
+                    let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                    button::Style {
+                        background: if h {
+                            Some(Background::Color(p.accent_soft))
+                        } else {
+                            None
+                        },
+                        text_color: p.accent,
+                        border: Border {
+                            radius: 4.0.into(),
+                            ..Default::default()
+                        },
+                        shadow: Shadow::default(),
+                    }
+                })
+                .on_press((cb.on_check_preset_plugin_update)(pid.clone()))
+                .into(),
+            };
+            header = header.push(update_ctrl);
+        }
+
+        header = header
+            .push(
+                text(if enabled {
+                    t.plugins_enabled
                 } else {
-                    t.plugins_uninstall
+                    t.plugins_disabled
                 })
                 .size(crate::ui::theme::fs(11.0))
-                .color(if uninstall_armed {
-                    Color::WHITE
-                } else {
-                    p.text_tertiary
-                }),
+                .color(if enabled { p.accent } else { p.text_tertiary }),
             )
-            .padding([3, 8])
-            .style(move |_theme: &Theme, status: button::Status| {
-                let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
-                button::Style {
-                    background: if uninstall_armed {
-                        Some(Background::Color(if h {
-                            with_alpha(p.danger, 0.85)
-                        } else {
-                            p.danger
-                        }))
-                    } else if h {
-                        Some(Background::Color(with_alpha(p.danger, 0.14)))
+            .push(capsule_switch(
+                p,
+                enabled,
+                (cb.on_toggle_plugin)(pid.clone()),
+            ))
+            .push(
+                button(
+                    text(if uninstall_armed {
+                        t.plugins_uninstall_confirm
                     } else {
-                        None
-                    },
-                    text_color: if uninstall_armed {
+                        t.plugins_uninstall
+                    })
+                    .size(crate::ui::theme::fs(11.0))
+                    .color(if uninstall_armed {
                         Color::WHITE
-                    } else if h {
-                        p.danger
                     } else {
                         p.text_tertiary
-                    },
-                    border: Border {
-                        radius: 4.0.into(),
-                        ..Default::default()
-                    },
-                    shadow: Shadow::default(),
-                }
-            })
-            .on_press((cb.on_uninstall_plugin)(pid.clone())),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
+                    }),
+                )
+                .padding([3, 8])
+                .style(move |_theme: &Theme, status: button::Status| {
+                    let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                    button::Style {
+                        background: if uninstall_armed {
+                            Some(Background::Color(if h {
+                                with_alpha(p.danger, 0.85)
+                            } else {
+                                p.danger
+                            }))
+                        } else if h {
+                            Some(Background::Color(with_alpha(p.danger, 0.14)))
+                        } else {
+                            None
+                        },
+                        text_color: if uninstall_armed {
+                            Color::WHITE
+                        } else if h {
+                            p.danger
+                        } else {
+                            p.text_tertiary
+                        },
+                        border: Border {
+                            radius: 4.0.into(),
+                            ..Default::default()
+                        },
+                        shadow: Shadow::default(),
+                    }
+                })
+                .on_press((cb.on_uninstall_plugin)(pid.clone())),
+            );
 
         let mut card_col = column![header].spacing(8).width(Length::Fill);
 
@@ -3112,6 +3243,99 @@ fn view_plugins<'a, M: Clone + 'a>(
                 ..Default::default()
             });
         col = col.push(card);
+    }
+
+    // 预制推荐插件区（仅展示尚未安装的推荐插件，一键在线下载安装）
+    if !uninstalled_presets.is_empty() {
+        col = col.push(section_title(p, t.plugins_featured));
+        for preset in uninstalled_presets {
+            let pid = preset.id.to_string();
+            let p_status = props
+                .preset_plugin_statuses
+                .get(preset.id)
+                .cloned()
+                .unwrap_or_default();
+            let action_el: Element<'a, M> = match p_status {
+                PresetPluginUiStatus::Checking => text(t.plugins_checking_update)
+                    .size(crate::ui::theme::fs(11.0))
+                    .color(p.text_tertiary)
+                    .into(),
+                PresetPluginUiStatus::Installing { downloaded, total } => {
+                    let lbl = if let Some(tot) = total.filter(|&n| n > 0) {
+                        let pct = ((downloaded as f64 / tot as f64) * 100.0).round() as u32;
+                        format!("{} {}%", t.plugins_installing, pct.min(100))
+                    } else {
+                        t.plugins_installing.to_string()
+                    };
+                    text(lbl)
+                        .size(crate::ui::theme::fs(11.0))
+                        .color(p.accent)
+                        .into()
+                }
+                _ => button(
+                    text(t.plugins_install_btn)
+                        .size(crate::ui::theme::fs(12.0))
+                        .color(Color::WHITE),
+                )
+                .padding([5, 12])
+                .style(move |_theme: &Theme, status: button::Status| {
+                    let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                    button::Style {
+                        background: Some(Background::Color(if h {
+                            p.brand_from
+                        } else {
+                            p.accent
+                        })),
+                        text_color: Color::WHITE,
+                        border: Border {
+                            radius: 6.0.into(),
+                            ..Default::default()
+                        },
+                        shadow: Shadow::default(),
+                    }
+                })
+                .on_press((cb.on_install_preset_plugin)(pid))
+                .into(),
+            };
+
+            let preset_card = container(
+                row![
+                    column![
+                        row![
+                            text(preset.name(lang))
+                                .size(crate::ui::theme::fs(13.0))
+                                .font(font_semibold())
+                                .color(p.text_primary),
+                            text(format!("· {}", preset.author))
+                                .size(crate::ui::theme::fs(11.0))
+                                .color(p.text_tertiary),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                        text(preset.description(lang))
+                            .size(crate::ui::theme::fs(11.0))
+                            .color(p.text_secondary),
+                    ]
+                    .spacing(4)
+                    .width(Length::Fill),
+                    action_el,
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([11, 14])
+            .style(move |_theme: &Theme| container::Style {
+                background: Some(Background::Color(p.bg_secondary)),
+                border: Border {
+                    color: p.border,
+                    width: 1.0,
+                    radius: 8.0.into(),
+                },
+                ..Default::default()
+            });
+            col = col.push(preset_card);
+        }
     }
 
     col.into()

@@ -7,7 +7,7 @@ use iced::mouse;
 use iced::touch;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Gradient, Path, Text as CanvasText};
 use iced::widget::text::Wrapping;
-use iced::widget::{button, column, container, mouse_area, row, tooltip, Space};
+use iced::widget::{button, column, container, mouse_area, opaque, row, stack, tooltip, Space};
 use iced::{
     Alignment, Background, Border, Color, Element, Font, Length, Padding, Point, Rectangle,
     Renderer, Shadow, Size, Theme,
@@ -16,7 +16,7 @@ use iced::{
 use crate::i18n::Texts;
 use crate::ui::icons::{icon_svg, IconKind};
 use crate::ui::theme::{font_semibold, ui_text as text, with_alpha, UiPalette};
-use crate::ui::widgets::{app_tooltip, playing_bars};
+use crate::ui::widgets::{app_tooltip, auto_hide_scroll, playing_bars, touch_scroll};
 use crate::utils::playback::{format_time, PlayMode};
 
 /// 底部播放控制栏渲染参数
@@ -963,8 +963,6 @@ pub fn view_next_up_popover<'a, M: Clone + 'a>(
     on_remove_at: fn(usize) -> M,
     on_clear: M,
 ) -> Element<'a, M> {
-    use iced::widget::{opaque, scrollable};
-
     let count = items.len();
     let header_title = text(format!("{} ({})", t.next_up_queue_title, count))
         .size(crate::ui::theme::fs(12.0))
@@ -997,7 +995,7 @@ pub fn view_next_up_popover<'a, M: Clone + 'a>(
                 radius: 4.0.into(),
                 ..Default::default()
             },
-            ..Default::default()
+            shadow: Shadow::default(),
         })
         .on_press(on_clear);
         header = header.push(clear_btn);
@@ -1014,7 +1012,7 @@ pub fn view_next_up_popover<'a, M: Clone + 'a>(
         .align_x(Alignment::Center)
         .into()
     } else {
-        let mut col = column![].spacing(2).padding([4, 6]);
+        let mut col = column![].spacing(2).padding([4, 6]).width(Length::Fill);
         for (idx, title) in items {
             let play_btn = button(
                 row![
@@ -1028,7 +1026,8 @@ pub fn view_next_up_popover<'a, M: Clone + 'a>(
                         .width(Length::Fill),
                 ]
                 .spacing(6)
-                .align_y(Alignment::Center),
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
             )
             .width(Length::Fill)
             .padding([5, 6])
@@ -1043,7 +1042,7 @@ pub fn view_next_up_popover<'a, M: Clone + 'a>(
                     radius: 5.0.into(),
                     ..Default::default()
                 },
-                ..Default::default()
+                shadow: Shadow::default(),
             })
             .on_press(on_play_at(idx));
 
@@ -1061,11 +1060,12 @@ pub fn view_next_up_popover<'a, M: Clone + 'a>(
                 } else {
                     None
                 },
+                text_color: p.text_tertiary,
                 border: Border {
                     radius: 4.0.into(),
                     ..Default::default()
                 },
-                ..Default::default()
+                shadow: Shadow::default(),
             })
             .on_press(on_remove_at(idx));
 
@@ -1076,10 +1076,10 @@ pub fn view_next_up_popover<'a, M: Clone + 'a>(
                     .width(Length::Fill),
             );
         }
-        scrollable(col)
-            .height(Length::Shrink)
-            .width(Length::Fill)
-            .into()
+        touch_scroll(
+            auto_hide_scroll(p, col, true, 6.0).height(Length::Shrink),
+            true,
+        )
     };
 
     let divider = container(Space::with_height(1.0))
@@ -1090,23 +1090,29 @@ pub fn view_next_up_popover<'a, M: Clone + 'a>(
             ..Default::default()
         });
 
+    // 与歌单弹出菜单/右键菜单保持一致：使用 bg_elevated + border_strong + Shadow::default()
+    // 避免 iced_tiny_skia 在非零 Shadow blur_radius 下的软件阴影覆盖与高 DPI 渲染异常
     let card = opaque(
         container(column![header, divider, container(list_body).max_height(220.0)].width(268.0))
             .style(move |_t| container::Style {
-                background: Some(Background::Color(p.bg_secondary)),
+                background: Some(Background::Color(p.bg_elevated)),
                 border: Border {
-                    color: p.border,
+                    color: p.border_strong,
                     width: 1.0,
                     radius: 8.0.into(),
                 },
-                shadow: Shadow {
-                    color: Color::from_rgba(0.0, 0.0, 0.0, if p.is_dark { 0.45 } else { 0.16 }),
-                    offset: iced::Vector::new(0.0, 4.0),
-                    blur_radius: 14.0,
-                },
+                shadow: Shadow::default(),
                 ..Default::default()
             }),
     );
+
+    // 透明遮罩用于点击外部自动关闭，卡片置于独立的 Stack 顶层并抬高至控制栏（约 105px）之上
+    let backdrop = mouse_area(
+        container(Space::new(Length::Fill, Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .on_press(on_close);
 
     let positioned = container(card)
         .width(Length::Fill)
@@ -1114,11 +1120,14 @@ pub fn view_next_up_popover<'a, M: Clone + 'a>(
         .align_x(Alignment::End)
         .align_y(Alignment::End)
         .padding(Padding {
-            top: 0.0,
+            top: 8.0,
             right: 20.0,
-            bottom: 82.0,
-            left: 0.0,
+            bottom: 108.0,
+            left: 8.0,
         });
 
-    mouse_area(positioned).on_press(on_close).into()
+    stack![backdrop, positioned]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }

@@ -893,6 +893,7 @@ impl App {
             || self.playlist_menu.is_some()
             || self.lyrics_ctx_menu.is_some()
             || self.track_slot_menu.is_some()
+            || (self.next_up_queue_open && !self.state.next_up_queue.is_empty())
     }
 
     /// 同步托盘菜单文案/勾选态、任务栏缩略图三键与桌面歌词快照

@@ -382,8 +382,8 @@ impl App {
         let [w_pl, w_songs, w_lyrics] = self.panel_anim.current;
         let mut track_row = row![].width(Length::Fill).height(Length::Fill);
 
-        // 1. 歌单侧栏面板
-        if w_pl >= 2.0 {
+        // 1. 歌单侧栏面板（固定占 track_row 槽位 0，防止显隐时与歌曲/歌词面板互相串用 MouseArea 状态导致 on_enter 失效）
+        let pl_slot: Element<'_, Message> = if w_pl >= 2.0 {
             let show_right_handle = self.hovered_panel == Some(PanelKind::Playlists);
             let right_gutter = self.edge_gutter(
                 show_right_handle,
@@ -463,11 +463,14 @@ impl App {
             .on_enter(Message::PanelEntered(PanelKind::Playlists))
             .on_exit(Message::PanelExited(PanelKind::Playlists));
 
-            track_row = track_row.push(panel);
-        }
+            panel.into()
+        } else {
+            Space::with_width(0.0).into()
+        };
+        track_row = track_row.push(pl_slot);
 
-        // 2. 歌曲列表面板（全宽/剩余宽 或 250px 紧凑模式）
-        if w_songs >= 2.0 {
+        // 2. 歌曲列表面板（固定占 track_row 槽位 1：全宽/剩余宽 或 250px 紧凑模式）
+        let songs_slot: Element<'_, Message> = if w_songs >= 2.0 {
             let is_compact =
                 self.state.main_is_lyrics && self.state.side_content == SideContent::Songs;
             let show_handles = self.hovered_panel == Some(PanelKind::Songs);
@@ -582,11 +585,14 @@ impl App {
             .on_enter(Message::PanelEntered(PanelKind::Songs))
             .on_exit(Message::PanelExited(PanelKind::Songs));
 
-            track_row = track_row.push(panel);
-        }
+            panel.into()
+        } else {
+            Space::with_width(0.0).into()
+        };
+        track_row = track_row.push(songs_slot);
 
-        // 3. 应用内歌词面板
-        if w_lyrics >= 2.0 {
+        // 3. 应用内歌词面板（固定占 track_row 槽位 2）
+        let lyrics_slot: Element<'_, Message> = if w_lyrics >= 2.0 {
             let show_left_handle = self.hovered_panel == Some(PanelKind::Lyrics);
             // 状态 3 -> 状态 4，状态 4 -> 状态 1，状态 5 -> 状态 2，均走 ToggleMainSidebar
             let left_gutter = self.edge_gutter(
@@ -634,8 +640,11 @@ impl App {
             .on_enter(Message::PanelEntered(PanelKind::Lyrics))
             .on_exit(Message::PanelExited(PanelKind::Lyrics));
 
-            track_row = track_row.push(panel);
-        }
+            panel.into()
+        } else {
+            Space::with_width(0.0).into()
+        };
+        track_row = track_row.push(lyrics_slot);
 
         track_row.into()
     }

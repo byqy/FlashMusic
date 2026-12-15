@@ -1675,29 +1675,41 @@ impl App {
             Message::ToggleMainSidebar => {
                 self.clear_compact_float();
                 self.playlist_menu = None;
+                self.hovered_handle = None;
                 self.state.toggle_main_sidebar();
                 self.sync_panel_targets(true);
+                self.handle_fade
+                    .sync_targets(self.hovered_panel, self.hovered_handle);
                 Task::none()
             }
             Message::CollapseSidebar => {
                 self.clear_compact_float();
                 self.playlist_menu = None;
+                self.hovered_handle = None;
                 self.state.collapse_sidebar();
                 self.sync_panel_targets(true);
+                self.handle_fade
+                    .sync_targets(self.hovered_panel, self.hovered_handle);
                 Task::none()
             }
             Message::EnterLyrics => {
                 self.clear_compact_float();
                 self.playlist_menu = None;
+                self.hovered_handle = None;
                 self.state.enter_lyrics();
                 self.sync_panel_targets(true);
+                self.handle_fade
+                    .sync_targets(self.hovered_panel, self.hovered_handle);
                 Task::none()
             }
             Message::ExpandPlaylistsOverSongs => {
                 self.clear_compact_float();
                 self.playlist_menu = None;
+                self.hovered_handle = None;
                 self.state.expand_playlists_over_songs();
                 self.sync_panel_targets(true);
+                self.handle_fade
+                    .sync_targets(self.hovered_panel, self.hovered_handle);
                 Task::none()
             }
             Message::SidebarViewPressed(view_id) => {

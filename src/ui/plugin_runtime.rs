@@ -38,6 +38,116 @@ pub struct PluginModalRuntime {
     pub error: Option<String>,
 }
 
+/// 主界面在线搜索结果面板的阶段状态
+#[derive(Debug, Clone, PartialEq)]
+pub enum OnlineSearchPhase {
+    /// 正在等待 `online_search` 响应
+    Loading,
+    /// 已收到结果（或动作完成后保留结果）
+    Ready,
+    /// 正在等待 `search_action` 响应
+    ActionBusy,
+    /// 请求失败/超时/插件未返回结果，可重试
+    Error(String),
+}
+
+impl OnlineSearchPhase {
+    /// 是否处于等待插件响应期间（期间禁用面板按钮并忽略新的回车重搜）
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Self::Loading | Self::ActionBusy)
+    }
+}
+
+/// 锚定主界面搜索框下方的在线搜索结果面板状态（仅内存态，不写入 state.json）
+#[derive(Debug, Clone)]
+pub struct OnlineSearchRuntime {
+    pub plugin_id: String,
+    /// 触发搜索时去首尾空白的 query
+    pub query: String,
+    /// 插件上次通过 search.results 返回的不透明 state，原样回传给 search_action
+    pub state: serde_json::Value,
+    pub items: Vec<crate::services::plugins::ListItemSchema>,
+    pub status: Option<String>,
+    pub status_level: Option<String>,
+    pub empty_text: Option<String>,
+    pub actions: Vec<crate::services::plugins::ModalButton>,
+    pub phase: OnlineSearchPhase,
+}
+
+impl OnlineSearchRuntime {
+    /// 触发搜索时立刻进入加载态并清空上一轮结果
+    pub fn new(plugin_id: String, query: String) -> Self {
+        Self {
+            plugin_id,
+            query,
+            state: serde_json::Value::Null,
+            items: Vec::new(),
+            status: None,
+            status_level: None,
+            empty_text: None,
+            actions: Vec::new(),
+            phase: OnlineSearchPhase::Loading,
+        }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.phase.is_busy()
+    }
+
+    /// 点击结果/底部动作前进入动作等待态；请求进行中或失败态拒绝重复提交
+    pub fn begin_action(&mut self) -> bool {
+        if self.is_busy() || matches!(self.phase, OnlineSearchPhase::Error(_)) {
+            return false;
+        }
+        self.phase = OnlineSearchPhase::ActionBusy;
+        true
+    }
+
+    /// 应用一次 `search.results`：更新结果、状态与不透明 state，并恢复就绪态
+    pub fn apply_results(
+        &mut self,
+        items: Vec<crate::services::plugins::ListItemSchema>,
+        state: serde_json::Value,
+        status: Option<String>,
+        status_level: Option<String>,
+        empty_text: Option<String>,
+        actions: Vec<crate::services::plugins::ModalButton>,
+    ) {
+        self.items = items;
+        self.state = state;
+        self.status = status;
+        self.status_level = status_level;
+        self.empty_text = empty_text;
+        self.actions = actions;
+        self.phase = OnlineSearchPhase::Ready;
+    }
+
+    /// 请求失败（进程错误/超时/插件返回 ok=false）
+    pub fn fail(&mut self, error: String) {
+        self.phase = OnlineSearchPhase::Error(error);
+    }
+
+    /// 请求成功但未返回 `search.results`：搜索请求视为失败（插件无响应），
+    /// 动作请求则恢复就绪并保留已有结果（插件可能只发了 toast/试听指令）。
+    pub fn finish_without_results(&mut self, was_loading: bool, no_response_msg: &str) {
+        self.phase = if was_loading {
+            OnlineSearchPhase::Error(no_response_msg.to_string())
+        } else {
+            OnlineSearchPhase::Ready
+        };
+    }
+}
+
+/// 搜索词相对面板记录的 query 是否已变化（输入/清空/IME 上屏后需关闭面板并取消请求）
+pub fn online_search_query_changed(panel_query: &str, current_query: &str) -> bool {
+    panel_query != current_query
+}
+
+/// 导入类指令是否应关闭在线结果面板：仅 `reveal && auto_play`（与显式定位语义一致）
+pub fn import_closes_online_search(reveal: bool, auto_play: bool) -> bool {
+    reveal && auto_play
+}
+
 /// 底部轻量 Toast 状态
 #[derive(Debug, Clone)]
 pub struct PluginToast {
@@ -383,6 +493,10 @@ impl App {
         payload: serde_json::Value,
         target_track_id: Option<&str>,
     ) {
+        // 除在线搜索面板自身的请求外，任何新的前台插件交互都视为离开在线面板
+        if !matches!(event, "online_search" | "search_action") {
+            self.close_online_search();
+        }
         let Some(pack) = self
             .plugin_packs
             .iter()
@@ -420,6 +534,72 @@ impl App {
         let tx = self.plugin_stream_tx.clone();
         let join_handle = tokio::spawn(plugins::invoke_plugin_streaming(req_id, pack, request, tx));
         self.active_plugin_abort = Some(join_handle.abort_handle());
+    }
+
+    /// 当前在线搜索提供者（已启用 + online_search==true + 可执行命令，按扫描顺序取第一个）
+    pub(super) fn online_search_provider(&self) -> Option<&PluginPack> {
+        plugins::select_online_search_provider(&self.plugin_packs, &self.state.plugins.enabled_ids)
+    }
+
+    /// 关闭在线搜索面板：停止该提供者的应用内试听，并取消进行中的搜索/动作请求。
+    /// 面板仅在内存中，不涉及 state.json。
+    pub(super) fn close_online_search(&mut self) {
+        if let Some(panel) = self.online_search.take() {
+            self.stop_preview_for_plugin(&panel.plugin_id);
+            if panel.is_busy() {
+                self.cancel_active_plugin_request();
+            }
+        }
+    }
+
+    /// 触发一次在线搜索：立刻进入加载态并派发 `online_search`（无 provider/空词/弹窗打开/请求进行中时忽略）
+    pub(super) fn trigger_online_search(&mut self) {
+        if self.plugin_modal.is_some() {
+            return;
+        }
+        if self.online_search.as_ref().is_some_and(|p| p.is_busy()) {
+            return;
+        }
+        let Some(plugin_id) = self.online_search_provider().map(|p| p.id.clone()) else {
+            return;
+        };
+        let query = self.state.search_query.trim().to_string();
+        if query.is_empty() {
+            return;
+        }
+        // 新搜索开始前停止当前应用内试听
+        self.stop_preview_audio();
+        self.online_search = Some(OnlineSearchRuntime::new(plugin_id.clone(), query.clone()));
+        self.dispatch_plugin_interactive(
+            &plugin_id,
+            "online_search",
+            serde_json::json!({ "query": query }),
+            None,
+        );
+    }
+
+    /// 点击在线结果行/底部动作：进入动作等待态并派发 `search_action`
+    pub(super) fn dispatch_online_search_action(
+        &mut self,
+        action_id: String,
+        item_id: Option<String>,
+    ) {
+        let Some(panel) = self.online_search.as_mut() else {
+            return;
+        };
+        if !panel.begin_action() {
+            return;
+        }
+        let plugin_id = panel.plugin_id.clone();
+        let query = panel.query.clone();
+        let state = panel.state.clone();
+        let payload = serde_json::json!({
+            "action_id": action_id,
+            "item_id": item_id,
+            "query": query,
+            "state": state,
+        });
+        self.dispatch_plugin_interactive(&plugin_id, "search_action", payload, None);
     }
 
     /// 派发一次后台事件钩子（播放事件钩子支持取消旧进程以防切歌丢事件，全局并发上限 <= 4）
@@ -493,6 +673,8 @@ impl App {
             match eff {
                 HostEffect::UiOpenModal { modal } => {
                     let schema = *modal;
+                    // 打开任何插件弹窗时关闭在线结果面板并停止其试听，避免与弹窗争抢前台请求
+                    self.close_online_search();
                     // 被替换的旧弹窗若属于其他插件且发起了试听，关闭旧弹窗语义上应停止其试听
                     if let Some(old_pid) = self.plugin_modal.as_ref().map(|m| m.plugin_id.clone()) {
                         if old_pid != plugin_id {
@@ -599,6 +781,10 @@ impl App {
                                 {
                                     if super::reveal_import_active(reveal, auto_play) {
                                         let matched_id = self.state.tracks[idx].id.clone();
+                                        // 显式定位会清空搜索并切回全部歌曲，先关闭在线结果面板
+                                        if import_closes_online_search(reveal, auto_play) {
+                                            self.close_online_search();
+                                        }
                                         tasks.push(self.reveal_imported_track(&matched_id, idx));
                                     } else {
                                         self.play_track_at(idx, false, false);
@@ -707,6 +893,31 @@ impl App {
                 HostEffect::PlayerPreviewStop => {
                     self.stop_preview_audio();
                 }
+                HostEffect::SearchResults {
+                    query,
+                    items,
+                    state,
+                    status,
+                    status_level,
+                    empty_text,
+                    actions,
+                } => {
+                    // 查询回显仅作兼容字段，宿主以当前面板记录的 query 为准
+                    let _ = query;
+                    // 仅更新属于当前面板提供者的结果；旧请求/无面板时静默忽略
+                    if let Some(ref mut panel) = self.online_search {
+                        if panel.plugin_id == plugin_id {
+                            panel.apply_results(
+                                items,
+                                state,
+                                status,
+                                status_level,
+                                empty_text,
+                                actions,
+                            );
+                        }
+                    }
+                }
             }
         }
         if tasks.is_empty() {
@@ -714,5 +925,114 @@ impl App {
         } else {
             Task::batch(tasks)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn online_search_runtime_starts_loading_and_busy_blocks_actions() {
+        let mut panel = OnlineSearchRuntime::new("provider".to_string(), "晴天".to_string());
+        assert_eq!(panel.phase, OnlineSearchPhase::Loading);
+        assert!(panel.is_busy());
+        // 搜索请求进行中拒绝动作提交
+        assert!(!panel.begin_action());
+        // 搜索请求进行中忽略重复触发（由 App::trigger_online_search 的 is_busy 门禁保证）
+        assert!(panel.is_busy());
+    }
+
+    #[test]
+    fn online_search_results_update_items_state_actions_and_clear_busy() {
+        let mut panel = OnlineSearchRuntime::new("provider".to_string(), "晴天".to_string());
+        let items = vec![
+            serde_json::from_str::<crate::services::plugins::ListItemSchema>(
+                r#"{"id":"song-1","title":"晴天","actions":[{"id":"preview","label":"试听"}]}"#,
+            )
+            .unwrap(),
+        ];
+        let actions = vec![
+            serde_json::from_str::<crate::services::plugins::ModalButton>(
+                r#"{"id":"stop_preview","label":"停止试听"}"#,
+            )
+            .unwrap(),
+        ];
+        panel.apply_results(
+            items,
+            serde_json::json!({ "page": 2 }),
+            Some("共 1 条".to_string()),
+            Some("success".to_string()),
+            Some("空的".to_string()),
+            actions,
+        );
+        assert_eq!(panel.phase, OnlineSearchPhase::Ready);
+        assert!(!panel.is_busy());
+        assert_eq!(panel.items.len(), 1);
+        assert_eq!(panel.items[0].actions[0].id, "preview");
+        assert_eq!(panel.state["page"], 2);
+        assert_eq!(panel.status.as_deref(), Some("共 1 条"));
+        assert_eq!(panel.status_level.as_deref(), Some("success"));
+        assert_eq!(panel.empty_text.as_deref(), Some("空的"));
+        assert_eq!(panel.actions[0].id, "stop_preview");
+
+        // 就绪态点击动作进入 ActionBusy 并禁用重复提交
+        assert!(panel.begin_action());
+        assert_eq!(panel.phase, OnlineSearchPhase::ActionBusy);
+        assert!(!panel.begin_action());
+        // 动作请求成功但没有 search.results：恢复就绪并保留原结果
+        panel.finish_without_results(false, "no-response");
+        assert_eq!(panel.phase, OnlineSearchPhase::Ready);
+        assert_eq!(panel.items.len(), 1);
+        assert_eq!(panel.state["page"], 2);
+    }
+
+    #[test]
+    fn online_search_empty_and_failure_states_are_retryable() {
+        // 空结果同样是 Ready（面板用 empty_text 或默认文案渲染）
+        let mut panel = OnlineSearchRuntime::new("provider".to_string(), "不存在".to_string());
+        panel.apply_results(
+            Vec::new(),
+            serde_json::Value::Null,
+            None,
+            None,
+            None,
+            Vec::new(),
+        );
+        assert_eq!(panel.phase, OnlineSearchPhase::Ready);
+        assert!(panel.items.is_empty());
+
+        // 进程错误/超时 → Error，并拒绝重复动作
+        panel.fail("插件响应超时（>30s）".to_string());
+        assert_eq!(
+            panel.phase,
+            OnlineSearchPhase::Error("插件响应超时（>30s）".to_string())
+        );
+        assert!(!panel.begin_action());
+
+        // 搜索请求成功但没有任何 search.results → 明确失败提示（插件无响应）
+        let mut loading = OnlineSearchRuntime::new("provider".to_string(), "晴天".to_string());
+        loading.finish_without_results(true, "插件没有返回搜索结果");
+        assert_eq!(
+            loading.phase,
+            OnlineSearchPhase::Error("插件没有返回搜索结果".to_string())
+        );
+        assert!(!loading.is_busy());
+    }
+
+    #[test]
+    fn online_search_closes_on_query_change_and_reveal_import() {
+        // 输入/清空导致 query 与面板记录不一致时要求关闭
+        assert!(online_search_query_changed("晴天", "晴"));
+        assert!(online_search_query_changed("晴天", ""));
+        assert!(online_search_query_changed("晴天", " 晴天 "));
+        assert!(online_search_query_changed("晴天", "晴天 "));
+        assert!(!online_search_query_changed("晴天", "晴天"));
+
+        // 只有 reveal=true 且 auto_play=true 的导入才清搜索并关闭面板
+        assert!(import_closes_online_search(true, true));
+        assert!(!import_closes_online_search(true, false));
+        assert!(!import_closes_online_search(false, true));
+        assert!(!import_closes_online_search(false, false));
     }
 }

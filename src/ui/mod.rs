@@ -10,7 +10,10 @@ pub mod widgets;
 
 pub use anim::{compute_panel_targets, HandleFadeAnim, HandleSlot, PanelKind};
 use anim::{drag_autoscroll_delta, PanelWidthAnim, SearchWidthAnim};
-pub use plugin_runtime::{AppearanceLayer, PluginModalRuntime, PluginToast};
+use plugin_runtime::online_search_query_changed;
+pub use plugin_runtime::{
+    AppearanceLayer, OnlineSearchPhase, OnlineSearchRuntime, PluginModalRuntime, PluginToast,
+};
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -407,6 +410,12 @@ pub enum Message {
     PluginModalCancelBusy,
     /// 通用插件弹窗：关闭弹窗（同时取消进行中任务）
     PluginModalClose,
+    /// 触发在线搜索（搜索框回车 / 搜索框内在线按钮 / 空结果按钮 / 面板重试）
+    OnlineSearchSubmit,
+    /// 点击在线搜索结果行或底部动作（action_id, optional_item_id）
+    OnlineSearchAction(String, Option<String>),
+    /// 关闭在线搜索结果面板（关闭按钮 / 点击面板外 / Esc）
+    CloseOnlineSearch,
     /// 设置页：内容滚动（唤醒自动隐藏滚动条）
     SettingsScrolled,
     /// 全局键盘按键事件
@@ -545,6 +554,8 @@ pub struct App {
     pub cached_lyrics_empty_slots: Vec<MountedSlotItem>,
     pub cached_lyrics_ctx_slots: Vec<MountedSlotItem>,
     pub plugin_modal: Option<PluginModalRuntime>,
+    /// 主界面在线搜索结果面板（纯内存状态，不写入 state.json）
+    pub online_search: Option<OnlineSearchRuntime>,
     pub plugin_toast: Option<PluginToast>,
     pub track_slot_menu: Option<(String, f32, f32)>,
     pub lyrics_ctx_menu: Option<(f32, f32)>,
@@ -772,6 +783,7 @@ impl App {
             cached_lyrics_empty_slots: Vec::new(),
             cached_lyrics_ctx_slots: Vec::new(),
             plugin_modal: None,
+            online_search: None,
             plugin_toast: None,
             track_slot_menu: None,
             lyrics_ctx_menu: None,
@@ -1249,6 +1261,8 @@ impl App {
     /// 插件 `library.import_file` 显式定位（`reveal=true && auto_play=true`）：
     /// 切回全部歌曲、清空搜索与搜索焦点/展开动画状态、关闭设置页，再按现有逻辑起播并滚动定位。
     fn reveal_imported_track(&mut self, track_id: &str, index: usize) -> Task<Message> {
+        // 显式定位会清空搜索并切回全部歌曲，同时关闭在线结果面板并停止其试听
+        self.close_online_search();
         self.state.switch_to_all_songs_for_reveal();
         self.search_focused = false;
         self.search_expanded = false;
@@ -1583,6 +1597,7 @@ impl App {
                         return window::close(id);
                     }
                     // 退出应用前停止应用内试听并释放独立音频输出
+                    self.close_online_search();
                     self.stop_preview_audio();
                     self.desktop_lyrics.shutdown();
                     self.tray = None;
@@ -1591,6 +1606,10 @@ impl App {
                 window::close(id)
             }
             Message::ToggleSettings => {
+                if !self.show_settings {
+                    // 进入设置页前关闭在线结果面板并停止其试听
+                    self.close_online_search();
+                }
                 self.show_settings = !self.show_settings;
                 self.font_picker_open = false;
                 if !self.show_settings {
@@ -1632,6 +1651,12 @@ impl App {
             }
             Message::SearchInputChanged(val) => {
                 self.state.search_query = val;
+                // 搜索词一旦变化且面板打开：关闭面板、停止该提供者试听并取消进行中的在线请求
+                if self.online_search.as_ref().is_some_and(|p| {
+                    online_search_query_changed(&p.query, &self.state.search_query)
+                }) {
+                    self.close_online_search();
+                }
                 self.search_expanded = true;
                 self.search_focused = true;
                 self.song_scroll_y = 0.0;
@@ -1643,6 +1668,7 @@ impl App {
             }
             Message::ClearSearch => {
                 self.state.search_query.clear();
+                self.close_online_search();
                 self.search_expanded = true;
                 self.search_focused = true;
                 self.song_scroll_y = 0.0;
@@ -1669,6 +1695,7 @@ impl App {
                     };
                     self.state.active_playlist_id = target_view;
                     self.state.search_query.clear();
+                    self.close_online_search();
                     self.show_settings = false;
                     // 释放键盘焦点（严禁用 focus_next，否则未聚焦时会反把搜索框聚焦），保持搜索框点击前的展开宽度不变
                     self.search_focused = false;
@@ -3104,6 +3131,14 @@ impl App {
                     self.state.plugins.enabled_ids.remove(pos);
                     // 禁用插件时停止其发起的应用内试听
                     self.stop_preview_for_plugin(&plugin_id);
+                    // 在线搜索提供者被禁用时关闭在线结果面板
+                    if self
+                        .online_search
+                        .as_ref()
+                        .is_some_and(|p| p.plugin_id == plugin_id)
+                    {
+                        self.close_online_search();
+                    }
                     // 中止该插件正在进行的后台钩子（排除即将派发的 OnDisable）
                     self.running_hooks.retain(|(pid, _), (_, abort)| {
                         if pid == &plugin_id {
@@ -3193,6 +3228,8 @@ impl App {
             Message::SettingsPluginImportFinished(Some(Ok(info))) => {
                 // 覆盖安装/重载该插件时停止其发起的应用内试听
                 self.stop_preview_for_plugin(&info.plugin_id);
+                // 重载插件可能改变在线搜索提供者：关闭在线面板并停其试听
+                self.close_online_search();
                 self.plugin_packs = plugins::scan_plugins();
                 self.sync_appearance_layers();
                 self.refresh_visuals();
@@ -3225,6 +3262,13 @@ impl App {
                 self.uninstall_confirm = None;
                 // 卸载插件时停止其发起的应用内试听
                 self.stop_preview_for_plugin(&plugin_id);
+                if self
+                    .online_search
+                    .as_ref()
+                    .is_some_and(|p| p.plugin_id == plugin_id)
+                {
+                    self.close_online_search();
+                }
 
                 let lang = resolve_language(&self.state.language).code();
                 let display_name = self
@@ -3379,6 +3423,7 @@ impl App {
                     Ok(info) => {
                         // 预制插件覆盖安装/重载时停止其发起的应用内试听
                         self.stop_preview_for_plugin(&info.plugin_id);
+                        self.close_online_search();
                         self.preset_plugin_statuses
                             .insert(plugin_id.clone(), PresetPluginUiStatus::UpToDate);
                         self.plugin_packs = plugins::scan_plugins();
@@ -3423,6 +3468,7 @@ impl App {
             }
             Message::SettingsRefreshPlugins => {
                 // 刷新即重载全部插件，停止当前应用内试听
+                self.close_online_search();
                 self.stop_preview_audio();
                 self.plugin_packs = plugins::scan_plugins();
                 self.sync_appearance_layers();
@@ -3542,6 +3588,7 @@ impl App {
                     }
                 }
                 if any_ok {
+                    self.close_online_search();
                     self.plugin_packs = plugins::scan_plugins();
                     self.sync_appearance_layers();
                     self.refresh_visuals();
@@ -3644,6 +3691,18 @@ impl App {
                 self.plugin_modal = None;
                 Task::none()
             }
+            Message::OnlineSearchSubmit => {
+                self.trigger_online_search();
+                Task::none()
+            }
+            Message::OnlineSearchAction(action_id, item_id) => {
+                self.dispatch_online_search_action(action_id, item_id);
+                Task::none()
+            }
+            Message::CloseOnlineSearch => {
+                self.close_online_search();
+                Task::none()
+            }
             Message::SettingsScrolled => {
                 self.settings_last_scroll = Some(Instant::now());
                 Task::none()
@@ -3689,6 +3748,12 @@ impl App {
                 } else if self.search_focused && !self.show_settings {
                     let pos =
                         splice_ime_at_focused_cursor(&mut self.state.search_query, &committed);
+                    // IME 上屏绕过 text_input on_input，搜索词变化时同样关闭在线面板
+                    if self.online_search.as_ref().is_some_and(|p| {
+                        online_search_query_changed(&p.query, &self.state.search_query)
+                    }) {
+                        self.close_online_search();
+                    }
                     return text_input::move_cursor_to(search_input_id(), pos);
                 }
                 Task::none()
@@ -3721,6 +3786,8 @@ impl App {
                         return self.update(Message::CloseTrackPluginMenu);
                     } else if self.plugin_modal.is_some() {
                         return self.update(Message::PluginModalClose);
+                    } else if self.online_search.is_some() {
+                        return self.update(Message::CloseOnlineSearch);
                     } else if self.eq_saving_preset {
                         return self.update(Message::SettingsEqPresetCancel);
                     } else if self.renaming_track_id.is_some() {
@@ -3745,6 +3812,18 @@ impl App {
                         }
                     }
                     return Task::none();
+                }
+                // 在线面板失败态下，回车（搜索框未聚焦时）重试当前搜索
+                if key == Key::Named(Named::Enter)
+                    && !self.show_settings
+                    && !self.search_focused
+                    && self.plugin_modal.is_none()
+                    && self
+                        .online_search
+                        .as_ref()
+                        .is_some_and(|p| matches!(p.phase, OnlineSearchPhase::Error(_)))
+                {
+                    return self.update(Message::OnlineSearchSubmit);
                 }
                 // 设置页音效分组：已聚焦 EQ 推子时支持键盘上下微调 ±0.5dB 与 Home/End 极值
                 if self.show_settings
@@ -4007,6 +4086,7 @@ impl App {
                         TrayAppEvent::MenuQuit => {
                             tray::arm_quit_watchdog();
                             if self.flush_persist().is_ok() {
+                                self.close_online_search();
                                 self.stop_preview_audio();
                                 tray::mark_quit_confirmed();
                                 self.desktop_lyrics.shutdown();
@@ -4136,6 +4216,7 @@ impl App {
                                 continue;
                             }
                             self.audio.stop();
+                            self.close_online_search();
                             self.stop_preview_audio();
                             match updater::launch_installer(&setup_path) {
                                 Ok(()) => {
@@ -4275,12 +4356,41 @@ impl App {
                                         modal.progress_msg = None;
                                     }
                                 }
+                                // 在线搜索面板请求同样按 request_id 过滤；记录请求类型供无 search.results 时兜底
+                                let panel_was_loading =
+                                    self.online_search.as_ref().is_some_and(|p| {
+                                        p.plugin_id == plugin_id
+                                            && p.phase == OnlineSearchPhase::Loading
+                                    });
+                                let panel_busy = self
+                                    .online_search
+                                    .as_ref()
+                                    .is_some_and(|p| p.plugin_id == plugin_id && p.is_busy());
                                 match result {
                                     Ok(effects) => {
-                                        tasks.push(self.apply_host_effects(&plugin_id, effects))
+                                        tasks.push(self.apply_host_effects(&plugin_id, effects));
+                                        // apply_host_effects 已用 search.results 更新面板；
+                                        // 若面板仍在等待，说明插件成功返回但没有任何搜索结果
+                                        if panel_busy {
+                                            let no_response = self.texts.online_search_no_response;
+                                            if let Some(ref mut panel) = self.online_search {
+                                                if panel.plugin_id == plugin_id && panel.is_busy() {
+                                                    panel.finish_without_results(
+                                                        panel_was_loading,
+                                                        no_response,
+                                                    );
+                                                }
+                                            }
+                                        }
                                     }
                                     Err(err) => {
-                                        if let Some(ref mut modal) = self.plugin_modal {
+                                        if panel_busy {
+                                            if let Some(ref mut panel) = self.online_search {
+                                                if panel.plugin_id == plugin_id {
+                                                    panel.fail(err);
+                                                }
+                                            }
+                                        } else if let Some(ref mut modal) = self.plugin_modal {
                                             if modal.plugin_id == plugin_id {
                                                 modal.error = Some(err);
                                             } else {

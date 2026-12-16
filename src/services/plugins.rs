@@ -544,6 +544,29 @@ pub enum HostEffect {
     /// 停止当前应用内试听
     #[serde(rename = "player.preview_stop")]
     PlayerPreviewStop,
+    /// 在线搜索 / 搜索动作的响应结果（仅在宿主主动派发 `online_search` / `search_action` 后出现；
+    /// 旧宿主不会派发这两个事件，因此旧宿主永远不会收到该指令）
+    #[serde(rename = "search.results")]
+    SearchResults {
+        /// 可选回显的搜索词
+        #[serde(default)]
+        query: Option<String>,
+        /// 与通用列表 `ListItemSchema` 同结构的结果行
+        #[serde(default)]
+        items: Vec<ListItemSchema>,
+        /// 不透明状态对象，宿主在下一次 `search_action` 时原样回传
+        #[serde(default)]
+        state: Value,
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
+        status_level: Option<String>,
+        #[serde(default)]
+        empty_text: Option<String>,
+        /// 底部动作按钮（如「停止试听」）
+        #[serde(default)]
+        actions: Vec<ModalButton>,
+    },
 }
 
 impl HostEffect {
@@ -564,6 +587,8 @@ impl HostEffect {
             | Self::PlayerPrev
             | Self::PlayerPreviewFile { .. }
             | Self::PlayerPreviewStop => Permission::PlayerControl,
+            // 搜索结果是通用 UI 弹窗体系的复用能力，沿用 ui.modal 权限，不新增权限枚举
+            Self::SearchResults { .. } => Permission::UiModal,
         }
     }
 }
@@ -669,6 +694,9 @@ pub struct PluginManifest {
     /// 可选静态外观覆写（需同时声明 `appearance` 权限）
     #[serde(default)]
     pub appearance: Option<AppearancePatch>,
+    /// 声明自己是在线搜索提供者；仅在插件已启用且存在可执行命令时生效
+    #[serde(default)]
+    pub online_search: bool,
 }
 
 /// 已扫描加载的本地插件包
@@ -834,6 +862,18 @@ pub fn scan_plugins() -> Vec<PluginPack> {
         return Vec::new();
     };
     scan_plugins_in(&dir)
+}
+
+/// 选择当前在线搜索提供者：按扫描顺序（插件目录名/ID 升序）取第一个
+/// 「已启用 + `online_search == true` + 配置了可执行命令」的插件。
+/// 没有可用提供者时返回 `None`，宿主所有在线搜索入口均不出现。
+pub fn select_online_search_provider<'a>(
+    packs: &'a [PluginPack],
+    enabled_ids: &[String],
+) -> Option<&'a PluginPack> {
+    packs.iter().find(|p| {
+        p.manifest.online_search && p.has_command() && enabled_ids.iter().any(|id| id == &p.id)
+    })
 }
 
 /// 合并插件默认配置与用户已保存配置
@@ -1634,6 +1674,7 @@ mod tests {
                 hooks: Vec::new(),
                 settings: Vec::new(),
                 appearance: None,
+                online_search: false,
             },
         };
 
@@ -1803,6 +1844,7 @@ mod tests {
                     default: String::new(),
                 }],
                 appearance: None,
+                online_search: false,
             },
         };
         let mut config = HashMap::new();
@@ -2024,5 +2066,176 @@ mod tests {
             "Lossless"
         );
         assert!(f.option_labels.get("high").is_none());
+    }
+
+    fn manifest_from_json(json: &str) -> PluginManifest {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn manifest_online_search_defaults_false_and_parses_true() {
+        // 缺少 online_search 字段的旧清单保持 false，行为零变化
+        let legacy = manifest_from_json(
+            r#"{"api_version":1,"id":"legacy","name":"旧插件","command":["tool.exe"]}"#,
+        );
+        assert!(!legacy.online_search);
+
+        let provider = manifest_from_json(
+            r#"{"api_version":1,"id":"provider","name":"在线搜索插件","permissions":["ui.modal"],"command":["tool.exe"],"online_search":true}"#,
+        );
+        assert!(provider.online_search);
+    }
+
+    #[test]
+    fn search_results_schema_parses_and_requires_ui_modal_permission() {
+        // 完整字段解析：查询回显、列表项（含多动作）、不透明 state、状态、空文案与底部动作
+        let effects = parse_final_ndjson_effects(
+            r#"{"ok":true,"effects":[{"type":"search.results","query":"周杰伦","items":[{"id":"song-1","title":"晴天","subtitle":"周杰伦 · 叶惠美","badge":"FLAC","actions":[{"id":"preview","label":"试听","style":"secondary"},{"id":"download","label":"下载","style":"primary"}]}],"state":{"page":2,"source":"kugou"},"status":"共 1 条结果","status_level":"success","empty_text":"没有找到歌曲","actions":[{"id":"stop_preview","label":"停止试听"}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(effects.len(), 1);
+        match &effects[0] {
+            HostEffect::SearchResults {
+                query,
+                items,
+                state,
+                status,
+                status_level,
+                empty_text,
+                actions,
+            } => {
+                assert_eq!(query.as_deref(), Some("周杰伦"));
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].id, "song-1");
+                assert_eq!(items[0].actions.len(), 2);
+                assert_eq!(items[0].actions[1].id, "download");
+                assert_eq!(state["page"], 2);
+                assert_eq!(status.as_deref(), Some("共 1 条结果"));
+                assert_eq!(status_level.as_deref(), Some("success"));
+                assert_eq!(empty_text.as_deref(), Some("没有找到歌曲"));
+                assert_eq!(actions[0].id, "stop_preview");
+            }
+            other => panic!("应解析为 search.results，实际为 {other:?}"),
+        }
+        // 权限复用 ui.modal，不新增权限枚举
+        assert_eq!(effects[0].required_permission(), Permission::UiModal);
+
+        // 仅包含 type 的最小 search.results 也能解析（所有字段可选）
+        let minimal =
+            parse_final_ndjson_effects(r#"{"ok":true,"effects":[{"type":"search.results"}]}"#)
+                .unwrap();
+        assert!(matches!(
+            &minimal[0],
+            HostEffect::SearchResults { items, actions, .. } if items.is_empty() && actions.is_empty()
+        ));
+
+        // 声明 ui.modal 权限的插件允许执行；未声明则被拦截
+        let allowed = manifest_from_json(
+            r#"{"api_version":1,"id":"p","name":"P","permissions":["ui.modal"],"command":["tool.exe"],"online_search":true}"#,
+        );
+        let pack_allowed = PluginPack {
+            id: "p".to_string(),
+            dir: PathBuf::from("."),
+            manifest: allowed,
+        };
+        assert!(pack_allowed
+            .check_effect_permission(&HostEffect::SearchResults {
+                query: None,
+                items: Vec::new(),
+                state: Value::Null,
+                status: None,
+                status_level: None,
+                empty_text: None,
+                actions: Vec::new(),
+            })
+            .is_ok());
+
+        let denied =
+            manifest_from_json(r#"{"api_version":1,"id":"p2","name":"P2","command":["tool.exe"]}"#);
+        let pack_denied = PluginPack {
+            id: "p2".to_string(),
+            dir: PathBuf::from("."),
+            manifest: denied,
+        };
+        let err = pack_denied
+            .check_effect_permission(&HostEffect::SearchResults {
+                query: None,
+                items: Vec::new(),
+                state: Value::Null,
+                status: None,
+                status_level: None,
+                empty_text: None,
+                actions: Vec::new(),
+            })
+            .unwrap_err();
+        assert!(err.contains("ui.modal"));
+    }
+
+    #[test]
+    fn online_search_provider_selection_uses_scan_order_and_enabled_state() {
+        let pack = |id: &str, online: bool, command: bool| PluginPack {
+            id: id.to_string(),
+            dir: PathBuf::from("."),
+            manifest: PluginManifest {
+                api_version: 1,
+                id: id.to_string(),
+                name: LocalizedText::from(id),
+                version: "1.0.0".to_string(),
+                author: None,
+                description: None,
+                permissions: vec![Permission::UiModal],
+                command: if command {
+                    vec!["tool.exe".to_string()]
+                } else {
+                    Vec::new()
+                },
+                timeout_ms: DEFAULT_TIMEOUT_MS,
+                slots: Vec::new(),
+                hooks: Vec::new(),
+                settings: Vec::new(),
+                appearance: None,
+                online_search: online,
+            },
+        };
+        // 扫描结果按 ID 升序：a-online 在前，b-online 在后
+        let packs = vec![
+            pack("a-online", true, true),
+            pack("b-online", true, true),
+            pack("c-disabled", true, true),
+            pack("d-declarative", true, false),
+            pack("e-plain", false, true),
+        ];
+        let enabled = vec![
+            "b-online".to_string(),
+            "c-disabled".to_string(),
+            "a-online".to_string(),
+            "d-declarative".to_string(),
+            "e-plain".to_string(),
+        ];
+        // 按扫描顺序（而非启用顺序）取第一个可用提供者
+        assert_eq!(
+            select_online_search_provider(&packs, &enabled).map(|p| p.id.as_str()),
+            Some("a-online")
+        );
+        // a-online 被禁用后应回退到 b-online
+        let enabled_without_a: Vec<String> = enabled
+            .iter()
+            .filter(|id| id.as_str() != "a-online")
+            .cloned()
+            .collect();
+        assert_eq!(
+            select_online_search_provider(&packs, &enabled_without_a).map(|p| p.id.as_str()),
+            Some("b-online")
+        );
+        // 所有在线插件都不可用（禁用/无命令/未声明）时没有提供者
+        let only_plain = vec!["e-plain".to_string()];
+        assert!(select_online_search_provider(&packs, &only_plain).is_none());
+        // 声明了 online_search 但没有可执行命令的声明式插件不能作为提供者
+        let only_declarative = vec!["d-declarative".to_string()];
+        assert!(select_online_search_provider(&packs, &only_declarative).is_none());
+        // 未启用的在线插件不能作为提供者
+        let only_disabled = Vec::new();
+        assert!(select_online_search_provider(&packs, &only_disabled).is_none());
+        assert!(select_online_search_provider(&packs, &[]).is_none());
     }
 }

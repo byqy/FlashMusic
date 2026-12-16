@@ -2,6 +2,7 @@
 
 pub mod lyrics_panel;
 pub mod mini_player;
+pub mod online_search;
 pub mod player_controls;
 pub mod playlist_sidebar;
 pub mod plugin_modal;

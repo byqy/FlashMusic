@@ -225,6 +225,16 @@ pub struct Texts {
     pub update_failed_tpl: &'static str,
     pub update_download_failed_tpl: &'static str,
     pub auto_check_updates: &'static str,
+    pub online_search: &'static str,
+    pub online_search_loading: &'static str,
+    pub online_search_busy: &'static str,
+    pub online_search_retry: &'static str,
+    pub online_search_no_response: &'static str,
+    pub online_search_no_results: &'static str,
+    pub online_search_failed_tpl: &'static str,
+    pub online_search_title_tpl: &'static str,
+    pub online_search_source_tpl: &'static str,
+    pub online_search_empty_hint_tpl: &'static str,
 }
 
 impl Texts {
@@ -296,6 +306,22 @@ impl Texts {
             "vocal" => self.eq_vocal,
             _ => self.eq_flat,
         }
+    }
+
+    pub fn online_search_title(&self, query: &str) -> String {
+        self.online_search_title_tpl.replace("{query}", query)
+    }
+
+    pub fn online_search_source(&self, name: &str) -> String {
+        self.online_search_source_tpl.replace("{name}", name)
+    }
+
+    pub fn online_search_failed(&self, err: &str) -> String {
+        self.online_search_failed_tpl.replace("{err}", err)
+    }
+
+    pub fn online_search_empty_hint(&self, query: &str) -> String {
+        self.online_search_empty_hint_tpl.replace("{query}", query)
     }
 }
 
@@ -481,6 +507,16 @@ pub const ZH: Texts = Texts {
     update_failed_tpl: "检查更新失败：{err}",
     update_download_failed_tpl: "下载失败：{err}",
     auto_check_updates: "启动时自动检查更新",
+    online_search: "在线搜索",
+    online_search_loading: "正在联网搜索…",
+    online_search_busy: "正在处理…",
+    online_search_retry: "重试",
+    online_search_no_response: "插件没有返回搜索结果",
+    online_search_no_results: "没有找到在线结果",
+    online_search_failed_tpl: "在线搜索失败：{err}",
+    online_search_title_tpl: "在线搜索『{query}』",
+    online_search_source_tpl: "来源：{name}",
+    online_search_empty_hint_tpl: "本地没有找到，按回车在线搜索『{query}』",
 };
 
 pub const EN: Texts = Texts {
@@ -664,6 +700,16 @@ pub const EN: Texts = Texts {
     update_failed_tpl: "Update check failed: {err}",
     update_download_failed_tpl: "Download failed: {err}",
     auto_check_updates: "Check for updates on startup",
+    online_search: "Search online",
+    online_search_loading: "Searching online…",
+    online_search_busy: "Working…",
+    online_search_retry: "Retry",
+    online_search_no_response: "The plugin returned no search results",
+    online_search_no_results: "No results found online",
+    online_search_failed_tpl: "Online search failed: {err}",
+    online_search_title_tpl: "Online search for \"{query}\"",
+    online_search_source_tpl: "Source: {name}",
+    online_search_empty_hint_tpl: "No local matches. Press Enter to search online for \"{query}\"",
 };
 
 pub const RU: Texts = Texts {
@@ -847,6 +893,16 @@ pub const RU: Texts = Texts {
     update_failed_tpl: "Ошибка проверки: {err}",
     update_download_failed_tpl: "Ошибка загрузки: {err}",
     auto_check_updates: "Проверять обновления при запуске",
+    online_search: "Искать в сети",
+    online_search_loading: "Поиск в сети…",
+    online_search_busy: "Обработка…",
+    online_search_retry: "Повторить",
+    online_search_no_response: "Плагин не вернул результаты поиска",
+    online_search_no_results: "В сети ничего не найдено",
+    online_search_failed_tpl: "Ошибка онлайн-поиска: {err}",
+    online_search_title_tpl: "Онлайн-поиск «{query}»",
+    online_search_source_tpl: "Источник: {name}",
+    online_search_empty_hint_tpl: "Локально ничего не найдено. Нажмите Enter для онлайн-поиска «{query}»",
 };
 
 pub fn texts(lang: ResolvedLang) -> &'static Texts {

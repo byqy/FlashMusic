@@ -12,7 +12,7 @@ use iced::widget::{
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Shadow, Theme};
 
 use crate::i18n::Texts;
-use crate::services::plugins::{ModalButton, PluginModalSchema, UiNode};
+use crate::services::plugins::{ListItemSchema, ModalButton, PluginModalSchema, UiNode};
 use crate::ui::icons::{icon_svg, IconKind};
 use crate::ui::theme::{font_semibold, hex_to_color, ui_text as text, with_alpha, UiPalette};
 use crate::ui::widgets::{auto_hide_scroll, touch_scroll};
@@ -505,103 +505,129 @@ fn render_ui_node<'a, M: Clone + 'a>(
             }
             let mut list_col = column![].spacing(6).width(Length::Fill);
             for item in items {
-                let mut left_col = column![text(item.title.clone())
-                    .size(crate::ui::theme::fs(12.0))
-                    .color(p.text_primary)]
-                .spacing(2)
-                .width(Length::Fill);
-                if let Some(ref sub) = item.subtitle {
-                    left_col = left_col.push(
-                        text(sub.clone())
-                            .size(crate::ui::theme::fs(10.0))
-                            .color(p.text_tertiary),
-                    );
-                }
-
-                let mut item_row = row![left_col].spacing(8).align_y(Alignment::Center);
-
-                if let Some(ref badge) = item.badge {
-                    item_row = item_row.push(
-                        container(
-                            text(badge.clone())
-                                .size(crate::ui::theme::fs(10.0))
-                                .color(p.text_secondary),
-                        )
-                        .padding([2, 6])
-                        .style(move |_theme: &Theme| container::Style {
-                            background: Some(Background::Color(p.bg_primary)),
-                            border: Border {
-                                color: p.border,
-                                width: 1.0,
-                                radius: 4.0.into(),
-                            },
-                            ..Default::default()
-                        }),
-                    );
-                }
-
-                if !item.actions.is_empty() {
-                    // 多动作列表：按声明顺序在行右侧渲染按钮，点击回传 action_id=btn.id、item_id=Some(item.id)
-                    let row_disabled = props.busy || item.disabled;
-                    for btn in &item.actions {
-                        item_row = item_row.push(render_modal_button_with_item(
-                            p,
-                            btn,
-                            row_disabled,
-                            cb,
-                            Some(item.id.clone()),
-                        ));
-                    }
-                } else if let Some(ref act_id) = item.action_id {
-                    let disabled = props.busy || item.disabled;
-                    let act_lbl = item.action_label.as_deref().unwrap_or(t.confirm);
-                    let mut act_btn = button(
-                        text(act_lbl)
-                            .size(crate::ui::theme::fs(11.0))
-                            .color(if disabled { p.text_tertiary } else { p.accent }),
-                    )
-                    .padding([4, 10])
-                    .style(move |_theme: &Theme, status: button::Status| {
-                        let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
-                        button::Style {
-                            background: Some(Background::Color(if h && !disabled {
-                                p.accent_soft
-                            } else {
-                                p.bg_primary
-                            })),
-                            text_color: if disabled { p.text_tertiary } else { p.accent },
-                            border: Border {
-                                color: if disabled { p.border } else { p.accent },
-                                width: 1.0,
-                                radius: 5.0.into(),
-                            },
-                            shadow: Shadow::default(),
-                        }
-                    });
-                    if !disabled {
-                        act_btn =
-                            act_btn.on_press((cb.on_action)(act_id.clone(), Some(item.id.clone())));
-                    }
-                    item_row = item_row.push(act_btn);
-                }
-
-                let row_card = container(item_row)
-                    .width(Length::Fill)
-                    .padding([8, 10])
-                    .style(move |_theme: &Theme| container::Style {
-                        background: Some(Background::Color(p.bg_secondary)),
-                        border: Border {
-                            color: p.border,
-                            width: 1.0,
-                            radius: 6.0.into(),
-                        },
-                        ..Default::default()
-                    });
-                list_col = list_col.push(row_card);
+                let on_action =
+                    |action_id: String, item_id: Option<String>| (cb.on_action)(action_id, item_id);
+                list_col = list_col.push(render_list_item(p, t, item, props.busy, &on_action));
             }
             list_col.into()
         }
     }
+}
+
+/// 渲染通用列表项（插件弹窗 `list` 节点与主界面在线搜索面板共用同一视觉与多动作逻辑）。
+/// 整行不可点击，仅行右侧按钮通过 `on_action(action_id, Some(item_id))` 回传。
+fn render_list_item<'a, M: Clone + 'a>(
+    p: UiPalette,
+    t: &'a Texts,
+    item: &'a ListItemSchema,
+    busy: bool,
+    on_action: &dyn Fn(String, Option<String>) -> M,
+) -> Element<'a, M> {
+    let mut left_col = column![text(item.title.clone())
+        .size(crate::ui::theme::fs(12.0))
+        .color(p.text_primary)]
+    .spacing(2)
+    .width(Length::Fill);
+    if let Some(ref sub) = item.subtitle {
+        left_col = left_col.push(
+            text(sub.clone())
+                .size(crate::ui::theme::fs(10.0))
+                .color(p.text_tertiary),
+        );
+    }
+
+    let mut item_row = row![left_col].spacing(8).align_y(Alignment::Center);
+
+    if let Some(ref badge) = item.badge {
+        item_row = item_row.push(
+            container(
+                text(badge.clone())
+                    .size(crate::ui::theme::fs(10.0))
+                    .color(p.text_secondary),
+            )
+            .padding([2, 6])
+            .style(move |_theme: &Theme| container::Style {
+                background: Some(Background::Color(p.bg_primary)),
+                border: Border {
+                    color: p.border,
+                    width: 1.0,
+                    radius: 4.0.into(),
+                },
+                ..Default::default()
+            }),
+        );
+    }
+
+    if !item.actions.is_empty() {
+        // 多动作列表：按声明顺序在行右侧渲染按钮，点击回传 action_id=btn.id、item_id=Some(item.id)
+        let row_disabled = busy || item.disabled;
+        for btn in &item.actions {
+            item_row = item_row.push(render_action_button(
+                p,
+                btn,
+                row_disabled,
+                on_action,
+                Some(item.id.clone()),
+            ));
+        }
+    } else if let Some(ref act_id) = item.action_id {
+        let disabled = busy || item.disabled;
+        let act_lbl = item.action_label.as_deref().unwrap_or(t.confirm);
+        let mut act_btn = button(
+            text(act_lbl)
+                .size(crate::ui::theme::fs(11.0))
+                .color(if disabled { p.text_tertiary } else { p.accent }),
+        )
+        .padding([4, 10])
+        .style(move |_theme: &Theme, status: button::Status| {
+            let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: Some(Background::Color(if h && !disabled {
+                    p.accent_soft
+                } else {
+                    p.bg_primary
+                })),
+                text_color: if disabled { p.text_tertiary } else { p.accent },
+                border: Border {
+                    color: if disabled { p.border } else { p.accent },
+                    width: 1.0,
+                    radius: 5.0.into(),
+                },
+                shadow: Shadow::default(),
+            }
+        });
+        if !disabled {
+            act_btn = act_btn.on_press(on_action(act_id.clone(), Some(item.id.clone())));
+        }
+        item_row = item_row.push(act_btn);
+    }
+
+    let row_card = container(item_row)
+        .width(Length::Fill)
+        .padding([8, 10])
+        .style(move |_theme: &Theme| container::Style {
+            background: Some(Background::Color(p.bg_secondary)),
+            border: Border {
+                color: p.border,
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            ..Default::default()
+        });
+    row_card.into()
+}
+
+/// 在线搜索面板复用弹窗列表项渲染（与 `PluginModalSchema` 的 `list` 完全同款）
+pub fn view_search_result_item<'a, M: Clone + 'a>(
+    p: UiPalette,
+    t: &'a Texts,
+    item: &'a ListItemSchema,
+    busy: bool,
+    on_action: fn(String, Option<String>) -> M,
+) -> Element<'a, M> {
+    render_list_item(p, t, item, busy, &|action_id, item_id| {
+        on_action(action_id, item_id)
+    })
 }
 
 fn render_modal_button<'a, M: Clone + 'a>(
@@ -619,6 +645,23 @@ fn render_modal_button_with_item<'a, M: Clone + 'a>(
     btn: &'a ModalButton,
     busy: bool,
     cb: &PluginModalCallbacks<M>,
+    item_id: Option<String>,
+) -> Element<'a, M> {
+    render_action_button(
+        p,
+        btn,
+        busy,
+        &|action_id, item_id| (cb.on_action)(action_id, item_id),
+        item_id,
+    )
+}
+
+/// 通用动作按钮渲染（弹窗按钮与在线搜索面板共用同一视觉/禁用逻辑）
+fn render_action_button<'a, M: Clone + 'a>(
+    p: UiPalette,
+    btn: &'a ModalButton,
+    busy: bool,
+    on_action: &dyn Fn(String, Option<String>) -> M,
     item_id: Option<String>,
 ) -> Element<'a, M> {
     let disabled = busy || btn.disabled;
@@ -676,9 +719,26 @@ fn render_modal_button_with_item<'a, M: Clone + 'a>(
         }
     });
     if !disabled {
-        b = b.on_press((cb.on_action)(btn.id.clone(), item_id));
+        b = b.on_press(on_action(btn.id.clone(), item_id));
     }
     b.into()
+}
+
+/// 在线搜索面板复用弹窗动作按钮渲染（`item_id` 为 `None` 表示底部动作）
+pub fn view_search_action_button<'a, M: Clone + 'a>(
+    p: UiPalette,
+    btn: &'a ModalButton,
+    busy: bool,
+    on_action: fn(String, Option<String>) -> M,
+    item_id: Option<String>,
+) -> Element<'a, M> {
+    render_action_button(
+        p,
+        btn,
+        busy,
+        &|action_id, item_id| on_action(action_id, item_id),
+        item_id,
+    )
 }
 
 fn render_alert<'a, M: 'a>(p: UiPalette, content: &str, level: Option<&str>) -> Element<'a, M> {

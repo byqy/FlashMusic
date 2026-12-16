@@ -38,7 +38,7 @@
   - 外观背景图仅允许位于插件自身目录内（严禁 `..` 路径穿越），单文件上限 **`10 MB`**，格式支持 `png / jpg / jpeg / webp / bmp`。
   - `library.import_file` 仅允许导入位于「插件目录」、「插件 `dir` 类型配置目录」或「宿主监控音乐文件夹」之内的 `mp3 / flac / wav / m4a / ogg` 文件；`player.preview_file` 复用同一套路径与格式校验，只试听文件、不导入曲库。
   - **Windows UTF-8 必做**：脚本语言（尤其是 Python）在 Windows 管道模式下默认可能使用系统代码页（GBK），入口处务必强制 `stdin`/`stdout` 使用 UTF-8。
-  - **协议兼容性**：`api_version` 保持 `1`。列表项 `actions`、`library.import_file` 的 `reveal` 与 `player.preview_file` / `player.preview_stop` 均为向后兼容的可选新增能力，不使用时与旧版行为完全一致。
+  - **协议兼容性**：`api_version` 保持 `1`。列表项 `actions`、`library.import_file` 的 `reveal`、`player.preview_file` / `player.preview_stop` 与在线搜索（`online_search` 清单字段、`online_search` / `search_action` 事件、`search.results` 指令）均为向后兼容的可选新增能力，不新增权限/挂载点/钩子枚举，不使用时与旧版行为完全一致。
 
 ---
 
@@ -62,6 +62,7 @@
   ],
   "command": ["my-plugin.exe"],
   "timeout_ms": 30000,
+  "online_search": true,
   "slots": [
     {
       "id": "open_main",
@@ -139,12 +140,17 @@
 - 子进程工作目录固定为 `<plugin-dir>`，Windows 下自动附带 `CREATE_NO_WINDOW`（不会闪现黑框）。
 - `timeout_ms` 合法范围 `1000..=300000`（默认 `30000`）；后台 `hooks` 调用的超时会被宿主额外收紧至 `<= 5000ms`。
 
+### 2.2 `online_search` 在线搜索提供者声明
+- 顶层可选布尔字段 `"online_search": true`（缺省 `false`）。只有**已启用**、存在 `command` 且声明该字段的插件才是在线搜索提供者。
+- 多个提供者时宿主按扫描顺序（插件目录/ID 升序）取第一个；无需新增权限、挂载点或钩子枚举，旧宿主会忽略该字段。
+- 宿主只把结果渲染为**主界面搜索框下方的通用浮层**（不弹插件窗口）；只有用户按回车或点击在线搜索入口时才派发 `online_search`，本地搜索输入过程绝不联网。
+
 ### 2.2 `permissions` 权限一览（未声明的指令会被宿主拒绝）
 
 | 权限名 | 允许使用的能力 |
 | --- | --- |
 | `appearance` | 静态 `appearance` 声明，以及运行时 `appearance.apply` / `appearance.reset` |
-| `ui.modal` | `ui.open_modal` / `ui.update_modal` / `ui.close_modal` |
+| `ui.modal` | `ui.open_modal` / `ui.update_modal` / `ui.close_modal` / `search.results`（在线搜索面板结果） |
 | `ui.toast` | `ui.toast` 底部轻提示 |
 | `library.import` | `library.import_file`（将本地音频文件导入曲库） |
 | `lyrics.write` | `lyrics.save`（保存 `.lrc` 并实时刷新主歌词与桌面歌词） |
@@ -211,7 +217,7 @@
 }
 ```
 
-#### 三种 `event` 的 `payload` 格式
+#### 五种 `event` 的 `payload` 格式
 
 1. **点击挂载点（`event = "slot_click"`）**
    ```json
@@ -235,10 +241,24 @@
    ```json
    { "name": "on_track_change" }
    ```
+4. **在线搜索（`event = "online_search"`）** — 宿主仅在用户回车/显式点击在线搜索入口时派发，`query` 已去除首尾空白且非空
+   ```json
+   { "query": "周杰伦 晴天" }
+   ```
+5. **在线搜索结果动作（`event = "search_action"`）** — 点击结果行按钮或面板底部动作时派发
+   ```json
+   {
+     "action_id": "download_play",
+     "item_id": "song-1",
+     "query": "周杰伦 晴天",
+     "state": { "page": 1, "source": "kugou" }
+   }
+   ```
+   > `item_id`：结果行按钮为对应 `item.id`，面板底部 `actions` 按钮为 `null`；`state` 为插件上次通过 `search.results` 返回的 JSON，原样回传。搜索结果/动作响应中插件可返回 `player.preview_file`、`player.preview_stop`、`library.import_file`（含 `auto_play` / `reveal`）、`ui.toast` 与 `search.results`；不要用 `ui.open_modal` 展示搜索窗口（宿主不会为在线搜索弹窗）。
 
 ### 3.2 插件 → 宿主（`stdout` NDJSON）
 
-- **可选中间进度行**（仅前台 `slot_click` / `ui_action` 实时刷新弹窗进度条与状态文案）：
+- **可选中间进度行**（仅前台 `slot_click` / `ui_action` / `online_search` / `search_action` 实时刷新弹窗或在线面板进度与状态文案）：
   ```json
   {"progress": 0.45, "message": "正在搜索歌词 (45%)..."}
   ```
@@ -300,9 +320,34 @@
 
 // 15. 停止当前应用内试听（需 player.control）
 { "type": "player.preview_stop" }
+
+// 16. 在线搜索结果（需 ui.modal；旧宿主收不到，因为旧宿主不会派发 online_search / search_action）
+// 字段全部可选：query 回显、items 与通用列表项同结构、state 不透明状态、
+// status/status_level 状态行、empty_text 空结果文案、actions 底部按钮。
+{
+  "type": "search.results",
+  "query": "周杰伦 晴天",
+  "items": [
+    {
+      "id": "song-1",
+      "title": "晴天",
+      "subtitle": "周杰伦 · 叶惠美",
+      "badge": "FLAC",
+      "actions": [
+        { "id": "preview", "label": "试听", "style": "secondary" },
+        { "id": "download_play", "label": "下载并播放", "style": "primary" }
+      ]
+    }
+  ],
+  "state": { "page": 1, "source": "kugou" },
+  "status": "共 1 条结果",
+  "status_level": "success",
+  "empty_text": "没有找到歌曲",
+  "actions": [{ "id": "stop_preview", "label": "停止试听" }]
+}
 ```
 
-> 试听会在以下时机自动停止：新的 `player.preview_file`、`player.preview_stop`、`library.import_file`、任何主播放器起播/恢复（切歌、上一首/下一首、外部打开、插件播放指令等）、关闭发起预览的插件弹窗、禁用/卸载/重载该插件、退出应用。试听自然结束或出错只会释放试听引擎，绝不会触发主播放器自动下一首或写盘。
+> 试听会在以下时机自动停止：新的 `player.preview_file`、`player.preview_stop`、`library.import_file`、任何主播放器起播/恢复（切歌、上一首/下一首、外部打开、插件播放指令等）、关闭发起预览的插件弹窗、关闭在线搜索结果面板、搜索词变化、发起新的在线搜索、禁用/卸载/重载该插件、退出应用。试听自然结束或出错只会释放试听引擎，绝不会触发主播放器自动下一首或写盘。
 
 ---
 
@@ -411,6 +456,16 @@
 - 当 `item.actions` 非空时，宿主按顺序在行右侧渲染全部按钮（按钮样式与禁用逻辑同 `ModalButton`，同时遵守 `item.disabled` 与弹窗 `busy`），点击回传 `action_id = btn.id`、`item_id = item.id`。
 - 当 `item.actions` 为空时，保持旧版单按钮行为：点击 `action_label`（缺省为确认文案）按钮回传 `action_id = item.action_id`、`item_id = item.id`。旧插件无需修改。
 - 点击遮罩、右上角叉号或按 `Esc` 会直接关闭弹窗并中止正在运行的子进程。
+
+### 5.1 主界面在线搜索面板（`search.results` 的宿主渲染）
+
+宿主不会为在线搜索打开插件弹窗，而是把 `search.results` 渲染为锚定在标题栏搜索框下方的浮层（与本地歌曲列表分离）：
+
+- **触发与请求**：标题栏搜索框回车、搜索框内「在线搜索」按钮、本地无结果空状态的按钮都会立刻显示加载态并派发 `online_search`。请求进行中面板按钮禁用，重复回车会被忽略（避免打断下载/试听）；请求失败/超时或插件成功返回但没有任何 `search.results` 时显示错误提示，可按回车或点击「重试」重新派发。
+- **结果渲染**：`items` 复用弹窗 `list` 渲染（整行不可点击；`item.actions` 非空时按顺序渲染按钮并回传 `item_id=item.id`；为空时回退 `action_label`/`action_id` 单按钮）。没有结果时显示 `empty_text`，缺省用宿主本地化默认文案。`status` + `status_level`（`info`/`success`/`error`）显示在状态行并着色；`actions` 渲染为面板底部按钮（`item_id=null`，常用于「停止试听」）。
+- **状态回传**：每次 `search.results` 都会更新面板的 items / state / actions / status / status_level / empty_text。点击动作时派发 `search_action`，其中 `query` 为当前搜索词、`state` 为最近一次 `search.results` 返回的原始 JSON、`item_id` 为对应结果项 ID 或 `null`；动作请求期间面板保持 busy，响应里的 `search.results` 会刷新面板。
+- **关闭**：点面板外、按 `Esc`（依次为插件弹窗 → 在线面板 → 搜索失焦/清空）、点关闭按钮；搜索词变化、打开插件弹窗、禁用/卸载/重载提供者插件或退出应用也会关闭面板并停止其试听。`library.import_file` 的 `reveal=true && auto_play=true` 成功定位导入时关闭面板并清搜索；`auto_play=false` 的导入由后续 `search.results` 更新并保留面板。
+- **兼容与状态**：面板状态只存在内存，不写入 `state.json`；旧插件/旧宿主/没有提供者时所有在线入口均不出现，原有标题栏插件槽位与弹窗入口保持不变。
 
 ---
 
@@ -580,4 +635,5 @@ $req | python .\main.py
 3. **静默防重复请求**：对于 `on_track_change` 自动下载歌词，建议在插件目录内记录短期失败缓存（如某 `track_id` 24 小时内未匹配到歌词则直接返回空 `effects`），避免纯音乐反复切回时重复联网。
 4. **文件名即标题**：FlashMusic 的 `current_track.title` 恒等于音频文件名去扩展名（不含 ID3 歌手/专辑字段），解析歌名与歌手时请兼容 `歌手 - 歌名`、`歌名 - 歌手`、`歌名` 及 `[FLAC]` / `(Live)` 等常见后缀。
 5. **严禁污染 `stdout`**：第三方库或运行时若向 `stdout` 打印非 JSON 内容会被忽略，但若输出过大可能触发 `4 MB` 上限拦截；调试日志一律输出到 `stderr` 或文件。
-6. **试听与主播放器隔离**：`player.preview_file` 只试听、不入库不落盘，且试听期间主播放器会被暂停；插件弹窗关闭、插件被禁用/卸载/重载时宿主会停止该插件的试听，请勿依赖试听状态跨弹窗生命周期持久存在。试听定位/下载后自动播放请使用 `library.import_file` 的 `reveal=true` + `auto_play=true`。
+6. **试听与主播放器隔离**：`player.preview_file` 只试听、不入库不落盘，且试听期间主播放器会被暂停；插件弹窗关闭、在线面板关闭、搜索词变化、发起新搜索、插件被禁用/卸载/重载时宿主都会停止该插件的试听，请勿依赖试听状态跨弹窗/面板生命周期持久存在。试听定位/下载后自动播放请使用 `library.import_file` 的 `reveal=true` + `auto_play=true`。
+7. **在线搜索响应务必返回 `search.results`**：`online_search` 响应成功但没有任何 `search.results` 时，宿主会视为插件无响应并显示可重试错误（`search_action` 响应则只恢复就绪并保留已有结果）。网络请求请在 `timeout_ms` 内完成；失败时返回 `ok:false` 与人类可读的 `error`，宿主会显示失败态并允许回车/按钮重试。`search.results` 需要 `ui.modal` 权限。

@@ -9,7 +9,7 @@
 ## 一、设计原则
 
 1. **一切扩展皆插件（无特权内建功能）**
-   - 不设独立的 `themes/` 目录，不在设置页「常规」内置「主题皮肤」入口，不在宿主中硬编码「在线搜歌」「在线歌词」等任何具体业务状态或专用弹窗。
+   - 不设独立的 `themes/` 目录，不在设置页「常规」内置「主题皮肤」入口，不在宿主中硬编码任何具体在线音源、歌词服务或专用业务弹窗。在线搜索也走通用提供者契约（清单 `online_search: true` + `online_search` / `search_action` 事件 + `search.results` 通用结果指令），宿主只负责把通用结果渲染在主界面搜索框下方的浮层中。
    - 主题皮肤、在线音源、歌词匹配、听歌统计、定时停播、自定义工具等，全部以平等的**插件**形态存在于 `%APPDATA%\xyz.byqy.flashmusic\plugins\`。
 2. **零插件零痕迹**
    - 当没有已启用的插件时，主界面（标题栏、侧栏、歌曲列表、歌词面板、控制栏）与原版 `main` 像素级一致。
@@ -102,6 +102,7 @@
       "default": "false"
     }
   ],
+  "online_search": true,
   "appearance": null
 }
 ```
@@ -121,13 +122,14 @@
 | `hooks` | 否（默认 `[]`） | 声明订阅的宿主事件钩子（需同时具备 `command`） |
 | `settings` | 否（默认 `[]`） | 通用配置项声明，支持 `text` / `password` / `select` / `toggle` / `dir` |
 | `appearance` | 否 | 可选静态外观覆写声明（需具备 `appearance` 权限），启用插件即生效、禁用即撤销，**零子进程启动** |
+| `online_search` | 否（默认 `false`） | 声明该插件为在线搜索提供者（布尔）。仅当插件已启用、存在 `command` 且 `online_search == true` 时生效；多个提供者按扫描顺序（插件 ID 升序）取第一个；不新增权限/挂载点/钩子枚举，旧宿主忽略该字段 |
 
 ### 2.3 显式权限模型（`permissions`）
 
 | 权限名 | 允许调用的能力 |
 | --- | --- |
 | `appearance` | 静态 `appearance` 声明，以及运行时 `appearance.apply` / `appearance.reset` 指令 |
-| `ui.modal` | `ui.open_modal` / `ui.update_modal` / `ui.close_modal` |
+| `ui.modal` | `ui.open_modal` / `ui.update_modal` / `ui.close_modal` / `search.results`（在线搜索面板结果复用权限） |
 | `ui.toast` | `ui.toast` 轻提示 |
 | `library.import` | `library.import_file`（将本地音频文件安全导入曲库） |
 | `lyrics.write` | `lyrics.save`（为指定曲目写入 `.lrc` 并刷新歌词） |
@@ -188,7 +190,7 @@
 - 宿主写入单行 JSON 请求至 `stdin` 并立即关闭 `stdin`；从 `stdout` 按行流式读取 NDJSON（**单次调用累计 stdout 读取上限 `4 MB`**，超限立即终止子进程并返回错误，防止死循环或恶意输出撑爆内存）：
   - 中间行（可选）：`{ "progress": 0.45, "message": "处理中 45%" }`；
   - 最终行（必填）：`{ "ok": true, "effects": [...] }` 或 `{ "ok": false, "error": "错误原因" }`。
-- **实时进度流与任务取消机制**：前台交互调用（`slot_click` / `ui_action`）通过 `tokio::sync::mpsc` 通道向 UI 实时推送 `Progress` 与 `Finished` 事件（无需引入额外异步流 crate），并持有可取消句柄（`AbortHandle` + `kill_on_drop(true)`）。
+- **实时进度流与任务取消机制**：前台交互调用（`slot_click` / `ui_action` / `online_search` / `search_action`）通过 `tokio::sync::mpsc` 通道向 UI 实时推送 `Progress` 与 `Finished` 事件（无需引入额外异步流 crate），并持有可取消句柄（`AbortHandle` + `kill_on_drop(true)`）。
 - **防重入与防乱序（`request_id` 令牌）**：每次前台交互递增 `request_id: u64`；弹窗进入 `busy` 态时禁用重复提交并允许点击「取消」或关闭弹窗以立即终止子进程；任何 `request_id` 不匹配的过期事件一律丢弃。
 - 超过 `timeout_ms` 由宿主立即终止子进程（`kill_on_drop(true)`）并返回超时错误提示。
 
@@ -233,8 +235,10 @@
 | `slot_click` | `{ "slot_id": "<slot.id>" }` |
 | `ui_action` | `{ "modal_id": "<id>", "action_id": "<btn/submit id>", "item_id": "<可选列表项 id>", "form": { "<field_key>": "<value>" }, "state": <插件透传的任意 JSON 状态> }` |
 | `hook` | `{ "name": "on_startup" \| "on_enable" \| "on_disable" \| "on_track_change" \| "on_play_state_change" }` |
+| `online_search` | `{ "query": "<去首尾空白后的非空搜索词>" }`（宿主仅在用户按回车或显式点击在线搜索入口时派发） |
+| `search_action` | `{ "action_id": "<id>", "item_id": "<id>" \| null, "query": "<当前搜索词>", "state": <插件上次通过 search.results 返回的 state 原样> }` |
 
-> 注意 `state` 字段：宿主不保存插件的业务数据结构，但允许插件在 `modal` 中附带一个不透明的 `state: serde_json::Value`，宿主在下次 `ui_action` 时原样回传给插件。这样短生命周期子进程也能轻松实现翻页、选中源切换、多步向导等有状态交互！
+> 注意 `state` 字段：宿主不保存插件的业务数据结构，但允许插件在 `modal` 或 `search.results` 中附带一个不透明的 `state: serde_json::Value`，宿主在下次 `ui_action` / `search_action` 时原样回传给插件。这样短生命周期子进程也能轻松实现翻页、选中源切换、多步向导、搜索分页等有状态交互！
 
 ### 4.3 插件 → 宿主：统一响应与受控指令（`effects`）
 
@@ -274,8 +278,17 @@
 | `player.prev` | `player.control` | 无 | 上一首 |
 | `player.preview_file` | `player.control` | `file_path: String` | 应用内试听指定音频文件：路径安全校验复用 `library.import_file` 的授权根目录（插件 `dir`、插件 `dir` 类型配置项、宿主 `watched_folders`）与音频格式限制（`mp3/flac/wav/m4a/ogg`，拒绝越界路径）；校验或播放失败仅以 Toast 报错，不影响整条插件响应。试听使用独立于主播放器的引擎，不写入曲库与 `state.json`，不改变主播放器的曲目/播放态/进度/歌词/队列/托盘/任务栏与播放钩子；音量跟随当前宿主音量，EQ 跟随宿主 EQ。开始前先停止已有试听；若主播放器正在播放，按现有暂停逻辑暂停主播放（保留主曲目与进度）。新的 `player.preview_file`、`player.preview_stop`、`library.import_file`、任何主播放起播/恢复、关闭发起预览的插件弹窗、禁用/卸载/重载该插件或退出应用均会停止试听；试听自然结束或出错仅释放试听引擎，绝不触发主播放器自动下一首或写盘 |
 | `player.preview_stop` | `player.control` | 无 | 停止当前应用内试听并释放试听引擎 |
+| `search.results` | `ui.modal` | 全部可选：`query?: String`（回显）、`items?: ListItemSchema[]`（与通用列表项同结构）、`state?: JSON`、`status?: String`、`status_level?: "info" \| "success" \| "error"`、`empty_text?: String`、`actions?: ModalButton[]` | 仅用于在线搜索面板（旧宿主不会派发 `online_search`/`search_action`，因此收不到该指令）。更新当前主界面在线结果面板的 items/state/actions/status/status_level/empty_text；`items[].actions` 点击回传 `search_action(action_id=btn.id, item_id=item.id)`，`actions` 底部按钮回传 `item_id=null`；`items[].actions` 为空时仍走旧的 `action_label`/`action_id` 单按钮路径。无面板或插件不匹配时静默忽略；收到后清空面板 busy 态。`empty_text` 缺省时使用宿主本地化默认文案；`status_level` 决定状态行颜色 |
 
-> **协议兼容性**：`api_version` 保持 `1`。上述 `actions`、`reveal` 与 `player.preview_file` / `player.preview_stop` 均为向后兼容的可选新增能力；旧插件不声明 `permissions` 中新增所需权限、不传新字段时行为与旧版完全一致。
+> **协议兼容性**：`api_version` 保持 `1`。上述 `actions`、`reveal`、`player.preview_file` / `player.preview_stop` 与在线搜索（`online_search` 清单字段、`online_search` / `search_action` 事件、`search.results` 指令）均为向后兼容的可选新增能力，**不新增权限、挂载点或钩子枚举**。旧宿主不会派发在线搜索事件，旧插件不声明 `online_search` 时宿主所有在线入口与行为零变化；未声明 `ui.modal` 权限的插件发出的 `search.results` 会被权限拦截。
+
+### 4.4 主界面在线搜索（宿主行为约定）
+
+- **仅显式触发才联网**：本地即时过滤完全不变，用户输入时绝不联网。只有存在可用提供者（已启用 + `online_search == true` + 有 `command`）时才出现入口；触发方式为标题栏搜索框回车、搜索框内「在线搜索」小按钮，或本地无结果空状态里的提示按钮。
+- **结果不弹窗**：在线结果以锚定在搜索框下方的浮层面板展示（宽约 560~620px 或随窗口自适应，高度不超过窗口约 62%，面板内滚动），与本地歌曲行完全分离。面板标题显示搜索词与来源插件名，含加载中（「正在联网搜索…」）、失败/超时/插件未返回 `search.results` 的可重试提示、结果行（复用通用列表项渲染）、状态行与底部 `actions` 按钮。请求进行中禁用面板按钮并忽略新的回车重搜。
+- **关闭语义**：点击面板外、按 `Esc`（优先级：插件弹窗 → 在线面板 → 原有搜索失焦/清空）、点击关闭按钮都会关闭面板。搜索词一旦变化（输入/清空/IME 上屏）立即关闭面板、停止该提供者试听并取消进行中的搜索/动作请求。打开任何插件弹窗、禁用/卸载/重载该提供者或退出应用时同样关闭面板并停止其试听。
+- **与导入/播放协作**：`library.import_file` 的 `reveal=true && auto_play=true` 定位导入成功时关闭面板并清搜索；`auto_play=false` 的导入由插件返回的 `search.results` 更新并保留面板。主播放器起播/恢复按现有逻辑停止应用内试听，但保留面板。发起新搜索前先停止旧试听；面板状态纯内存，不写入 `state.json`。
+- **旧入口保留**：原有标题栏插件槽位/下载图标 → 插件弹窗入口不受影响；插件弹窗与在线面板不争抢同一个前台请求令牌（弹窗打开时不触发在线搜索）。
 
 ---
 

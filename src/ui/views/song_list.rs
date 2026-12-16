@@ -153,6 +153,8 @@ pub struct SongListProps<'a, 'b> {
     pub anim_elapsed_secs: f32,
     pub marquee_elapsed_secs: f32,
     pub has_track_plugin_slots: bool,
+    /// 是否存在已启用的在线搜索提供者（本地空结果时显示在线搜索入口）
+    pub has_online_search: bool,
 }
 
 /// 歌曲列表消息回调
@@ -173,6 +175,8 @@ pub struct SongListCallbacks<M> {
     pub on_remove_track: fn(String) -> M,
     pub on_open_track_plugins: fn(String, usize) -> M,
     pub on_open_library_settings: M,
+    /// 本地无结果时点击「在线搜索」按钮（或按回车）触发在线搜索
+    pub on_online_search: M,
 }
 
 /// 渲染虚拟滚动歌曲列表主体
@@ -185,7 +189,7 @@ pub fn view<'a, 'b, M: Clone + 'a>(
 
     // 空状态判断
     if props.filtered_tracks.is_empty() {
-        return empty_state_view(&props, cb.on_open_library_settings);
+        return empty_state_view(&props, cb.on_open_library_settings, cb.on_online_search);
     }
 
     let is_source_here = is_playback_source_view(
@@ -1075,6 +1079,7 @@ fn renaming_track_row<'a, M: Clone + 'a>(
 fn empty_state_view<'a, 'b, M: Clone + 'a>(
     props: &SongListProps<'a, 'b>,
     on_add_songs: M,
+    on_online_search: M,
 ) -> Element<'a, M> {
     let p = props.palette;
     let t = props.texts;
@@ -1109,6 +1114,41 @@ fn empty_state_view<'a, 'b, M: Clone + 'a>(
                 .size(crate::ui::theme::fs(12.0))
                 .color(p.text_tertiary),
         );
+    }
+
+    // 本地搜索无结果且存在在线搜索提供者：提示并给出可点击的在线搜索按钮
+    if has_search && props.has_online_search {
+        col = col.push(
+            text(t.online_search_empty_hint(props.search_query.trim()))
+                .size(crate::ui::theme::fs(12.0))
+                .color(p.text_tertiary),
+        );
+        let online_btn = button(
+            row![
+                icon_svg(IconKind::Sparkles, 14.0, Color::WHITE),
+                text(t.online_search)
+                    .size(crate::ui::theme::fs(12.0))
+                    .color(Color::WHITE),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([7, 16])
+        .style(move |_theme: &Theme, status: button::Status| {
+            let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: Some(Background::Color(if h { p.brand_from } else { p.accent })),
+                text_color: Color::WHITE,
+                border: Border {
+                    radius: 6.0.into(),
+                    ..Default::default()
+                },
+                shadow: Shadow::default(),
+            }
+        })
+        .on_press(on_online_search);
+        col = col.push(Space::with_height(4.0));
+        col = col.push(online_btn);
     }
 
     // 仅当曲库完全为空且无搜索词时显示「＋ 添加歌曲」实心主题色按钮

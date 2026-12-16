@@ -73,6 +73,8 @@ pub struct TitleBarProps<'a> {
     pub is_maximized: bool,
     pub close_hovered: bool,
     pub plugin_slots: &'a [MountedSlotItem],
+    /// 是否存在已启用的在线搜索提供者（决定搜索框内在线搜索按钮是否出现）
+    pub has_online_search: bool,
 }
 
 /// 标题栏消息回调集合
@@ -86,6 +88,8 @@ pub struct TitleBarCallbacks<M> {
     pub on_search_click: M,
     pub on_search_hover: fn(bool) -> M,
     pub on_search_input: fn(String) -> M,
+    pub on_search_submit: M,
+    pub on_online_search_click: M,
     pub on_clear_search: M,
     pub on_locate_hover: fn(bool) -> M,
     pub on_locate_current: M,
@@ -149,11 +153,47 @@ pub fn view<'a, M: Clone + 'a>(
                     value: p.text_primary,
                     selection: p.accent_soft_hover,
                 },
-            );
+            )
+            .on_submit(cb.on_search_submit.clone());
 
         let mut bar_row = row![icon_svg(IconKind::Search, 14.0, p.text_tertiary), input,]
             .spacing(8)
             .align_y(Alignment::Center);
+
+        // 有搜索词且存在在线搜索提供者时，显示搜索框内「在线搜索」小按钮（悬停提示三语）
+        if props.has_online_search && !props.search_query.trim().is_empty() {
+            let online_btn = button(
+                container(icon_svg(IconKind::Sparkles, 14.0, p.accent))
+                    .width(22.0)
+                    .height(22.0)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+            )
+            .padding(0)
+            .style(move |_theme: &Theme, status: button::Status| {
+                let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: if hovered {
+                        Some(Background::Color(p.accent_soft))
+                    } else {
+                        None
+                    },
+                    text_color: if hovered { p.accent } else { p.text_secondary },
+                    border: Border {
+                        radius: 4.0.into(),
+                        ..Default::default()
+                    },
+                    shadow: Shadow::default(),
+                }
+            })
+            .on_press(cb.on_online_search_click.clone());
+            bar_row = bar_row.push(app_tooltip(
+                p,
+                online_btn,
+                t.online_search,
+                tooltip::Position::Bottom,
+            ));
+        }
 
         if !props.search_query.is_empty() {
             let clear_btn = button(

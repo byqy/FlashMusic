@@ -2100,6 +2100,7 @@ impl App {
                 Task::none()
             }
             Message::GlobalMousePressed(win_id) => {
+                let mut tasks: Vec<Task<Message>> = Vec::new();
                 if Some(win_id) == self.main_window && !self.show_settings {
                     if self.state.search_visible()
                         && self.search_box_hovered
@@ -2111,17 +2112,29 @@ impl App {
                             self.sync_search_target(true);
                         }
                     } else if !self.locate_btn_hovered
-                        && (self.search_focused || self.search_expanded)
+                        && (self.search_focused
+                            || self.search_expanded
+                            || self.online_search.is_some())
                     {
                         // 点击搜索框以外任意区域（含顶部栏、歌曲侧栏、歌曲列表、歌词区、控制栏）即失焦并在无词时收起
+                        let had_search_focus = self.search_focused || self.search_expanded;
                         self.search_focused = false;
                         if self.state.search_query.is_empty() && self.search_expanded {
                             self.search_expanded = false;
                             self.sync_search_target(true);
                         }
+                        // 在线面板打开时点击面板空白/按钮/遮罩或底层区域：释放标题栏输入框的真实键盘焦点，
+                        // 避免随后按空格/方向键仍被 text_input 吞掉并触发 SearchInputChanged 关闭面板
+                        if had_search_focus || self.online_search.is_some() {
+                            tasks.push(unfocus_all_inputs());
+                        }
                     }
                 }
-                Task::none()
+                if tasks.is_empty() {
+                    Task::none()
+                } else {
+                    Task::batch(tasks)
+                }
             }
             Message::GlobalMouseReleased => {
                 self.drag_pointer_y = None;
@@ -3697,7 +3710,10 @@ impl App {
             }
             Message::OnlineSearchAction(action_id, item_id) => {
                 self.dispatch_online_search_action(action_id, item_id);
-                Task::none()
+                // 点击在线结果行/底部动作后释放标题栏搜索框的真实键盘焦点（仅改标志位不够），
+                // 保证随后按空格/方向键执行播放控制而不是输入到搜索框并关闭面板
+                self.search_focused = false;
+                unfocus_all_inputs()
             }
             Message::CloseOnlineSearch => {
                 self.close_online_search();

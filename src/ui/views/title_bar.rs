@@ -163,7 +163,7 @@ pub fn view<'a, M: Clone + 'a>(
         // 有搜索词且存在在线搜索提供者时，显示搜索框内「在线搜索」小按钮（悬停提示三语）
         if props.has_online_search && !props.search_query.trim().is_empty() {
             let online_btn = button(
-                container(icon_svg(IconKind::Sparkles, 14.0, p.accent))
+                container(icon_svg(IconKind::Globe, 14.0, p.accent))
                     .width(22.0)
                     .height(22.0)
                     .align_x(Alignment::Center)

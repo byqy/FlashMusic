@@ -1469,7 +1469,7 @@ fn empty_state_view<'a, 'b, M: Clone + 'a>(
         );
         let online_btn = button(
             row![
-                icon_svg(IconKind::Sparkles, 14.0, Color::WHITE),
+                icon_svg(IconKind::Globe, 14.0, Color::WHITE),
                 text(t.online_search)
                     .size(crate::ui::theme::fs(12.0))
                     .color(Color::WHITE),

@@ -246,11 +246,9 @@ pub fn view<'a, M: Clone + 'a>(
                 width: 1.0,
                 radius: 12.0.into(),
             },
-            shadow: Shadow {
-                color: Color::from_rgba(0.0, 0.0, 0.0, 0.42),
-                offset: iced::Vector::new(0.0, 5.0),
-                blur_radius: 18.0,
-            },
+            // 与歌单弹出菜单/待播放队列浮层保持一致：禁用模糊阴影，避免 iced_tiny_skia
+            // 在非零 Shadow blur_radius 下（尤其高 DPI）渲染出异常黑色遮罩块
+            shadow: Shadow::default(),
             ..Default::default()
         });
 

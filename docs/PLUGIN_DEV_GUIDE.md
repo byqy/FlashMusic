@@ -36,9 +36,9 @@
   - 单次调用累计 `stdout` 上限 **`4 MB`**，超限会被宿主立即强杀。
   - `lyrics.save` 歌词文本上限 **`2 MB`**，禁止包含空字节 `\0`。
   - 外观背景图仅允许位于插件自身目录内（严禁 `..` 路径穿越），单文件上限 **`10 MB`**，格式支持 `png / jpg / jpeg / webp / bmp`。
-  - `library.import_file` 仅允许导入位于「插件目录」、「插件 `dir` 类型配置目录」或「宿主监控音乐文件夹」之内的 `mp3 / flac / wav / m4a / ogg` 文件；`player.preview_file` 复用同一套路径与格式校验，只试听文件、不导入曲库。
+- `library.import_file` 仅允许导入位于「插件目录」、「插件 `dir` 类型配置目录」、「宿主监控音乐文件夹」或「该插件宿主缓存目录 `context.cache_dir`」之内的 `mp3 / flac / wav / m4a / ogg` 文件；`pending_download=true` 时还要求文件必须位于该插件缓存目录内；`player.preview_file` 复用同一套路径与格式校验，只试听文件、不导入曲库。
   - **Windows UTF-8 必做**：脚本语言（尤其是 Python）在 Windows 管道模式下默认可能使用系统代码页（GBK），入口处务必强制 `stdin`/`stdout` 使用 UTF-8。
-  - **协议兼容性**：`api_version` 保持 `1`。列表项 `actions`、`library.import_file` 的 `reveal`、`player.preview_file` / `player.preview_stop` 与在线搜索（`online_search` 清单字段、`online_search` / `search_action` 事件、`search.results` 指令）均为向后兼容的可选新增能力，不新增权限/挂载点/钩子枚举，不使用时与旧版行为完全一致。
+- **协议兼容性**：`api_version` 保持 `1`。列表项 `actions` / `role`、`library.import_file` 的 `reveal` / `pending_download` / `source_item_id` / `replaces_path`、`search_action` 的 `cache_path`、`player.preview_file` / `player.preview_stop` 与在线搜索（`online_search` / `online_library` 清单字段、`online_search` / `search_action` 事件、`search.results` 指令）均为向后兼容的可选新增能力，不新增权限/挂载点/钩子枚举，不使用时与旧版行为完全一致。旧插件不声明 `online_library` 时不出现搜索框在线入口，原插件弹窗照旧可用。
 
 ---
 
@@ -63,6 +63,7 @@
   "command": ["my-plugin.exe"],
   "timeout_ms": 30000,
   "online_search": true,
+  "online_library": true,
   "slots": [
     {
       "id": "open_main",
@@ -140,19 +141,20 @@
 - 子进程工作目录固定为 `<plugin-dir>`，Windows 下自动附带 `CREATE_NO_WINDOW`（不会闪现黑框）。
 - `timeout_ms` 合法范围 `1000..=300000`（默认 `30000`）；后台 `hooks` 调用的超时会被宿主额外收紧至 `<= 5000ms`。
 
-### 2.2 `online_search` 在线搜索提供者声明
-- 顶层可选布尔字段 `"online_search": true`（缺省 `false`）。只有**已启用**、存在 `command` 且声明该字段的插件才是在线搜索提供者。
-- 多个提供者时宿主按扫描顺序（插件目录/ID 升序）取第一个；无需新增权限、挂载点或钩子枚举，旧宿主会忽略该字段。
-- 宿主只把结果渲染为**主界面搜索框下方的通用浮层**（不弹插件窗口）；只有用户按回车或点击在线搜索入口时才派发 `online_search`，本地搜索输入过程绝不联网。
+### 2.2 `online_search` / `online_library` 联网搜索声明
+- 顶层可选布尔字段 `"online_search": true`（缺省 `false`）声明在线搜索提供者；`"online_library": true`（缺省 `false`）声明支持把结果直接融入主歌曲列表（缓存入库 + 正式下载）。
+- 只有**已启用**、存在 `command`、`online_search == true` 且 `online_library == true` 的插件才提供搜索框在线入口；多个提供者时宿主按扫描顺序（插件目录/ID 升序）取第一个。旧插件（无 `online_library`）不出现搜索框在线入口，但仍可通过标题栏槽位打开原插件弹窗；无需新增权限、挂载点或钩子枚举，旧宿主会忽略该字段。
+- 宿主把联网结果直接追加渲染在**主界面歌曲列表末尾**（本地结果之后，不再使用浮层，也不弹插件窗口）：未缓存行常态显示网络图标、悬停该行变为下载图标，点击图标直接正式下载，双击行缓存入库并立即播放；联网结果条目需要 `role == "cache"` / `role == "download"` 的动作。只有用户按回车或点击在线搜索入口时才派发 `online_search`，本地搜索输入过程绝不联网。
+- 宿主为每个插件注入 `context.cache_dir`（`%LOCALAPPDATA%\xyz.byqy.flashmusic\online_cache\<plugin_id>`）用于存放缓存歌曲，并将该目录加入允许导入根目录。缓存入库成功后曲目作为普通本地 Track 常驻曲库，仅额外显示一个下载按钮用于正式转存；缓存歌曲的 `title` 应等于最终文件名去扩展名（命名格式一致）。
 
 ### 2.2 `permissions` 权限一览（未声明的指令会被宿主拒绝）
 
 | 权限名 | 允许使用的能力 |
 | --- | --- |
 | `appearance` | 静态 `appearance` 声明，以及运行时 `appearance.apply` / `appearance.reset` |
-| `ui.modal` | `ui.open_modal` / `ui.update_modal` / `ui.close_modal` / `search.results`（在线搜索面板结果） |
+| `ui.modal` | `ui.open_modal` / `ui.update_modal` / `ui.close_modal` / `search.results`（联网搜索结果） |
 | `ui.toast` | `ui.toast` 底部轻提示 |
-| `library.import` | `library.import_file`（将本地音频文件导入曲库） |
+| `library.import` | `library.import_file`（将本地音频文件导入曲库；含联网缓存入库 `pending_download`、正式下载迁移 `replaces_path` 与 `source_item_id`） |
 | `lyrics.write` | `lyrics.save`（保存 `.lrc` 并实时刷新主歌词与桌面歌词） |
 | `player.control` | `player.play_track` / `player.pause` / `player.toggle` / `player.next` / `player.prev` / `player.preview_file` / `player.preview_stop` |
 | `events.playback` | 订阅 `on_track_change`、`on_play_state_change` 钩子 |
@@ -212,7 +214,8 @@
     "target_track": null,
     "watched_folders": ["D:\\Music"],
     "lyric_folders": [],
-    "plugin_dir": "C:\\Users\\user\\AppData\\Roaming\\xyz.byqy.flashmusic\\plugins\\my-plugin"
+    "plugin_dir": "C:\\Users\\user\\AppData\\Roaming\\xyz.byqy.flashmusic\\plugins\\my-plugin",
+    "cache_dir": "C:\\Users\\user\\AppData\\Local\\xyz.byqy.flashmusic\\online_cache\\my-plugin"
   }
 }
 ```
@@ -245,20 +248,25 @@
    ```json
    { "query": "周杰伦 晴天" }
    ```
-5. **在线搜索结果动作（`event = "search_action"`）** — 点击结果行按钮或面板底部动作时派发
+5. **联网结果动作（`event = "search_action"`）** — 双击联网行（role=`cache`）、点击联网行图标（role=`download`）或点击已缓存曲目的下载按钮时派发
    ```json
    {
-     "action_id": "download_play",
+     "action_id": "download_track",
      "item_id": "song-1",
      "query": "周杰伦 晴天",
-     "state": { "page": 1, "source": "kugou" }
+     "state": { "page": 1, "source": "kugou" },
+     "cache_path": "C:\\Users\\user\\AppData\\Local\\xyz.byqy.flashmusic\\online_cache\\my-plugin\\周杰伦 - 晴天.mp3"
    }
    ```
-   > `item_id`：结果行按钮为对应 `item.id`，面板底部 `actions` 按钮为 `null`；`state` 为插件上次通过 `search.results` 返回的 JSON，原样回传。搜索结果/动作响应中插件可返回 `player.preview_file`、`player.preview_stop`、`library.import_file`（含 `auto_play` / `reveal`）、`ui.toast` 与 `search.results`；不要用 `ui.open_modal` 展示搜索窗口（宿主不会为在线搜索弹窗）。
+   > `state` 为插件上次通过 `search.results` 返回的 JSON（缓存入库后宿主会持久化保存，用于之后的正式下载）；`cache_path` 可选，仅在已缓存曲目正式下载时携带，值为当前缓存文件绝对路径；普通联网行动作不携带该字段。`item_id` 始终为对应结果项的 `id`。三条动作流程：
+   > - **缓存**（role=`cache`，无 `cache_path`）：插件把歌曲下载到 `context.cache_dir`（按 `naming_format` 命名、不覆盖已有文件、`tmp` + 原子改名），成功返回 `search.results` 更新（可选）与 `library.import_file { file_path:<缓存绝对路径>, auto_play:true, reveal:false, pending_download:true, source_item_id:<item_id> }`。宿主把缓存文件作为普通 Track 入库并持久化 pending 信息、自动播放、移除对应联网行；失败返回 `ok:false` / 可读 `error`，宿主保留该行并 toast 提示。
+   > - **未缓存行直接下载**（role=`download`，无 `cache_path`）：插件按正式保存目录/命名/去重规则直接下载，成功返回 `library.import_file { file_path:<正式路径>, auto_play:false, reveal:false, source_item_id:<item_id> }`（不再自动播放、不定位）；失败返回错误，宿主保留该行并 toast 提示。
+   > - **已缓存曲目正式下载**（role=`download`，带 `cache_path`）：插件把缓存文件转入正式保存目录（保留缓存文件名、重名去重、不覆盖；缓存文件缺失时可重新下载到正式目录），成功返回 `library.import_file { file_path:<正式路径>, auto_play:false, reveal:false, replaces_path:<cache_path>, source_item_id:<item_id> }`；宿主原地迁移 pending 曲目（更新路径/FNV ID/标题/全部引用/当前播放，清除 pending 标记），不自动播放、不清搜索、不切视图。
+   > 搜索结果/动作响应中插件可返回 `library.import_file`、`ui.toast` 与 `search.results`；不要用 `ui.open_modal` 展示联网搜索窗口（宿主不会为在线搜索弹窗）。旧弹窗路径的试听/预览指令仍可继续使用，但新的列表流程不需要也不应返回试听。
 
 ### 3.2 插件 → 宿主（`stdout` NDJSON）
 
-- **可选中间进度行**（仅前台 `slot_click` / `ui_action` / `online_search` / `search_action` 实时刷新弹窗或在线面板进度与状态文案）：
+- **可选中间进度行**（仅前台 `slot_click` / `ui_action` / `online_search` / `search_action` 实时刷新弹窗或列表状态文案）：
   ```json
   {"progress": 0.45, "message": "正在搜索歌词 (45%)..."}
   ```
@@ -297,10 +305,20 @@
 { "type": "appearance.reset" }
 
 // 7. 导入本地音频文件入库（需 library.import）
-// auto_play 默认 false；reveal 默认 false。
+// auto_play 默认 false；reveal 默认 false；pending_download 默认 false；source_item_id / replaces_path 可选。
 // 仅当 reveal=true 且 auto_play=true 时，导入后切回「全部歌曲」、清空搜索、关闭设置页并滚动定位到刚导入的曲目；
 // reveal=true 但 auto_play=false 视为仅导入（不切视图）；reveal=false 保持旧的仅导入/仅起播行为。
 { "type": "library.import_file", "file_path": "D:\\Music\\song.flac", "auto_play": true, "reveal": true }
+
+// 7.1 联网行双击缓存入库：文件位于 context.cache_dir，auto_play=true、pending_download=true
+{ "type": "library.import_file", "file_path": "C:\\Users\\user\\AppData\\Local\\xyz.byqy.flashmusic\\online_cache\\my-plugin\\歌手 - 歌名.mp3", "auto_play": true, "reveal": false, "pending_download": true, "source_item_id": "song-1" }
+
+// 7.2 联网行直接正式下载：文件位于正式保存目录，auto_play=false、不带 pending_download
+{ "type": "library.import_file", "file_path": "D:\\Music\\歌手 - 歌名.mp3", "auto_play": false, "reveal": false, "source_item_id": "song-1" }
+
+// 7.3 已缓存曲目正式下载：插件把缓存文件转入正式保存目录后回传 replaces_path=cache_path，
+// 宿主迁移曲目记录与全部引用并清除 pending 标记，不自动播放、不清搜索、不切视图
+{ "type": "library.import_file", "file_path": "D:\\Music\\歌手 - 歌名.mp3", "auto_play": false, "reveal": false, "source_item_id": "song-1", "replaces_path": "C:\\Users\\user\\AppData\\Local\\xyz.byqy.flashmusic\\online_cache\\my-plugin\\歌手 - 歌名.mp3" }
 
 // 8. 写入 .lrc 歌词并刷新（需 lyrics.write）
 // 强烈建议始终显式传入 track_id（切歌时防串台：只写入目标曲目，仅当其仍为当前曲时才刷新界面）
@@ -321,21 +339,22 @@
 // 15. 停止当前应用内试听（需 player.control）
 { "type": "player.preview_stop" }
 
-// 16. 在线搜索结果（需 ui.modal；旧宿主收不到，因为旧宿主不会派发 online_search / search_action）
-// 字段全部可选：query 回显、items 与通用列表项同结构、state 不透明状态、
-// status/status_level 状态行、empty_text 空结果文案、actions 底部按钮。
+// 16. 联网搜索结果（需 ui.modal；旧宿主收不到，因为旧宿主不会派发 online_search / search_action）
+// 字段全部可选：query 回显、items（title 应为最终文件名去扩展名）、state 不透明状态、
+// status/status_level 状态行、empty_text 空结果文案、actions 底部按钮（新列表流程忽略列表行外的动作）。
+// 列表行只渲染 title 与图标：actions 用 role="cache"（双击缓存）与 role="download"（图标/正式下载）。
 {
   "type": "search.results",
   "query": "周杰伦 晴天",
   "items": [
     {
       "id": "song-1",
-      "title": "晴天",
+      "title": "周杰伦 - 晴天",
       "subtitle": "周杰伦 · 叶惠美",
       "badge": "FLAC",
       "actions": [
-        { "id": "preview", "label": "试听", "style": "secondary" },
-        { "id": "download_play", "label": "下载并播放", "style": "primary" }
+        { "id": "cache_track", "label": "缓存并播放", "role": "cache" },
+        { "id": "download_track", "label": "下载", "role": "download", "style": "primary" }
       ]
     }
   ],
@@ -343,11 +362,11 @@
   "status": "共 1 条结果",
   "status_level": "success",
   "empty_text": "没有找到歌曲",
-  "actions": [{ "id": "stop_preview", "label": "停止试听" }]
+  "actions": []
 }
 ```
 
-> 试听会在以下时机自动停止：新的 `player.preview_file`、`player.preview_stop`、`library.import_file`、任何主播放器起播/恢复（切歌、上一首/下一首、外部打开、插件播放指令等）、关闭发起预览的插件弹窗、关闭在线搜索结果面板、搜索词变化、发起新的在线搜索、禁用/卸载/重载该插件、退出应用。试听自然结束或出错只会释放试听引擎，绝不会触发主播放器自动下一首或写盘。
+> 应用内试听（旧弹窗路径仍可使用）会在以下时机自动停止：新的 `player.preview_file`、`player.preview_stop`、`library.import_file`、任何主播放器起播/恢复（切歌、上一首/下一首、外部打开、插件播放指令等）、关闭发起预览的插件弹窗、清空/修改搜索词、发起新的在线搜索、禁用/卸载/重载该插件、退出应用。试听自然结束或出错只会释放试听引擎，绝不会触发主播放器自动下一首或写盘。联网歌曲融入列表的新流程不使用试听：双击联网行缓存后按普通播放起播，点击下载图标直接正式下载且不自动播放。
 
 ---
 
@@ -457,15 +476,16 @@
 - 当 `item.actions` 为空时，保持旧版单按钮行为：点击 `action_label`（缺省为确认文案）按钮回传 `action_id = item.action_id`、`item_id = item.id`。旧插件无需修改。
 - 点击遮罩、右上角叉号或按 `Esc` 会直接关闭弹窗并中止正在运行的子进程。
 
-### 5.1 主界面在线搜索面板（`search.results` 的宿主渲染）
+### 5.1 联网歌曲融入主歌曲列表（`search.results` 的宿主渲染）
 
-宿主不会为在线搜索打开插件弹窗，而是把 `search.results` 渲染为锚定在标题栏搜索框下方的浮层（与本地歌曲列表分离）：
+宿主不会为在线搜索打开插件弹窗，也不再使用搜索框下方浮层；它把 `search.results` 直接追加渲染在主界面歌曲列表末尾（本地过滤结果之后）：
 
-- **触发与请求**：标题栏搜索框回车、搜索框内「在线搜索」按钮、本地无结果空状态的按钮都会立刻显示加载态并派发 `online_search`。请求进行中面板按钮禁用，重复回车会被忽略（避免打断下载/试听）；请求失败/超时或插件成功返回但没有任何 `search.results` 时显示错误提示，可按回车或点击「重试」重新派发。
-- **结果渲染**：`items` 复用弹窗 `list` 渲染（整行不可点击；`item.actions` 非空时按顺序渲染按钮并回传 `item_id=item.id`；为空时回退 `action_label`/`action_id` 单按钮）。没有结果时显示 `empty_text`，缺省用宿主本地化默认文案。`status` + `status_level`（`info`/`success`/`error`）显示在状态行并着色；`actions` 渲染为面板底部按钮（`item_id=null`，常用于「停止试听」）。
-- **状态回传**：每次 `search.results` 都会更新面板的 items / state / actions / status / status_level / empty_text。点击动作时派发 `search_action`，其中 `query` 为当前搜索词、`state` 为最近一次 `search.results` 返回的原始 JSON、`item_id` 为对应结果项 ID 或 `null`；动作请求期间面板保持 busy，响应里的 `search.results` 会刷新面板。
-- **关闭**：点面板外、按 `Esc`（依次为插件弹窗 → 在线面板 → 搜索失焦/清空）、点关闭按钮；搜索词变化、打开插件弹窗、禁用/卸载/重载提供者插件或退出应用也会关闭面板并停止其试听。`library.import_file` 的 `reveal=true && auto_play=true` 成功定位导入时关闭面板并清搜索；`auto_play=false` 的导入由后续 `search.results` 更新并保留面板。
-- **兼容与状态**：面板状态只存在内存，不写入 `state.json`；旧插件/旧宿主/没有提供者时所有在线入口均不出现，原有标题栏插件槽位与弹窗入口保持不变。
+- **触发与请求**：仅当存在已启用、`online_search == true`、`online_library == true` 且有 `command` 的提供者时，标题栏搜索框回车、搜索框内「在线搜索」按钮、本地无结果空状态的按钮才会出现并派发 `online_search`。请求进行中重复回车/触发被忽略；请求失败/超时或插件成功返回但没有任何 `search.results` 时在列表内显示可重试错误状态行（回车或点击「重试」重新派发）。
+- **结果渲染**：联网行与本地歌曲行同为 34px 单行，只显示 `item.title` 与右侧图标，不显示 `subtitle` / `badge` / 动作文字 / 本地行操作。未缓存行常态为网络图标、鼠标悬停该行变为下载图标；加载中/空结果/状态提示/失败以列表内不可交互状态行展示（`empty_text` 缺省用宿主本地化默认文案，`status` + `status_level` 状态行着色）。列表行外 `actions` 在新流程中不渲染。
+- **动作选择**：插件为每个条目提供带 `role` 的动作：`role == "cache"` 用于双击联网行（缓存入库并立即播放），`role == "download"` 用于点击行图标（未缓存时直接正式下载）或已缓存曲目的下载按钮（带 `cache_path` 正式转存）。动作 `id` 由插件自定（如 `cache_track` / `download_track`），宿主按 role 选择并原样回传 `action_id`。某个在线动作进行中禁用/忽略该结果的重复触发并显示加载反馈，失败用 toast 并保留该行。
+- **状态与缓存**：每次 `search.results` 更新 items / state / status / status_level / empty_text；`state` 随缓存入库的 pending 曲目持久化，在之后的正式下载 `search_action` 中原样回传。缓存成功后宿主把缓存文件作为普通本地 Track 入库（标题=文件名去扩展名，可播放/歌单/收藏/历史/队列等），并从联网结果移除 `source_item_id` 对应行；若本地搜索词命中新标题会作为普通本地行出现且不重复。已缓存曲目在曲库行常显下载按钮，插件未安装/未启用时隐藏或禁用但曲目仍可播放；点击后按契约迁移到正式保存目录并清除 pending 标记。
+- **清理**：清空或修改搜索词立即移除未缓存的联网行并取消进行中的在线搜索/联网结果行动作请求，已缓存曲目保留；按 `Esc` 或清空搜索同样清理。打开插件弹窗、进入设置页、禁用/卸载/重载提供者插件或退出应用也会清理联网状态与进行中的在线搜索/联网结果行动作请求。`library.import_file` 的 `reveal=true && auto_play=true`（旧弹窗定位导入）仍会清搜索并收起联网结果。
+- **兼容与状态**：联网结果只存在内存，不写入 `state.json`（pending 元信息除外）；旧插件/旧宿主/没有提供者时搜索框在线入口不出现，原有标题栏插件槽位与弹窗入口保持不变。
 
 ---
 
@@ -610,7 +630,7 @@ fn main() {
 ### 8.1 脱离播放器直接命令行调试（PowerShell）
 
 ```powershell
-$req = '{"api_version":1,"event":"slot_click","payload":{"slot_id":"open_main"},"config":{},"context":{"language":"zh","is_dark":true,"accent_color":"#8b5cf6","is_playing":false,"position_secs":0,"has_lyrics":false,"current_track":{"id":"1122334455667788","title":"歌手 - 歌名","path":"D:\\Music\\歌手 - 歌名.mp3","duration":240},"target_track":null,"watched_folders":[],"lyric_folders":[],"plugin_dir":"."}}'
+$req = '{"api_version":1,"event":"slot_click","payload":{"slot_id":"open_main"},"config":{},"context":{"language":"zh","is_dark":true,"accent_color":"#8b5cf6","is_playing":false,"position_secs":0,"has_lyrics":false,"current_track":{"id":"1122334455667788","title":"歌手 - 歌名","path":"D:\\Music\\歌手 - 歌名.mp3","duration":240},"target_track":null,"watched_folders":[],"lyric_folders":[],"plugin_dir":".","cache_dir":"."}}'
 $req | python .\main.py
 ```
 
@@ -635,5 +655,5 @@ $req | python .\main.py
 3. **静默防重复请求**：对于 `on_track_change` 自动下载歌词，建议在插件目录内记录短期失败缓存（如某 `track_id` 24 小时内未匹配到歌词则直接返回空 `effects`），避免纯音乐反复切回时重复联网。
 4. **文件名即标题**：FlashMusic 的 `current_track.title` 恒等于音频文件名去扩展名（不含 ID3 歌手/专辑字段），解析歌名与歌手时请兼容 `歌手 - 歌名`、`歌名 - 歌手`、`歌名` 及 `[FLAC]` / `(Live)` 等常见后缀。
 5. **严禁污染 `stdout`**：第三方库或运行时若向 `stdout` 打印非 JSON 内容会被忽略，但若输出过大可能触发 `4 MB` 上限拦截；调试日志一律输出到 `stderr` 或文件。
-6. **试听与主播放器隔离**：`player.preview_file` 只试听、不入库不落盘，且试听期间主播放器会被暂停；插件弹窗关闭、在线面板关闭、搜索词变化、发起新搜索、插件被禁用/卸载/重载时宿主都会停止该插件的试听，请勿依赖试听状态跨弹窗/面板生命周期持久存在。试听定位/下载后自动播放请使用 `library.import_file` 的 `reveal=true` + `auto_play=true`。
-7. **在线搜索响应务必返回 `search.results`**：`online_search` 响应成功但没有任何 `search.results` 时，宿主会视为插件无响应并显示可重试错误（`search_action` 响应则只恢复就绪并保留已有结果）。网络请求请在 `timeout_ms` 内完成；失败时返回 `ok:false` 与人类可读的 `error`，宿主会显示失败态并允许回车/按钮重试。`search.results` 需要 `ui.modal` 权限。
+6. **试听与主播放器隔离（仅旧弹窗路径）**：`player.preview_file` 只试听、不入库不落盘，且试听期间主播放器会被暂停；插件弹窗关闭、清空/修改搜索词、发起新搜索、插件被禁用/卸载/重载时宿主都会停止该插件的试听，请勿依赖试听状态跨弹窗生命周期持久存在。联网歌曲融入列表的新流程不使用试听：双击联网行缓存后按普通播放起播；定位/下载后自动播放使用 `library.import_file` 的 `reveal=true` + `auto_play=true`（旧弹窗定位）或缓存流程的 `pending_download=true` + `auto_play=true`。
+7. **联网搜索响应与动作约定**：`online_search` 响应成功但没有任何 `search.results` 时，宿主会视为插件无响应并显示可重试错误；`search_action` 响应则恢复就绪并保留已有结果。网络请求请在 `timeout_ms` 内完成；失败时返回 `ok:false` 与人类可读的 `error`，宿主会 toast 并保留行/允许回车重试。`search.results` 需要 `ui.modal` 权限。联网列表流程请为条目提供 `role="cache"`（双击缓存到 `context.cache_dir`，成功后发 `library.import_file` 带 `pending_download:true` + `source_item_id`，并由 `auto_play:true` 驱动宿主播放）与 `role="download"`（直接正式下载，或带 `cache_path` 时转存缓存并回传 `replaces_path`）；下载流程一律 `auto_play:false` / `reveal:false`。宿主成功导入后不再额外追加成功 toast，请由插件用 `ui.toast` 提示成功；失败时返回 `ok:false` 即可。插件未返回对应 role 时宿主忽略该交互。

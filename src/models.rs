@@ -157,6 +157,30 @@ pub struct PluginsState {
     pub configs: HashMap<String, HashMap<String, String>>,
 }
 
+/// 联网缓存但尚未正式下载的曲目元信息（用于后续正式下载时回传 `search_action` 并迁移曲目路径）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingDownload {
+    /// 产生该缓存曲目的插件 ID
+    #[serde(default)]
+    pub plugin_id: String,
+    /// 插件搜索结果条目 ID
+    #[serde(default)]
+    pub item_id: String,
+    /// 触发缓存时的搜索词
+    #[serde(default)]
+    pub query: String,
+    /// 插件最近一次 `search.results` 返回的不透明 state，原样回传
+    #[serde(default)]
+    pub state: serde_json::Value,
+    /// 该条目的 role=download 动作 ID
+    #[serde(default)]
+    pub download_action_id: String,
+    /// 缓存文件绝对路径
+    #[serde(default)]
+    pub cache_path: String,
+}
+
 /// 应用完整持久化状态（保存在 %APPDATA%\xyz.byqy.flashmusic\state.json）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -208,6 +232,9 @@ pub struct PersistedState {
     pub window: WindowState,
     #[serde(default)]
     pub plugins: PluginsState,
+    /// 联网缓存曲目待正式下载映射：曲目 ID -> pending 元信息（旧 state 缺省为空）
+    #[serde(default)]
+    pub pending_downloads: HashMap<String, PendingDownload>,
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
 }
@@ -240,6 +267,7 @@ impl Default for PersistedState {
             desktop_lyrics_position: None,
             window: WindowState::default(),
             plugins: PluginsState::default(),
+            pending_downloads: HashMap::new(),
             auto_check_updates: default_auto_check_updates(),
         }
     }

@@ -61,7 +61,7 @@
 
 以下每一条均来自原项目真实回归测试，编码时必须逐条遵守：
 
-1. **只用文件名做标题**：`Track.title` 恒等于文件名去掉最后一个扩展名；不存也不展示歌手/专辑/封面。`Track.id` 为路径字符串的 **64 位 FNV-1a 十六进制（16 字符小写）哈希**。
+1. **只用文件名做标题**：`Track.title` 恒等于文件名去掉最后一个扩展名；不存也不展示歌手/专辑/封面。`Track.id` 为路径字符串的 **64 位 FNV-1a 十六进制（16 字符小写）哈希**。通过 `library.import_file` 缓存入库的联网曲目同样是普通 `Track`（缓存文件由宿主管理于 `%LOCALAPPDATA%\xyz.byqy.flashmusic\online_cache\<plugin_id>`，标题=缓存文件名去扩展名）；pending 下载映射持久化在 `PersistedState.pending_downloads`（`serde(default)`，version 仍为 1），曲库清理/删除/重命名/迁移路径时同步维护。
 2. **固定编译期默认紫系统图标**：`assets/icons/icon.ico` 与 `assets/icons/32x32.png`（音符已 `dx=26` 居中）是唯一权威图标资源。所有系统级图标（exe、任务栏、窗口标题栏、Alt-Tab、托盘、安装包、快捷方式）固定使用默认紫资源，**严禁在运行时合成图标或调用窗口 `set_icon` 跟随主题色**；自定义主题色只改变软件界面与任务栏缩略图三键图标色。
 3. **叉 / 勾 / 心形 / 动态音柱全局唯一定义**：
    - 叉与勾全项目只用 `ActionIcon`（24×24 视口，`stroke-width: 1.8`，叉 `M6 6l12 12M18 6L6 18`，勾 `M5 13l4 4L19 7`），严禁写字面量字符 `"✓"` / `"✕"`（标题栏右上角 12×12 系统窗口关闭按钮是唯一例外）。
@@ -73,6 +73,7 @@
    - `view_tracks = tracks_for_view(active_playlist_id)` **只管列表显示与搜索过滤**；
    - `queue_tracks = tracks_for_view(playing_from_playlist_id)` **只管上一首 / 下一首 / 播完自动切歌 / 随机历史**。
    - 单击侧栏项只改 `active_playlist_id`（保留当前 `search_query` 继续过滤！），**绝不改变 `playing_from_playlist_id`**；双击侧栏项（`play_view`）、双击歌曲行、无当前曲点播放键、外部打开文件，这四类**显式起播**才重设 `playing_from_playlist_id` 并清空未生效的 `next_up`。
+   - 主界面联网搜索结果行（未缓存）只是列表中的临时行，**不进入本地播放队列**（方案 2）；只有双击缓存入库后的曲目才作为普通 `Track` 参与上一首/下一首/随机等。缓存后的自动播放若当前浏览视图不含新曲，则以「全部歌曲」为播放来源并清空 `next_up`，不得改变当前浏览视图或清空搜索。
 5. **「添加到下一曲」是延迟覆盖且绝不重排列表**：
    - 点击歌曲行「添加到下一曲」只登记 `next_up_id = Some(id)` 与 `next_up_view_id = active_playlist_id`，同时播放 300ms 按钮回弹 + 光环扩散 + 对勾上浮动画；**点击瞬间不改队列、不改来源、不改任何列表顺序、不落盘**。
    - 当 `next()` 触发时，`next_up_id` 优先于一切播放模式（含单曲循环与随机）：直接按 `id` 播放，把 `playing_from_playlist_id` 切到登记视图（`active_playlist_id` 浏览界面不动！），清空登记；**全程不移动 `tracks` / `track_ids` / `favorite_track_ids` 里的元素顺序**，播完后按该曲在队列中的原位置继续下一首。执行 `prev()` 或任何显式起播都清空未生效的 `next_up`。

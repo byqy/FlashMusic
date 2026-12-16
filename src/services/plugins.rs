@@ -354,6 +354,9 @@ pub struct ModalButton {
     pub style: Option<String>,
     #[serde(default)]
     pub disabled: bool,
+    /// 可选语义角色：在线搜索结果行用 `cache` / `download` 区分双击缓存与图标下载
+    #[serde(default)]
+    pub role: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -373,6 +376,21 @@ pub struct ListItemSchema {
     /// 行右侧多动作按钮（按顺序渲染；非空时忽略旧的单按钮 `action_label` / `action_id` 路径）
     #[serde(default)]
     pub actions: Vec<ModalButton>,
+}
+
+impl ListItemSchema {
+    /// 按语义 role 查找动作 ID（只认第一个匹配项；未声明时返回 None）
+    pub fn action_id_for_role(&self, role: &str) -> Option<&str> {
+        self.actions
+            .iter()
+            .find(|a| {
+                a.role
+                    .as_deref()
+                    .map(|r| r.eq_ignore_ascii_case(role))
+                    .unwrap_or(false)
+            })
+            .map(|a| a.id.as_str())
+    }
 }
 
 /// 宿主通用原生弹窗渲染器支持的 10 种业务无关 UI 积木
@@ -521,6 +539,15 @@ pub enum HostEffect {
         /// 显式请求「展示刚导入的歌」：仅当 `reveal && auto_play` 时切回全部歌曲并定位滚动
         #[serde(default)]
         reveal: bool,
+        /// 声明本次导入的是插件缓存目录内的待正式下载曲目
+        #[serde(default)]
+        pending_download: bool,
+        /// 对应在线搜索结果条目 ID（用于成功后移除对应联网行）
+        #[serde(default)]
+        source_item_id: Option<String>,
+        /// 已缓存曲目正式下载时指向原缓存文件路径（宿主据此迁移曲目记录）
+        #[serde(default)]
+        replaces_path: Option<String>,
     },
     #[serde(rename = "lyrics.save")]
     LyricsSave {
@@ -616,6 +643,8 @@ pub struct PluginHostContext {
     pub watched_folders: Vec<String>,
     pub lyric_folders: Vec<String>,
     pub plugin_dir: String,
+    /// 宿主为该插件管理的持久缓存目录（绝对路径）
+    pub cache_dir: String,
 }
 
 /// 宿主发往插件 stdin 的统一 JSON 请求信封
@@ -697,6 +726,9 @@ pub struct PluginManifest {
     /// 声明自己是在线搜索提供者；仅在插件已启用且存在可执行命令时生效
     #[serde(default)]
     pub online_search: bool,
+    /// 声明搜索结果可直接融入主歌曲列表（缓存入库/正式下载）；缺省 false 保持旧宿主/旧插件行为
+    #[serde(default)]
+    pub online_library: bool,
 }
 
 /// 已扫描加载的本地插件包
@@ -763,6 +795,10 @@ impl PluginPack {
     ) -> Vec<PathBuf> {
         let mut roots = Vec::new();
         roots.push(self.dir.clone());
+        // 宿主为该插件管理的持久缓存目录（缓存入库与正式下载迁移均在此目录读写）
+        if let Ok(cache_dir) = plugin_cache_dir(&self.id) {
+            roots.push(cache_dir);
+        }
         for field in &self.manifest.settings {
             if field.field_type == "dir" {
                 if let Some(val) = config.get(&field.key) {
@@ -806,6 +842,42 @@ pub fn plugins_dir() -> Result<PathBuf, String> {
 pub fn ensure_plugins_dir() -> Result<PathBuf, String> {
     let dir = plugins_dir()?;
     fs::create_dir_all(&dir).map_err(|e| format!("创建插件目录失败: {e}"))?;
+    Ok(dir)
+}
+
+/// 联网缓存根目录（%LOCALAPPDATA%\xyz.byqy.flashmusic\online_cache）
+pub fn online_cache_root() -> Result<PathBuf, String> {
+    let local = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "无法获取 LOCALAPPDATA 环境变量".to_string())?;
+    Ok(PathBuf::from(local)
+        .join("xyz.byqy.flashmusic")
+        .join("online_cache"))
+}
+
+/// 指定插件的独立持久缓存目录（不随插件卸载删除，避免用户缓存曲目丢失）
+pub fn plugin_cache_dir(plugin_id: &str) -> Result<PathBuf, String> {
+    let local = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "无法获取 LOCALAPPDATA 环境变量".to_string())?;
+    plugin_cache_dir_in(Path::new(&local), plugin_id)
+}
+
+/// 在指定本地应用数据根目录下构造插件缓存目录（便于单测与路径逻辑复用）
+fn plugin_cache_dir_in(local_app_data: &Path, plugin_id: &str) -> Result<PathBuf, String> {
+    if !is_valid_plugin_id(plugin_id) {
+        return Err("非法的插件 ID".to_string());
+    }
+    Ok(local_app_data
+        .join("xyz.byqy.flashmusic")
+        .join("online_cache")
+        .join(plugin_id))
+}
+
+/// 确保指定插件的缓存目录存在并返回路径
+pub fn ensure_plugin_cache_dir(plugin_id: &str) -> Result<PathBuf, String> {
+    let dir = plugin_cache_dir(plugin_id)?;
+    fs::create_dir_all(&dir).map_err(|e| format!("创建插件缓存目录失败: {e}"))?;
     Ok(dir)
 }
 
@@ -872,7 +944,10 @@ pub fn select_online_search_provider<'a>(
     enabled_ids: &[String],
 ) -> Option<&'a PluginPack> {
     packs.iter().find(|p| {
-        p.manifest.online_search && p.has_command() && enabled_ids.iter().any(|id| id == &p.id)
+        p.manifest.online_search
+            && p.manifest.online_library
+            && p.has_command()
+            && enabled_ids.iter().any(|id| id == &p.id)
     })
 }
 
@@ -957,6 +1032,26 @@ pub fn validate_import_audio_path(
         return Err(format!("不支持的音频格式: .{ext}"));
     }
     Ok(canon_file)
+}
+
+/// 校验 `pending_download` 的缓存文件必须位于该插件的宿主缓存目录内
+pub fn validate_pending_download_path(canon_file: &Path, plugin_id: &str) -> Result<(), String> {
+    let dir = ensure_plugin_cache_dir(plugin_id)?;
+    validate_pending_download_path_in_cache(canon_file, &dir)
+}
+
+/// 校验已 canonicalize 的缓存文件路径位于给定缓存目录内
+pub fn validate_pending_download_path_in_cache(
+    canon_file: &Path,
+    cache_dir: &Path,
+) -> Result<(), String> {
+    let canon_dir =
+        fs::canonicalize(cache_dir).map_err(|e| format!("无法校验插件缓存目录: {e}"))?;
+    if canon_file.starts_with(&canon_dir) {
+        Ok(())
+    } else {
+        Err("安全拦截：待缓存入库的音频路径必须位于插件缓存目录内".to_string())
+    }
 }
 
 /// 校验插件提交的歌词文本大小与基本合法性
@@ -1675,6 +1770,7 @@ mod tests {
                 settings: Vec::new(),
                 appearance: None,
                 online_search: false,
+                online_library: false,
             },
         };
 
@@ -1690,6 +1786,9 @@ mod tests {
                 file_path: "a.mp3".to_string(),
                 auto_play: false,
                 reveal: false,
+                pending_download: false,
+                source_item_id: None,
+                replaces_path: None,
             })
             .unwrap_err();
         assert!(err.contains("library.import"));
@@ -1748,6 +1847,9 @@ mod tests {
                 file_path: "D:\\M\\a.mp3".to_string(),
                 auto_play: true,
                 reveal: false,
+                pending_download: false,
+                source_item_id: None,
+                replaces_path: None,
             }]
         );
 
@@ -1763,6 +1865,9 @@ mod tests {
                     file_path: "D:\\M\\a.mp3".to_string(),
                     auto_play: true,
                     reveal: true,
+                    pending_download: false,
+                    source_item_id: None,
+                    replaces_path: None,
                 },
                 HostEffect::PlayerPreviewFile {
                     file_path: "D:\\M\\a.mp3".to_string(),
@@ -1845,6 +1950,7 @@ mod tests {
                 }],
                 appearance: None,
                 online_search: false,
+                online_library: false,
             },
         };
         let mut config = HashMap::new();
@@ -2173,7 +2279,7 @@ mod tests {
 
     #[test]
     fn online_search_provider_selection_uses_scan_order_and_enabled_state() {
-        let pack = |id: &str, online: bool, command: bool| PluginPack {
+        let pack = |id: &str, online_library: bool, command: bool| PluginPack {
             id: id.to_string(),
             dir: PathBuf::from("."),
             manifest: PluginManifest {
@@ -2194,7 +2300,8 @@ mod tests {
                 hooks: Vec::new(),
                 settings: Vec::new(),
                 appearance: None,
-                online_search: online,
+                online_search: true,
+                online_library,
             },
         };
         // 扫描结果按 ID 升序：a-online 在前，b-online 在后
@@ -2203,14 +2310,14 @@ mod tests {
             pack("b-online", true, true),
             pack("c-disabled", true, true),
             pack("d-declarative", true, false),
-            pack("e-plain", false, true),
+            pack("e-legacy", false, true),
         ];
         let enabled = vec![
             "b-online".to_string(),
             "c-disabled".to_string(),
             "a-online".to_string(),
             "d-declarative".to_string(),
-            "e-plain".to_string(),
+            "e-legacy".to_string(),
         ];
         // 按扫描顺序（而非启用顺序）取第一个可用提供者
         assert_eq!(
@@ -2227,9 +2334,9 @@ mod tests {
             select_online_search_provider(&packs, &enabled_without_a).map(|p| p.id.as_str()),
             Some("b-online")
         );
-        // 所有在线插件都不可用（禁用/无命令/未声明）时没有提供者
-        let only_plain = vec!["e-plain".to_string()];
-        assert!(select_online_search_provider(&packs, &only_plain).is_none());
+        // 旧插件（无 online_library）不再提供搜索框在线入口
+        let only_legacy = vec!["e-legacy".to_string()];
+        assert!(select_online_search_provider(&packs, &only_legacy).is_none());
         // 声明了 online_search 但没有可执行命令的声明式插件不能作为提供者
         let only_declarative = vec!["d-declarative".to_string()];
         assert!(select_online_search_provider(&packs, &only_declarative).is_none());
@@ -2237,5 +2344,117 @@ mod tests {
         let only_disabled = Vec::new();
         assert!(select_online_search_provider(&packs, &only_disabled).is_none());
         assert!(select_online_search_provider(&packs, &[]).is_none());
+    }
+
+    #[test]
+    fn manifest_online_library_and_roles_parse_and_legacy_defaults_are_safe() {
+        // 缺少 online_library 的旧清单默认为 false
+        let legacy = manifest_from_json(
+            r#"{"api_version":1,"id":"legacy","name":"旧插件","command":["tool.exe"],"online_search":true}"#,
+        );
+        assert!(!legacy.online_library);
+        assert!(legacy.online_search);
+
+        let provider = manifest_from_json(
+            r#"{"api_version":1,"id":"provider","name":"在线列表插件","permissions":["ui.modal"],"command":["tool.exe"],"online_search":true,"online_library":true}"#,
+        );
+        assert!(provider.online_library);
+
+        // role 缺省为 None；cache/download 按 role 选择动作 ID
+        let item: ListItemSchema = serde_json::from_str(
+            r#"{
+                "id": "song-1",
+                "title": "歌手 - 歌名",
+                "actions": [
+                    { "id": "cache_track", "label": "缓存", "role": "cache" },
+                    { "id": "download_track", "label": "下载", "role": "download", "style": "primary" },
+                    { "id": "other", "label": "其他" }
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(item.action_id_for_role("cache"), Some("cache_track"));
+        assert_eq!(item.action_id_for_role("download"), Some("download_track"));
+        assert_eq!(item.action_id_for_role("preview"), None);
+        assert_eq!(item.actions[2].role, None);
+        assert_eq!(item.actions[2].id, "other");
+    }
+
+    #[test]
+    fn import_file_new_optional_fields_parse_with_safe_defaults() {
+        // 旧格式（无新字段）全部默认
+        let legacy = parse_final_ndjson_effects(
+            r#"{"ok":true,"effects":[{"type":"library.import_file","file_path":"D:\\M\\a.mp3","auto_play":true,"reveal":false}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy[0],
+            HostEffect::LibraryImportFile {
+                file_path: "D:\\M\\a.mp3".to_string(),
+                auto_play: true,
+                reveal: false,
+                pending_download: false,
+                source_item_id: None,
+                replaces_path: None,
+            }
+        );
+
+        // 缓存入库与正式下载迁移的新字段
+        let effects = parse_final_ndjson_effects(
+            r#"{"ok":true,"effects":[{"type":"library.import_file","file_path":"C:\\cache\\a.mp3","auto_play":true,"reveal":false,"pending_download":true,"source_item_id":"song-1"},{"type":"library.import_file","file_path":"D:\\M\\a.mp3","auto_play":false,"reveal":false,"source_item_id":"song-1","replaces_path":"C:\\cache\\a.mp3"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            effects[0],
+            HostEffect::LibraryImportFile {
+                file_path: "C:\\cache\\a.mp3".to_string(),
+                auto_play: true,
+                reveal: false,
+                pending_download: true,
+                source_item_id: Some("song-1".to_string()),
+                replaces_path: None,
+            }
+        );
+        assert_eq!(
+            effects[1],
+            HostEffect::LibraryImportFile {
+                file_path: "D:\\M\\a.mp3".to_string(),
+                auto_play: false,
+                reveal: false,
+                pending_download: false,
+                source_item_id: Some("song-1".to_string()),
+                replaces_path: Some("C:\\cache\\a.mp3".to_string()),
+            }
+        );
+        // 权限仍为 library.import
+        assert_eq!(effects[0].required_permission(), Permission::LibraryImport);
+        assert_eq!(effects[1].required_permission(), Permission::LibraryImport);
+    }
+
+    #[test]
+    fn pending_download_path_must_stay_inside_plugin_cache_dir() {
+        let root = unique_temp_dir("fm-plugin-pending");
+        let plugin_id = "pending-test";
+        // 缓存目录位于宿主管控目录下（测试用临时根目录替代 LOCALAPPDATA，避免写入用户数据目录）
+        let cache_dir = plugin_cache_dir_in(&root, plugin_id).unwrap();
+        assert_eq!(
+            cache_dir,
+            root.join("xyz.byqy.flashmusic")
+                .join("online_cache")
+                .join(plugin_id)
+        );
+        fs::create_dir_all(&cache_dir).unwrap();
+        let inside = cache_dir.join("inside.mp3");
+        let outside = root.join("outside.mp3");
+        fs::write(&inside, [0u8; 16]).unwrap();
+        fs::write(&outside, [0u8; 16]).unwrap();
+        let canon_inside = fs::canonicalize(&inside).unwrap();
+        let canon_outside = fs::canonicalize(&outside).unwrap();
+        assert!(validate_pending_download_path_in_cache(&canon_inside, &cache_dir).is_ok());
+        let err = validate_pending_download_path_in_cache(&canon_outside, &cache_dir).unwrap_err();
+        assert!(err.contains("缓存目录"));
+        // 非法插件 ID 不得拼出越界缓存目录
+        assert!(plugin_cache_dir_in(&root, "../escape").is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 }

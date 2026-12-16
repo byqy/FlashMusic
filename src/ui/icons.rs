@@ -43,11 +43,12 @@ pub enum IconKind {
     Plus,
     Plug,
     Download,
+    Globe,
     Sparkles,
 }
 
 impl IconKind {
-    const COUNT: usize = 36;
+    const COUNT: usize = 37;
 
     /// 将插件槽位声明的可选 `icon` 名称安全映射到内置矢量图标白名单（未知/缺省回退 `Plug`）
     pub fn from_slot_name(name: Option<&str>) -> Self {
@@ -177,6 +178,9 @@ impl IconKind {
             IconKind::Download => {
                 r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 20h16"/></svg>"##
             }
+            IconKind::Globe => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3c2.8 2.6 4.2 5.6 4.2 9s-1.4 6.4-4.2 9c-2.8-2.6-4.2-5.6-4.2-9S9.2 5.6 12 3z"/></svg>"##
+            }
             IconKind::Sparkles => {
                 r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z"/></svg>"##
             }
@@ -244,6 +248,7 @@ mod tests {
             IconKind::Plus,
             IconKind::Plug,
             IconKind::Download,
+            IconKind::Globe,
             IconKind::Sparkles,
         ];
         assert_eq!(all.len(), IconKind::COUNT);

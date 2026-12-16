@@ -14,9 +14,9 @@ use iced::{
 use crate::i18n::{resolve_language, texts};
 use crate::services::plugins::{
     self, parse_hex_rgba, resolve_plugin_config, validate_import_audio_path,
-    validate_lyric_content, AppearanceBackground, AppearancePatch, HostEffect, PluginHook,
-    PluginHostContext, PluginModalSchema, PluginPack, PluginRequest, PluginTrackContext, SlotMount,
-    UiNode, PLUGIN_API_VERSION,
+    validate_lyric_content, validate_pending_download_path, AppearanceBackground, AppearancePatch,
+    HostEffect, PluginHook, PluginHostContext, PluginModalSchema, PluginPack, PluginRequest,
+    PluginTrackContext, SlotMount, UiNode, PLUGIN_API_VERSION,
 };
 use crate::services::scanner;
 use crate::storage;
@@ -122,6 +122,34 @@ impl OnlineSearchRuntime {
         self.phase = OnlineSearchPhase::Ready;
     }
 
+    /// 当前结果中按条目 ID 查找动作 ID（按 role 语义选择）
+    pub fn action_id_for_item_role(&self, item_id: &str, role: &str) -> Option<String> {
+        self.items
+            .iter()
+            .find(|item| item.id == item_id)
+            .and_then(|item| item.action_id_for_role(role))
+            .map(str::to_string)
+    }
+
+    /// 从一个条目查找其 role=download 的正式下载动作 ID（用于缓存成功后保存 pending 元信息）
+    pub fn download_action_id_for_item(&self, item_id: &str) -> Option<String> {
+        self.action_id_for_item_role(item_id, "download")
+    }
+
+    /// 移除指定搜索结果条目；返回是否真的移除了条目
+    pub fn remove_item(&mut self, item_id: &str) -> bool {
+        let before = self.items.len();
+        self.items.retain(|item| item.id != item_id);
+        self.items.len() != before
+    }
+
+    /// 动作请求结束后恢复就绪态（保留已有结果）
+    pub fn end_action(&mut self) {
+        if matches!(self.phase, OnlineSearchPhase::ActionBusy) {
+            self.phase = OnlineSearchPhase::Ready;
+        }
+    }
+
     /// 请求失败（进程错误/超时/插件返回 ok=false）
     pub fn fail(&mut self, error: String) {
         self.phase = OnlineSearchPhase::Error(error);
@@ -136,6 +164,62 @@ impl OnlineSearchRuntime {
             OnlineSearchPhase::Ready
         };
     }
+}
+
+/// 当前 `search_action` 请求的业务类别
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchActionKind {
+    /// 双击联网行：下载到缓存并入库播放
+    Cache,
+    /// 点击联网行下载图标：直接下载到正式目录
+    DirectDownload,
+    /// 点击已缓存曲目的下载按钮：缓存文件转入正式目录并迁移曲目记录
+    PendingDownload,
+}
+
+/// 正在等待响应的 `search_action` 上下文，用于把响应中的 `library.import_file`
+/// 新字段与发起动作时的搜索词/不透明 state/动作 ID 关联起来
+#[derive(Debug, Clone)]
+pub struct SearchActionContext {
+    pub plugin_id: String,
+    pub action_id: String,
+    pub item_id: Option<String>,
+    pub query: String,
+    pub state: serde_json::Value,
+    pub kind: SearchActionKind,
+    /// 缓存动作对应条目的 role=download 动作 ID（正式下载时回传）
+    pub download_action_id: Option<String>,
+    /// 正式下载时回传的缓存文件绝对路径
+    pub cache_path: Option<String>,
+    /// 正式下载对应的本地曲目 ID（用于忙态标记与输入校验）
+    pub track_id: Option<String>,
+}
+
+/// 已缓存曲目正式下载前释放音频占用时记录的原播放态（迁移完成/失败后恢复）
+#[derive(Debug, Clone)]
+pub struct PendingReplaceResume {
+    pub cache_path: String,
+    pub position: f64,
+    pub was_playing: bool,
+}
+
+/// `apply_host_effects` 的附加执行结果（供 `search_action` 完成处理与 UI 反馈使用）
+#[derive(Debug, Default)]
+pub struct HostEffectsOutcome {
+    /// 成功导入后应从联网结果移除的条目 ID
+    pub source_item_removed: Option<String>,
+    /// 成功导入/迁移后的本地曲目 ID
+    pub imported_track_id: Option<String>,
+    /// 成功导入/迁移后的曲目标题
+    pub imported_title: Option<String>,
+    /// 是否本次处理了 `replaces_path` 迁移
+    pub pending_replaced: bool,
+    /// 是否本次新建了 pending 缓存曲目
+    pub pending_created: bool,
+    /// 本次处理中出现的宿主侧导入错误（最终以 error toast 覆盖插件成功提示）
+    pub import_error: Option<String>,
+    /// 本批 effects 是否已显示过插件 toast
+    pub toast_shown: bool,
 }
 
 /// 搜索词相对面板记录的 query 是否已变化（输入/清空/IME 上屏后需关闭面板并取消请求）
@@ -437,19 +521,61 @@ impl App {
             watched_folders: self.state.watched_folders.clone(),
             lyric_folders: self.state.lyric_folders.clone(),
             plugin_dir: plugin.dir.to_string_lossy().to_string(),
+            cache_dir: plugins::ensure_plugin_cache_dir(&plugin.id)
+                .or_else(|_| plugins::plugin_cache_dir(&plugin.id))
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default(),
         }
     }
 
     /// 取消当前进行中的前台插件子进程并使其会话令牌失效
     pub(super) fn cancel_active_plugin_request(&mut self) {
+        let had_active = self.active_plugin_request_id.take().is_some();
         if let Some(handle) = self.active_plugin_abort.take() {
             handle.abort();
         }
-        self.active_plugin_request_id = None;
         if let Some(ref mut modal) = self.plugin_modal {
             modal.busy = false;
             modal.progress = None;
             modal.progress_msg = None;
+        }
+        self.search_action_in_flight = None;
+        self.pending_download_busy = None;
+        if had_active {
+            self.restore_pending_replace_resume();
+        }
+    }
+
+    /// 恢复因正式下载前释放文件占用而暂停的原缓存曲目播放
+    pub(super) fn restore_pending_replace_resume(&mut self) {
+        let Some(resume) = self.pending_replace_resume.take() else {
+            return;
+        };
+        // 仅在当前曲目仍是该缓存曲且音频引擎未被用户其他操作重新占用时恢复
+        let current_is_cache = self
+            .state
+            .current_track()
+            .is_some_and(|t| t.path.eq_ignore_ascii_case(&resume.cache_path));
+        if !current_is_cache || self.audio.has_active_track() {
+            return;
+        }
+        self.state.position = resume.position.max(0.0);
+        self.state.is_playing = false;
+        self.state.needs_resume = true;
+        if !resume.was_playing {
+            return;
+        }
+        match self
+            .audio
+            .load_and_play(&resume.cache_path, self.state.position, self.state.volume)
+        {
+            Ok(_) => {
+                self.state.is_playing = true;
+                self.state.needs_resume = false;
+            }
+            Err(err) => {
+                self.show_toast(format!("恢复播放失败: {err}"), "error");
+            }
         }
     }
 
@@ -541,20 +667,42 @@ impl App {
         plugins::select_online_search_provider(&self.plugin_packs, &self.state.plugins.enabled_ids)
     }
 
+    /// 当前已启用且可执行的指定插件包
+    pub(super) fn runnable_plugin_pack(&self, plugin_id: &str) -> Option<&PluginPack> {
+        if !self
+            .state
+            .plugins
+            .enabled_ids
+            .iter()
+            .any(|id| id == plugin_id)
+        {
+            return None;
+        }
+        self.plugin_packs
+            .iter()
+            .find(|p| p.id == plugin_id && p.has_command())
+    }
+
     /// 关闭在线搜索面板：停止该提供者的应用内试听，并取消进行中的搜索/动作请求。
     /// 面板仅在内存中，不涉及 state.json。
     pub(super) fn close_online_search(&mut self) {
+        let was_busy = self.online_search.as_ref().is_some_and(|p| p.is_busy());
         if let Some(panel) = self.online_search.take() {
             self.stop_preview_for_plugin(&panel.plugin_id);
-            if panel.is_busy() {
-                self.cancel_active_plugin_request();
-            }
+        }
+        self.hovered_online_item = None;
+        self.last_online_click = None;
+        if was_busy {
+            self.cancel_active_plugin_request();
         }
     }
 
     /// 触发一次在线搜索：立刻进入加载态并派发 `online_search`（无 provider/空词/弹窗打开/请求进行中时忽略）
     pub(super) fn trigger_online_search(&mut self) {
         if self.plugin_modal.is_some() {
+            return;
+        }
+        if self.search_action_in_flight.is_some() {
             return;
         }
         if self.online_search.as_ref().is_some_and(|p| p.is_busy()) {
@@ -569,6 +717,9 @@ impl App {
         }
         // 新搜索开始前停止当前应用内试听
         self.stop_preview_audio();
+        self.hovered_online_item = None;
+        self.last_online_click = None;
+        self.search_action_in_flight = None;
         self.online_search = Some(OnlineSearchRuntime::new(plugin_id.clone(), query.clone()));
         self.dispatch_plugin_interactive(
             &plugin_id,
@@ -578,21 +729,58 @@ impl App {
         );
     }
 
-    /// 点击在线结果行/底部动作：进入动作等待态并派发 `search_action`
-    pub(super) fn dispatch_online_search_action(
-        &mut self,
-        action_id: String,
-        item_id: Option<String>,
-    ) {
-        let Some(panel) = self.online_search.as_mut() else {
-            return;
+    /// 派发联网结果行的 role 动作（`cache`：双击缓存入库；`download`：点击图标直接正式下载）
+    pub(super) fn dispatch_online_row_action(&mut self, item_id: &str, role: &str) -> bool {
+        if self.search_action_in_flight.is_some()
+            || self.pending_download_busy.is_some()
+            || self.plugin_modal.is_some()
+        {
+            return false;
+        }
+        let kind = match role.to_ascii_lowercase().as_str() {
+            "cache" => SearchActionKind::Cache,
+            "download" => SearchActionKind::DirectDownload,
+            _ => return false,
         };
-        if !panel.begin_action() {
-            return;
+        let Some(panel) = self.online_search.as_ref() else {
+            return false;
+        };
+        if panel.is_busy() {
+            return false;
         }
         let plugin_id = panel.plugin_id.clone();
+        if self.runnable_plugin_pack(&plugin_id).is_none() {
+            return false;
+        }
+        let Some(action_id) = panel.action_id_for_item_role(item_id, &role.to_ascii_lowercase())
+        else {
+            self.show_toast("插件未提供该操作".to_string(), "error");
+            return false;
+        };
         let query = panel.query.clone();
         let state = panel.state.clone();
+        let download_action_id = if kind == SearchActionKind::Cache {
+            panel.download_action_id_for_item(item_id)
+        } else {
+            Some(action_id.clone())
+        };
+        let Some(panel) = self.online_search.as_mut() else {
+            return false;
+        };
+        if !panel.begin_action() {
+            return false;
+        }
+        let ctx = SearchActionContext {
+            plugin_id: plugin_id.clone(),
+            action_id: action_id.clone(),
+            item_id: Some(item_id.to_string()),
+            query: query.clone(),
+            state: state.clone(),
+            kind,
+            download_action_id,
+            cache_path: None,
+            track_id: None,
+        };
         let payload = serde_json::json!({
             "action_id": action_id,
             "item_id": item_id,
@@ -600,6 +788,84 @@ impl App {
             "state": state,
         });
         self.dispatch_plugin_interactive(&plugin_id, "search_action", payload, None);
+        if self.active_plugin_request_id.is_none() {
+            if let Some(panel) = self.online_search.as_mut() {
+                panel.end_action();
+            }
+            return false;
+        }
+        self.search_action_in_flight = Some(ctx);
+        true
+    }
+
+    /// 派发已缓存曲目（pending）的正式下载：回传 role=download 动作与 cache_path
+    pub(super) fn dispatch_pending_download_action(&mut self, track_id: &str) -> bool {
+        if self.plugin_modal.is_some()
+            || self.active_plugin_request_id.is_some()
+            || self.search_action_in_flight.is_some()
+        {
+            return false;
+        }
+        let Some(meta) = self.state.pending_downloads.get(track_id).cloned() else {
+            return false;
+        };
+        let Some(track) = self.state.tracks.iter().find(|t| t.id == track_id).cloned() else {
+            return false;
+        };
+        if meta.download_action_id.trim().is_empty() || meta.item_id.trim().is_empty() {
+            return false;
+        }
+        if self.runnable_plugin_pack(&meta.plugin_id).is_none() {
+            return false;
+        }
+        let cache_path = track.path.clone();
+        // 若正在占用缓存文件（播放中或已加载暂停），先释放文件占用并在失败时恢复原播放
+        let current_is_cache = self
+            .state
+            .current_track()
+            .is_some_and(|t| t.path.eq_ignore_ascii_case(&cache_path));
+        if current_is_cache && self.audio.has_active_track() {
+            let position = self
+                .audio
+                .current_position()
+                .unwrap_or(self.state.position)
+                .max(0.0);
+            let was_playing = self.state.is_playing;
+            self.audio.stop();
+            self.state.is_playing = false;
+            self.state.position = position;
+            self.state.needs_resume = true;
+            self.pending_replace_resume = Some(PendingReplaceResume {
+                cache_path: cache_path.clone(),
+                position,
+                was_playing,
+            });
+        }
+        let payload = serde_json::json!({
+            "action_id": meta.download_action_id,
+            "item_id": meta.item_id,
+            "query": meta.query,
+            "state": meta.state,
+            "cache_path": cache_path,
+        });
+        self.dispatch_plugin_interactive(&meta.plugin_id, "search_action", payload, None);
+        if self.active_plugin_request_id.is_none() {
+            self.restore_pending_replace_resume();
+            return false;
+        }
+        self.pending_download_busy = Some(track_id.to_string());
+        self.search_action_in_flight = Some(SearchActionContext {
+            plugin_id: meta.plugin_id.clone(),
+            action_id: meta.download_action_id.clone(),
+            item_id: Some(meta.item_id.clone()),
+            query: meta.query.clone(),
+            state: meta.state.clone(),
+            kind: SearchActionKind::PendingDownload,
+            download_action_id: None,
+            cache_path: Some(cache_path),
+            track_id: Some(track_id.to_string()),
+        });
+        true
     }
 
     /// 派发一次后台事件钩子（播放事件钩子支持取消旧进程以防切歌丢事件，全局并发上限 <= 4）
@@ -649,25 +915,28 @@ impl App {
         self.running_hooks.insert(key, (seq, join.abort_handle()));
     }
 
-    /// 执行插件返回的受控宿主指令列表（逐条校验权限与安全边界），返回需要合入调用方批处理的 UI Task
+    /// 执行插件返回的受控宿主指令列表（逐条校验权限与安全边界），返回 UI Task 与附加执行结果
     pub(super) fn apply_host_effects(
         &mut self,
         plugin_id: &str,
         effects: Vec<HostEffect>,
-    ) -> Task<Message> {
+        action: Option<&SearchActionContext>,
+    ) -> (Task<Message>, HostEffectsOutcome) {
         let Some(pack) = self
             .plugin_packs
             .iter()
             .find(|p| p.id == plugin_id)
             .cloned()
         else {
-            return Task::none();
+            return (Task::none(), HostEffectsOutcome::default());
         };
 
         let mut tasks: Vec<Task<Message>> = Vec::new();
+        let mut outcome = HostEffectsOutcome::default();
         for eff in effects {
             if let Err(err) = pack.check_effect_permission(&eff) {
-                self.show_toast(err, "error");
+                self.show_toast(err.clone(), "error");
+                outcome.import_error = Some(err);
                 continue;
             }
             match eff {
@@ -731,6 +1000,7 @@ impl App {
                 }
                 HostEffect::UiToast { message, level } => {
                     self.show_toast(message, level.as_deref().unwrap_or("info"));
+                    outcome.toast_shown = true;
                 }
                 HostEffect::AppearanceApply { patch } => {
                     self.appearance_layers.retain(|l| l.plugin_id != plugin_id);
@@ -754,46 +1024,23 @@ impl App {
                     file_path,
                     auto_play,
                     reveal,
+                    pending_download,
+                    source_item_id,
+                    replaces_path,
                 } => {
-                    // 任何导入操作都先停止当前应用内试听
-                    self.stop_preview_audio();
-                    let config =
-                        resolve_plugin_config(&pack, self.state.plugins.configs.get(&pack.id));
-                    let roots = pack.allowed_import_roots(&config, &self.state.watched_folders);
-                    match validate_import_audio_path(&file_path, &roots) {
-                        Ok(safe_path) => {
-                            let safe_str = safe_path.to_string_lossy().to_string();
-                            let track = scanner::track_from_path(&safe_path);
-                            let track_id = track.id.clone();
-                            crate::utils::playback::merge_scanned_tracks(
-                                &mut self.state.tracks,
-                                vec![track],
-                            );
-                            self.state.lyric_index_dirty = true;
-                            self.cached_filtered_tracks = self.state.filtered_tracks();
-                            let _ = storage::save_state(&self.state.to_persisted());
-                            if auto_play {
-                                if let Some(idx) = self
-                                    .state
-                                    .tracks
-                                    .iter()
-                                    .position(|t| t.id == track_id || t.path == safe_str)
-                                {
-                                    if super::reveal_import_active(reveal, auto_play) {
-                                        let matched_id = self.state.tracks[idx].id.clone();
-                                        // 显式定位会清空搜索并切回全部歌曲，先关闭在线结果面板
-                                        if import_closes_online_search(reveal, auto_play) {
-                                            self.close_online_search();
-                                        }
-                                        tasks.push(self.reveal_imported_track(&matched_id, idx));
-                                    } else {
-                                        self.play_track_at(idx, false, false);
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => self.show_toast(e, "error"),
-                    }
+                    self.apply_library_import_effect(
+                        plugin_id,
+                        &pack,
+                        file_path,
+                        auto_play,
+                        reveal,
+                        pending_download,
+                        source_item_id,
+                        replaces_path,
+                        action,
+                        &mut tasks,
+                        &mut outcome,
+                    );
                 }
                 HostEffect::LyricsSave { track_id, lrc } => {
                     if let Err(e) = validate_lyric_content(&lrc) {
@@ -920,10 +1167,450 @@ impl App {
                 }
             }
         }
-        if tasks.is_empty() {
+        // 新建 pending 曲目时，以其所属插件最近一次 search.results 的 state/query 为准落盘
+        if outcome.pending_created {
+            if let Some(tid) = outcome.imported_track_id.clone() {
+                if let Some(panel) = self
+                    .online_search
+                    .as_ref()
+                    .filter(|p| p.plugin_id == plugin_id)
+                {
+                    let panel_state = panel.state.clone();
+                    let panel_query = panel.query.clone();
+                    if let Some(pending) = self.state.pending_downloads.get_mut(&tid) {
+                        pending.state = panel_state;
+                        pending.query = panel_query;
+                        let _ = storage::save_state(&self.state.to_persisted());
+                    }
+                }
+            }
+        }
+        // 成功导入/迁移后从联网结果移除来源条目（兼容插件同批 search.results 再次带回该条目）
+        if let Some(source_id) = outcome.source_item_removed.clone() {
+            self.remove_online_search_source_item(plugin_id, &source_id);
+        }
+        if outcome.imported_track_id.is_some() {
+            self.rebuild_list_cache();
+        }
+        // 宿主侧导入错误（如路径/权限校验失败）最终再提示一次，避免被同批插件成功 toast 覆盖
+        if action.is_some() {
+            if let Some(err) = outcome.import_error.clone() {
+                self.show_toast(err, "error");
+            }
+        }
+        let task = if tasks.is_empty() {
             Task::none()
         } else {
             Task::batch(tasks)
+        };
+        (task, outcome)
+    }
+
+    /// 处理 `library.import_file` 的三种新流程与旧插件兼容流程
+    #[allow(clippy::too_many_arguments)]
+    fn apply_library_import_effect(
+        &mut self,
+        plugin_id: &str,
+        pack: &PluginPack,
+        file_path: String,
+        auto_play: bool,
+        reveal: bool,
+        pending_download: bool,
+        source_item_id: Option<String>,
+        replaces_path: Option<String>,
+        action: Option<&SearchActionContext>,
+        tasks: &mut Vec<Task<Message>>,
+        outcome: &mut HostEffectsOutcome,
+    ) {
+        // 任何导入操作都先停止当前应用内试听
+        self.stop_preview_audio();
+        let config = resolve_plugin_config(pack, self.state.plugins.configs.get(&pack.id));
+        // 提前确保缓存目录存在，使 canonicalize 能将其纳入授权根目录
+        let _ = plugins::ensure_plugin_cache_dir(&pack.id);
+        let roots = pack.allowed_import_roots(&config, &self.state.watched_folders);
+
+        // 流程 3：已缓存曲目正式下载（插件已把缓存文件移入正式目录，宿主迁移曲目记录）
+        if let Some(cache_path) = replaces_path {
+            match validate_import_audio_path(&file_path, &roots) {
+                Ok(safe_path) => {
+                    let new_path = safe_path.to_string_lossy().to_string();
+                    match self
+                        .state
+                        .apply_pending_replace(plugin_id, &cache_path, &new_path)
+                    {
+                        Some(info) => {
+                            outcome.pending_replaced = true;
+                            outcome.imported_track_id = Some(info.new_id.clone());
+                            outcome.imported_title = Some(info.title.clone());
+                            if let Some(src) =
+                                source_item_id.or_else(|| action.and_then(|a| a.item_id.clone()))
+                            {
+                                outcome.source_item_removed = Some(src);
+                            }
+                            self.resume_after_pending_replace(&info, &cache_path);
+                            self.state.lyric_index_dirty = true;
+                            let _ = storage::save_state(&self.state.to_persisted());
+                        }
+                        None => {
+                            // 找不到对应 pending 曲目：安全回退为普通导入（不丢歌），不自动播放
+                            let fallback_id = self.import_track_if_missing(&safe_path);
+                            if let Some(id) = fallback_id {
+                                let title = self
+                                    .state
+                                    .tracks
+                                    .iter()
+                                    .find(|t| t.id == id)
+                                    .map(|t| t.title.clone());
+                                outcome.imported_track_id = Some(id);
+                                outcome.imported_title = title;
+                                if let Some(src) = source_item_id
+                                    .or_else(|| action.and_then(|a| a.item_id.clone()))
+                                {
+                                    outcome.source_item_removed = Some(src);
+                                }
+                                self.state.lyric_index_dirty = true;
+                                let _ = storage::save_state(&self.state.to_persisted());
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.show_toast(e.clone(), "error");
+                    outcome.import_error = Some(e);
+                }
+            }
+            return;
+        }
+
+        // 流程 1/2 与旧插件导入
+        match validate_import_audio_path(&file_path, &roots) {
+            Ok(safe_path) => {
+                if pending_download {
+                    if let Err(e) = validate_pending_download_path(&safe_path, plugin_id) {
+                        self.show_toast(e.clone(), "error");
+                        outcome.import_error = Some(e);
+                        return;
+                    }
+                }
+                let safe_str = safe_path.to_string_lossy().to_string();
+                let source_item = source_item_id
+                    .clone()
+                    .or_else(|| action.and_then(|a| a.item_id.clone()));
+                // 避免重复添加：同一 source item 的 pending 曲目或已存在同路径曲目直接复用
+                let existing_by_item = if pending_download {
+                    self.find_pending_track_by_item(plugin_id, source_item.as_deref())
+                } else {
+                    None
+                };
+                let existing_by_path = self
+                    .state
+                    .tracks
+                    .iter()
+                    .find(|t| t.path.eq_ignore_ascii_case(&safe_str))
+                    .map(|t| t.id.clone());
+                let target_id = match existing_by_item.or(existing_by_path) {
+                    Some(id) => id,
+                    None => {
+                        let track = scanner::track_from_path(&safe_path);
+                        let id = track.id.clone();
+                        crate::utils::playback::merge_scanned_tracks(
+                            &mut self.state.tracks,
+                            vec![track],
+                        );
+                        id
+                    }
+                };
+                if pending_download {
+                    let item_id = source_item.clone().unwrap_or_default();
+                    let plugin_meta = action.filter(|a| a.plugin_id == plugin_id);
+                    let download_action_id = plugin_meta
+                        .and_then(|a| a.download_action_id.clone())
+                        .or_else(|| {
+                            self.online_search
+                                .as_ref()
+                                .filter(|p| p.plugin_id == plugin_id)
+                                .and_then(|p| p.download_action_id_for_item(&item_id))
+                        })
+                        .unwrap_or_default();
+                    let new_meta = crate::models::PendingDownload {
+                        plugin_id: plugin_id.to_string(),
+                        item_id: item_id.clone(),
+                        query: plugin_meta.map(|a| a.query.clone()).unwrap_or_default(),
+                        state: plugin_meta
+                            .map(|a| a.state.clone())
+                            .unwrap_or(serde_json::Value::Null),
+                        download_action_id: download_action_id.clone(),
+                        cache_path: safe_str.clone(),
+                    };
+                    match self.state.pending_downloads.entry(target_id.clone()) {
+                        std::collections::hash_map::Entry::Occupied(mut occupied) => {
+                            let cur = occupied.get_mut();
+                            if cur.plugin_id.is_empty() {
+                                cur.plugin_id = plugin_id.to_string();
+                            }
+                            if cur.download_action_id.is_empty() {
+                                cur.download_action_id = download_action_id;
+                            }
+                            cur.cache_path = safe_str.clone();
+                        }
+                        std::collections::hash_map::Entry::Vacant(vacant) => {
+                            vacant.insert(new_meta);
+                        }
+                    }
+                    outcome.pending_created = true;
+                } else {
+                    // 正式导入的曲目不应再保留 pending 标记
+                    self.state.pending_downloads.remove(&target_id);
+                }
+                self.state.lyric_index_dirty = true;
+                let idx_opt = self
+                    .state
+                    .tracks
+                    .iter()
+                    .position(|t| t.id == target_id || t.path.eq_ignore_ascii_case(&safe_str));
+                outcome.imported_track_id = idx_opt
+                    .map(|i| self.state.tracks[i].id.clone())
+                    .or(Some(target_id));
+                outcome.imported_title = idx_opt.map(|i| self.state.tracks[i].title.clone());
+                if let Some(src) = source_item {
+                    if pending_download || source_item_id.is_some() || action.is_some() {
+                        outcome.source_item_removed = Some(src);
+                    }
+                }
+                let _ = storage::save_state(&self.state.to_persisted());
+                // 新列表流程的直接下载/正式转存一律不自动播放、不 reveal；缓存流程仅允许普通起播
+                let new_flow_download = action.is_some_and(|a| {
+                    matches!(
+                        a.kind,
+                        SearchActionKind::DirectDownload | SearchActionKind::PendingDownload
+                    )
+                });
+                if auto_play && !new_flow_download {
+                    if let Some(idx) = idx_opt {
+                        if !pending_download && super::reveal_import_active(reveal, auto_play) {
+                            let matched_id = self.state.tracks[idx].id.clone();
+                            // 显式定位会清空搜索并切回全部歌曲，先关闭在线结果面板
+                            if import_closes_online_search(reveal, auto_play) {
+                                self.close_online_search();
+                            }
+                            tasks.push(self.reveal_imported_track(&matched_id, idx));
+                        } else if pending_download {
+                            // 缓存入库后的自动播放：确保当前浏览视图不含新曲时播放队列仍包含当前曲
+                            self.play_imported_track_auto(idx);
+                        } else {
+                            self.play_track_at(idx, false, false);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                self.show_toast(e.clone(), "error");
+                outcome.import_error = Some(e);
+            }
+        }
+    }
+
+    /// 若曲目不存在则按普通导入加入曲库，返回曲目 ID（用于 replaces_path 找不到 pending 的安全回退）
+    fn import_track_if_missing(&mut self, safe_path: &std::path::Path) -> Option<String> {
+        let safe_str = safe_path.to_string_lossy().to_string();
+        if let Some(track) = self
+            .state
+            .tracks
+            .iter()
+            .find(|t| t.path.eq_ignore_ascii_case(&safe_str))
+        {
+            let id = track.id.clone();
+            self.state.pending_downloads.remove(&id);
+            return Some(id);
+        }
+        let track = scanner::track_from_path(safe_path);
+        let id = track.id.clone();
+        crate::utils::playback::merge_scanned_tracks(&mut self.state.tracks, vec![track]);
+        self.state.pending_downloads.remove(&id);
+        Some(id)
+    }
+
+    /// 按 source item 查找同一插件已存在的 pending 曲目（避免重复缓存同一结果）
+    fn find_pending_track_by_item(&self, plugin_id: &str, item_id: Option<&str>) -> Option<String> {
+        let item_id = item_id.filter(|s| !s.trim().is_empty())?;
+        self.state
+            .pending_downloads
+            .iter()
+            .find(|(tid, pd)| {
+                pd.plugin_id == plugin_id
+                    && pd.item_id == item_id
+                    && self.state.tracks.iter().any(|t| &t.id == *tid)
+            })
+            .map(|(tid, _)| tid.clone())
+    }
+
+    /// 从当前联网结果移除来源条目；若移除后结果为空则直接结束本轮在线状态（保留曲库与搜索词）
+    fn remove_online_search_source_item(&mut self, plugin_id: &str, item_id: &str) {
+        let mut removed = false;
+        let mut empty = false;
+        let mut matched_panel = false;
+        if let Some(panel) = self.online_search.as_mut() {
+            if panel.plugin_id == plugin_id {
+                matched_panel = true;
+                removed = panel.remove_item(item_id);
+                empty = panel.items.is_empty();
+            }
+        }
+        if matched_panel && empty {
+            self.online_search = None;
+        }
+        if removed || (matched_panel && empty) {
+            if self.hovered_online_item.as_deref() == Some(item_id) {
+                self.hovered_online_item = None;
+            }
+            if self
+                .last_online_click
+                .as_ref()
+                .is_some_and(|(id, _)| id == item_id)
+            {
+                self.last_online_click = None;
+            }
+        }
+    }
+
+    /// 缓存曲目自动播放：当前浏览视图包含该曲则沿用既有起播逻辑；否则以「全部歌曲」为播放来源。
+    /// 两种情况都会清空未生效的 next_up（显式起播语义），且不改变当前浏览视图与搜索词。
+    pub(super) fn play_imported_track_auto(&mut self, index: usize) {
+        let Some(track_id) = self.state.tracks.get(index).map(|t| t.id.clone()) else {
+            return;
+        };
+        let view_has = self
+            .state
+            .tracks_for_view(self.state.active_playlist_id.as_deref())
+            .iter()
+            .any(|t| t.id == track_id);
+        if view_has {
+            self.play_track_at(index, false, false);
+        } else {
+            self.state.playing_from_playlist_id = None;
+            self.state.next_up_queue.clear();
+            self.play_track_at(index, false, true);
+        }
+    }
+
+    /// 正式下载迁移完成后的播放恢复（沿用现有文件重命名逻辑：按原进度以新路径续播）
+    fn resume_after_pending_replace(
+        &mut self,
+        info: &crate::state::PendingReplaceOutcome,
+        cache_path: &str,
+    ) {
+        let resume = self.pending_replace_resume.take().filter(|r| {
+            r.cache_path.eq_ignore_ascii_case(&info.old_path)
+                || r.cache_path.eq_ignore_ascii_case(cache_path)
+        });
+        if let Some(resume) = resume {
+            if !info.is_current {
+                return;
+            }
+            // 请求期间用户可能已重新起播/暂停当前曲目：以用户当前音频状态为准
+            if self.audio.has_active_track() {
+                let pos = self
+                    .audio
+                    .current_position()
+                    .unwrap_or(resume.position)
+                    .max(0.0);
+                let user_playing = self.state.is_playing;
+                self.audio.stop();
+                self.state.position = pos;
+                self.state.is_playing = false;
+                self.state.needs_resume = true;
+                if user_playing {
+                    match self
+                        .audio
+                        .load_and_play(&info.new_path, pos, self.state.volume)
+                    {
+                        Ok(_) => {
+                            self.state.is_playing = true;
+                            self.state.needs_resume = false;
+                        }
+                        Err(err) => self.show_toast(format!("恢复播放失败: {err}"), "error"),
+                    }
+                }
+                return;
+            }
+            self.state.position = resume.position.max(0.0);
+            self.state.is_playing = false;
+            self.state.needs_resume = true;
+            if !resume.was_playing {
+                return;
+            }
+            match self
+                .audio
+                .load_and_play(&info.new_path, self.state.position, self.state.volume)
+            {
+                Ok(_) => {
+                    self.state.is_playing = true;
+                    self.state.needs_resume = false;
+                }
+                Err(err) => self.show_toast(format!("恢复播放失败: {err}"), "error"),
+            }
+            return;
+        }
+        // 未预先释放占用（例如未经过宿主派发）：与现有重命名逻辑一致，仅播放中需要无缝重载
+        if info.is_current && self.state.is_playing {
+            let resume_pos = self.audio.current_position().unwrap_or(self.state.position);
+            match self
+                .audio
+                .load_and_play(&info.new_path, resume_pos.max(0.0), self.state.volume)
+            {
+                Ok(_) => {
+                    self.state.is_playing = true;
+                    self.state.needs_resume = false;
+                }
+                Err(err) => {
+                    self.state.is_playing = false;
+                    self.show_toast(format!("恢复播放失败: {err}"), "error");
+                }
+            }
+        }
+    }
+
+    /// `search_action` 请求完成后的统一收尾：恢复 busy 状态、失败 toast 与正式下载的播放恢复
+    pub(super) fn finish_search_action(
+        &mut self,
+        ctx: SearchActionContext,
+        outcome: Option<&HostEffectsOutcome>,
+        error: Option<String>,
+    ) {
+        if ctx.kind == SearchActionKind::PendingDownload {
+            if self.pending_download_busy.as_deref() == ctx.track_id.as_deref() {
+                self.pending_download_busy = None;
+            }
+            let replaced = outcome.is_some_and(|o| o.pending_replaced);
+            if replaced {
+                self.pending_replace_resume = None;
+            } else {
+                // 正式下载失败：恢复原先因释放文件占用而暂停的缓存曲目播放
+                self.restore_pending_replace_resume();
+            }
+            if let Some(err) = error {
+                self.show_toast(err, "error");
+            } else if let Some(o) = outcome {
+                if !replaced && o.import_error.is_none() && !o.toast_shown {
+                    self.show_toast(self.texts.online_action_incomplete.to_string(), "error");
+                }
+            } else {
+                self.show_toast(self.texts.online_action_incomplete.to_string(), "error");
+            }
+            return;
+        }
+        // 联网行 cache / 直接下载动作：结束 ActionBusy（结果行保留，失败用 toast 提示）
+        if let Some(panel) = self.online_search.as_mut() {
+            if panel.plugin_id == ctx.plugin_id {
+                panel.end_action();
+            }
+        }
+        if let Some(err) = error {
+            self.show_toast(err, "error");
+        } else if let Some(o) = outcome {
+            if o.imported_track_id.is_none() && o.import_error.is_none() && !o.toast_shown {
+                self.show_toast(self.texts.online_action_incomplete.to_string(), "error");
+            }
         }
     }
 }
@@ -1034,5 +1721,61 @@ mod tests {
         assert!(!import_closes_online_search(true, false));
         assert!(!import_closes_online_search(false, true));
         assert!(!import_closes_online_search(false, false));
+    }
+
+    #[test]
+    fn online_search_runtime_selects_actions_by_role_and_removes_items() {
+        let mut panel = OnlineSearchRuntime::new("provider".to_string(), "晴天".to_string());
+        let items = vec![
+            serde_json::from_str::<crate::services::plugins::ListItemSchema>(
+                r#"{"id":"song-1","title":"歌手 - 晴天","actions":[
+                    {"id":"cache_track","label":"缓存","role":"cache"},
+                    {"id":"download_track","label":"下载","role":"download"}
+                ]}"#,
+            )
+            .unwrap(),
+            serde_json::from_str::<crate::services::plugins::ListItemSchema>(
+                r#"{"id":"song-2","title":"歌手 - 雨天","actions":[
+                    {"id":"cache_2","label":"缓存","role":"cache"}
+                ]}"#,
+            )
+            .unwrap(),
+        ];
+        panel.apply_results(
+            items,
+            serde_json::json!({ "page": 1 }),
+            Some("共 2 条".to_string()),
+            Some("success".to_string()),
+            None,
+            vec![],
+        );
+        assert_eq!(
+            panel.action_id_for_item_role("song-1", "cache").as_deref(),
+            Some("cache_track")
+        );
+        assert_eq!(
+            panel.download_action_id_for_item("song-1").as_deref(),
+            Some("download_track")
+        );
+        assert_eq!(panel.action_id_for_item_role("song-2", "download"), None);
+        assert_eq!(panel.action_id_for_item_role("missing", "cache"), None);
+
+        // 动作进行中拒绝重复触发；结束动作恢复就绪且保留结果
+        assert!(panel.begin_action());
+        assert!(panel.is_busy());
+        panel.end_action();
+        assert_eq!(panel.phase, OnlineSearchPhase::Ready);
+        assert_eq!(panel.items.len(), 2);
+        // 缓存成功后只移除对应来源条目，其余联网行保留
+        assert!(panel.remove_item("song-1"));
+        assert_eq!(
+            panel
+                .items
+                .iter()
+                .map(|i| i.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["song-2"]
+        );
+        assert!(!panel.remove_item("song-1"));
     }
 }

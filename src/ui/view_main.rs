@@ -9,13 +9,11 @@ use iced::touch;
 use iced::widget::{column, container, mouse_area, row, stack, Space};
 use iced::{window, Alignment, Background, Element, Length, Subscription, Task, Theme};
 
-use crate::i18n::resolve_language;
 use crate::services::scanner;
 use crate::state::SideContent;
 use crate::ui::anim::{HandleSlot, PanelKind};
 use crate::ui::views::lyrics_panel;
 use crate::ui::views::mini_player;
-use crate::ui::views::online_search;
 use crate::ui::views::player_controls;
 use crate::ui::views::playlist_sidebar;
 use crate::ui::views::plugin_modal;
@@ -324,32 +322,6 @@ impl App {
             }
         }
 
-        // 主界面在线搜索结果浮层（锚定搜索框下方；打开插件弹窗前已关闭）
-        if let Some(runtime) = self.online_search.as_ref() {
-            let lang = resolve_language(&self.state.language).code();
-            let plugin_name = self
-                .plugin_packs
-                .iter()
-                .find(|p| p.id == runtime.plugin_id)
-                .map(|p| p.manifest.name.resolve(lang).to_string())
-                .unwrap_or_else(|| runtime.plugin_id.clone());
-            root_layers.push(online_search::view(
-                online_search::OnlineSearchProps {
-                    palette: p,
-                    texts: t,
-                    plugin_name,
-                    runtime,
-                    window_size: self.window_size,
-                    search_width: self.search_anim.current,
-                },
-                online_search::OnlineSearchCallbacks {
-                    on_close: Message::CloseOnlineSearch,
-                    on_retry: Message::OnlineSearchSubmit,
-                    on_action: Message::OnlineSearchAction,
-                },
-            ));
-        }
-
         // 通用原生插件模态弹窗
         if let Some(ref modal) = self.plugin_modal {
             root_layers.push(plugin_modal::view_plugin_modal(
@@ -404,6 +376,11 @@ impl App {
             on_open_track_plugins: Message::OpenTrackPluginMenu,
             on_open_library_settings: Message::OpenLibrarySettings,
             on_online_search: Message::OnlineSearchSubmit,
+            on_online_row_click: Message::OnlineRowClicked,
+            on_online_row_icon_click: Message::OnlineRowIconClicked,
+            on_online_row_enter: Message::OnlineRowEntered,
+            on_online_row_exit: Message::OnlineRowExited,
+            on_pending_download_click: Message::PendingDownloadClicked,
         }
     }
 
@@ -592,6 +569,10 @@ impl App {
                     marquee_elapsed_secs: marquee_secs,
                     has_track_plugin_slots: !self.cached_track_slots.is_empty(),
                     has_online_search: self.online_search_provider().is_some(),
+                    online_runtime: self.online_search.as_ref(),
+                    hovered_online_item: self.hovered_online_item.as_deref(),
+                    pending_download_ids: &self.cached_pending_ids,
+                    pending_download_busy: self.pending_download_busy.as_deref(),
                 },
                 self.song_list_callbacks(),
             );

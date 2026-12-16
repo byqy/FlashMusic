@@ -1,7 +1,9 @@
 use crate::models::{
-    EqPreset, EqSettings, LyricPosition, PersistedState, Playlist, PluginsState, Track, WindowState,
+    EqPreset, EqSettings, LyricPosition, PendingDownload, PersistedState, Playlist, PluginsState,
+    Track, WindowState,
 };
 use crate::services::file_ops::RenameResult;
+use crate::services::scanner::path_id;
 use crate::utils::accent::normalize_accent;
 use crate::utils::equalizer::{
     clamp_gain, create_preset_id, find_preset_gains, is_preset_name_taken, normalize_eq_gains,
@@ -18,6 +20,7 @@ use crate::utils::playlist::{
 };
 use crate::utils::search::matches_title;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// 侧栏内容（5 态主界面布局状态机）
@@ -53,6 +56,18 @@ pub struct NextUpItem {
     pub view_id: Option<String>,
 }
 
+/// 联网缓存曲目正式下载迁移结果（供调用方按需续播与落盘）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingReplaceOutcome {
+    pub old_id: String,
+    pub new_id: String,
+    pub old_path: String,
+    pub new_path: String,
+    pub title: String,
+    /// 迁移的曲目是否正是当前播放曲
+    pub is_current: bool,
+}
+
 /// 核心业务状态机（完全与 UI 渲染层解耦，便于单元测试全量覆盖）
 pub struct PlayerState {
     // ---- 持久化状态 ----
@@ -83,6 +98,8 @@ pub struct PlayerState {
     pub auto_check_updates: bool,
     pub window_size: WindowState,
     pub plugins: PluginsState,
+    /// 联网缓存曲目待正式下载映射：曲目 ID -> pending 元信息
+    pub pending_downloads: HashMap<String, PendingDownload>,
 
     // ---- 非持久化运行时状态 ----
     pub is_playing: bool,
@@ -123,6 +140,15 @@ impl PlayerState {
             })
             .collect();
         let favorite_track_ids = prune_track_ids(&p.favorite_track_ids, &valid_ids);
+        // 启动加载时同步 pending 映射：仅保留仍存在的曲目；路径变化时以曲目实际路径为准
+        let mut pending_downloads = p.pending_downloads;
+        pending_downloads.retain(|id, pending| {
+            let Some(track) = p.tracks.iter().find(|t| &t.id == id) else {
+                return false;
+            };
+            pending.cache_path = track.path.clone();
+            true
+        });
 
         let is_valid_view = |id: &Option<String>| -> bool {
             match id.as_deref() {
@@ -202,6 +228,7 @@ impl PlayerState {
             desktop_lyrics_position: p.desktop_lyrics_position,
             window_size: p.window,
             plugins: p.plugins,
+            pending_downloads,
 
             is_playing: false,
             is_seeking: false,
@@ -255,6 +282,7 @@ impl PlayerState {
             desktop_lyrics_position: self.desktop_lyrics_position,
             window: self.window_size,
             plugins: self.plugins.clone(),
+            pending_downloads: self.pending_downloads.clone(),
         }
     }
 
@@ -577,6 +605,8 @@ impl PlayerState {
 
         self.tracks = valid_tracks;
         let valid_ids: HashSet<&str> = self.tracks.iter().map(|t| t.id.as_str()).collect();
+        self.pending_downloads
+            .retain(|id, _| valid_ids.contains(id.as_str()));
         for pl in &mut self.playlists {
             pl.track_ids = prune_track_ids(&pl.track_ids, &valid_ids);
         }
@@ -611,16 +641,94 @@ impl PlayerState {
     /// 应用磁盘重命名结果：保持原序、清除同名幽灵条目、迁移全量引用并判断当前曲是否需无缝重载
     /// 返回 is_current（若为 true 且原在播放，调用方应以新路径在原 position 无缝重载音频）
     pub fn apply_rename_result(&mut self, old_id: &str, result: RenameResult) -> bool {
+        self.apply_track_path_change(old_id, result, true, true)
+    }
+
+    /// 联网缓存曲目正式下载迁移：按缓存路径定位 pending 曲目并迁移到正式路径，
+    /// 保持列表顺序与全部引用、清除 pending 标记；不清搜索词（与普通文件重命名区分）。
+    /// 找不到对应曲目时返回 None（由调用方安全回退），不会删除任何其他曲目。
+    pub fn apply_pending_replace(
+        &mut self,
+        plugin_id: &str,
+        cache_path: &str,
+        new_path: &str,
+    ) -> Option<PendingReplaceOutcome> {
+        let cache_trimmed = cache_path.trim();
+        if cache_trimmed.is_empty() {
+            return None;
+        }
+        let old_id = self
+            .pending_downloads
+            .iter()
+            .find(|(tid, pd)| {
+                pd.plugin_id == plugin_id
+                    && pd.cache_path.eq_ignore_ascii_case(cache_trimmed)
+                    && self.tracks.iter().any(|t| &t.id == *tid)
+            })
+            .map(|(tid, _)| tid.clone());
+        let Some(old_id) = old_id else {
+            // 无对应曲目：仅清理本插件已失效的 pending 记录（不触碰曲库）
+            self.pending_downloads.retain(|_, pd| {
+                !(pd.plugin_id == plugin_id && pd.cache_path.eq_ignore_ascii_case(cache_trimmed))
+            });
+            return None;
+        };
+        let old_path = self
+            .tracks
+            .iter()
+            .find(|t| t.id == old_id)
+            .map(|t| t.path.clone())?;
+        let title = Path::new(new_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("未知歌曲")
+            .to_string();
+        let new_id = path_id(new_path);
+        let result = RenameResult {
+            path: new_path.to_string(),
+            title: title.clone(),
+            id: new_id.clone(),
+        };
+        let is_current = self.apply_track_path_change(&old_id, result, false, false);
+        Some(PendingReplaceOutcome {
+            old_id,
+            new_id,
+            old_path,
+            new_path: new_path.to_string(),
+            title,
+            is_current,
+        })
+    }
+
+    /// 路径迁移公共实现：`clear_search_on_title_miss` 控制搜索词是否按普通重命名规则清理；
+    /// `keep_pending` 为 true 时 pending 标记随曲目迁移，为 false 时迁移/清除 pending 标记。
+    fn apply_track_path_change(
+        &mut self,
+        old_id: &str,
+        result: RenameResult,
+        clear_search_on_title_miss: bool,
+        keep_pending: bool,
+    ) -> bool {
         let Some(pos) = self.tracks.iter().position(|t| t.id == old_id) else {
             return false;
         };
         let old_path = self.tracks[pos].path.clone();
         let new_id = result.id.clone();
+        let pending_entry = if keep_pending {
+            self.pending_downloads.remove(old_id)
+        } else {
+            self.pending_downloads.remove(old_id);
+            None
+        };
 
         self.tracks[pos].path = result.path.clone();
         self.tracks[pos].title = result.title.clone();
 
         if new_id == old_id {
+            if let Some(mut pending) = pending_entry {
+                pending.cache_path = result.path.clone();
+                self.pending_downloads.insert(old_id.to_string(), pending);
+            }
             if self.current_path.as_deref() == Some(old_path.as_str()) {
                 self.current_path = Some(result.path);
             }
@@ -633,6 +741,7 @@ impl PlayerState {
 
         let mut new_tracks = Vec::with_capacity(self.tracks.len());
         let mut target_idx_after = 0usize;
+        let mut ghost_ids: Vec<String> = Vec::new();
         for (i, mut t) in self.tracks.drain(..).enumerate() {
             if i == pos {
                 t.id = new_id.clone();
@@ -640,9 +749,14 @@ impl PlayerState {
                 new_tracks.push(t);
             } else if t.id != new_id && t.path != result.path {
                 new_tracks.push(t);
+            } else {
+                ghost_ids.push(t.id);
             }
         }
         self.tracks = new_tracks;
+        for ghost_id in ghost_ids {
+            self.pending_downloads.remove(&ghost_id);
+        }
 
         if current_was_pos {
             self.current_index = Some(target_idx_after);
@@ -668,10 +782,20 @@ impl PlayerState {
             }
         }
         if is_current || self.current_path.as_deref() == Some(old_path.as_str()) {
-            self.current_path = Some(result.path);
+            self.current_path = Some(result.path.clone());
         }
 
-        if !self.search_query.is_empty() && !matches_title(&result.title, &self.search_query) {
+        // pending 映射：保留时迁移到新 id（路径随新文件更新），不保留时清除旧/新 key
+        self.pending_downloads.remove(&new_id);
+        if let Some(mut pending) = pending_entry {
+            pending.cache_path = result.path.clone();
+            self.pending_downloads.insert(new_id.clone(), pending);
+        }
+
+        if clear_search_on_title_miss
+            && !self.search_query.is_empty()
+            && !matches_title(&result.title, &self.search_query)
+        {
             self.search_query.clear();
         }
         is_current
@@ -681,6 +805,7 @@ impl PlayerState {
     /// 若删除的是当前曲且库未空，返回应兜底播放的全局索引
     pub fn remove_track(&mut self, id: &str) -> Option<usize> {
         let idx = self.tracks.iter().position(|t| t.id == id)?;
+        self.pending_downloads.remove(id);
         for pl in &mut self.playlists {
             remove_track_id(&mut pl.track_ids, id);
         }
@@ -724,6 +849,8 @@ impl PlayerState {
         self.tracks
             .retain(|t| !t.path.to_lowercase().starts_with(&prefix));
         let valid_ids: HashSet<&str> = self.tracks.iter().map(|t| t.id.as_str()).collect();
+        self.pending_downloads
+            .retain(|id, _| valid_ids.contains(id.as_str()));
         for pl in &mut self.playlists {
             pl.track_ids = prune_track_ids(&pl.track_ids, &valid_ids);
         }
@@ -758,6 +885,7 @@ impl PlayerState {
         self.next_up_queue.clear();
         self.play_history.clear();
         self.tracks.clear();
+        self.pending_downloads.clear();
         for pl in &mut self.playlists {
             pl.track_ids.clear();
         }
@@ -1262,5 +1390,155 @@ mod tests {
         assert_eq!(s.current_track().map(|t| t.id.clone()), cur_before);
         assert_eq!(s.queue_tracks().len(), 1);
         assert_eq!(s.view_tracks().len(), 3);
+    }
+
+    fn mk_pending(plugin_id: &str, item_id: &str, cache_path: &str) -> PendingDownload {
+        PendingDownload {
+            plugin_id: plugin_id.into(),
+            item_id: item_id.into(),
+            query: "晴天".into(),
+            state: serde_json::json!({ "page": 1 }),
+            download_action_id: "download_track".into(),
+            cache_path: cache_path.into(),
+        }
+    }
+
+    #[test]
+    fn pending_downloads_persist_prune_stale_and_clear_on_remove_or_missing() {
+        let mut p = PersistedState {
+            tracks: vec![
+                mk_track("t1", r"D:\Cache\a.mp3", "a", 180),
+                mk_track("t2", r"D:\Cache\b.mp3", "b", 200),
+            ],
+            ..Default::default()
+        };
+        p.pending_downloads
+            .insert("t1".into(), mk_pending("plug", "item-1", r"D:\Old\a.mp3"));
+        // 没有对应曲目的陈旧 pending 条目应在加载时被清理
+        p.pending_downloads.insert(
+            "ghost".into(),
+            mk_pending("plug", "item-x", r"D:\Cache\x.mp3"),
+        );
+        let mut s = PlayerState::from_persisted(p);
+        assert_eq!(s.pending_downloads.len(), 1);
+        // 路径变化时以曲目实际路径为准
+        assert_eq!(s.pending_downloads["t1"].cache_path, r"D:\Cache\a.mp3");
+        let persisted = s.to_persisted();
+        assert_eq!(persisted.pending_downloads.len(), 1);
+        assert_eq!(persisted.pending_downloads["t1"].item_id, "item-1");
+        assert_eq!(persisted.pending_downloads["t1"].state["page"], 1);
+
+        // 移除歌曲 / 缺失文件掩码清理时同步移除 pending 映射
+        s.pending_downloads
+            .insert("t2".into(), mk_pending("plug", "item-2", r"D:\Cache\b.mp3"));
+        let _ = s.remove_track("t1");
+        assert!(!s.pending_downloads.contains_key("t1"));
+        assert!(s.pending_downloads.contains_key("t2"));
+        let exists = s
+            .tracks
+            .iter()
+            .map(|t| t.path != r"D:\Cache\b.mp3")
+            .collect::<Vec<_>>();
+        let _ = s.apply_missing_files_mask(&exists, false);
+        assert!(s.pending_downloads.is_empty());
+        s.pending_downloads
+            .insert("t9".into(), mk_pending("plug", "item-9", r"D:\Cache\z.mp3"));
+        s.clear_tracks();
+        assert!(s.pending_downloads.is_empty());
+    }
+
+    #[test]
+    fn pending_replace_migrates_track_references_keeps_order_and_search() {
+        let p = PersistedState {
+            tracks: vec![
+                mk_track("t1", r"D:\M\a.mp3", "a", 180),
+                mk_track("t2", r"D:\Cache\b.mp3", "b", 200),
+                mk_track("t3", r"D:\M\c.mp3", "c", 220),
+            ],
+            ..Default::default()
+        };
+        let mut s = PlayerState::from_persisted(p);
+        let pl = s.create_playlist("P").unwrap();
+        s.add_to_playlist(&pl.id, "t2");
+        s.add_to_playlist(&pl.id, "t1");
+        s.toggle_favorite("t2");
+        s.play_history.push("t2".into());
+        s.prepare_play_at(1, false, false);
+        s.play_next_track("t2");
+        s.search_query = "b".to_string();
+        s.pending_downloads
+            .insert("t2".into(), mk_pending("plug", "item-2", r"D:\Cache\b.mp3"));
+
+        // 其他插件不能迁移该 pending 曲目
+        assert!(s
+            .apply_pending_replace("other-plug", r"D:\Cache\b.mp3", r"D:\M\final.mp3")
+            .is_none());
+        assert!(s.pending_downloads.contains_key("t2"));
+        assert_eq!(s.tracks.len(), 3);
+
+        let new_path = r"D:\M\final.mp3";
+        let new_id = crate::services::scanner::path_id(new_path);
+        let out = s
+            .apply_pending_replace("plug", r"D:\Cache\b.mp3", new_path)
+            .unwrap();
+        assert_eq!(out.old_id, "t2");
+        assert_eq!(out.new_id, new_id);
+        assert_eq!(out.title, "final");
+        assert!(out.is_current);
+        // 保持原列表顺序与时长，仅原地更新路径/标题/ID
+        assert_eq!(
+            s.tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["t1", new_id.as_str(), "t3"]
+        );
+        assert_eq!(s.tracks[1].title, "final");
+        assert_eq!(s.tracks[1].duration, 200);
+        // 全量引用迁移
+        assert_eq!(
+            s.playlists[0].track_ids,
+            vec![new_id.clone(), "t1".to_string()]
+        );
+        assert_eq!(s.favorite_track_ids, vec![new_id.clone()]);
+        assert_eq!(s.play_history, vec![new_id.clone()]);
+        assert_eq!(
+            s.next_up_queue.first().map(|i| i.track_id.as_str()),
+            Some(new_id.as_str())
+        );
+        assert_eq!(s.current_index, Some(1));
+        assert_eq!(s.current_path.as_deref(), Some(new_path));
+        assert_eq!(
+            s.current_track().map(|t| t.id.as_str()),
+            Some(new_id.as_str())
+        );
+        // 正式下载迁移不清空搜索词（与普通重命名区分）
+        assert_eq!(s.search_query, "b");
+        // pending 标记清除、映射同步
+        assert!(s.pending_downloads.is_empty());
+    }
+
+    #[test]
+    fn rename_updates_pending_cache_path_and_id_mapping() {
+        let p = PersistedState {
+            tracks: vec![mk_track("t1", r"D:\Cache\a.mp3", "a", 180)],
+            ..Default::default()
+        };
+        let mut s = PlayerState::from_persisted(p);
+        s.pending_downloads
+            .insert("t1".into(), mk_pending("plug", "item-1", r"D:\Cache\a.mp3"));
+        let is_cur = s.apply_rename_result(
+            "t1",
+            RenameResult {
+                path: r"D:\Cache\renamed.mp3".into(),
+                title: "renamed".into(),
+                id: crate::services::scanner::path_id(r"D:\Cache\renamed.mp3"),
+            },
+        );
+        assert!(!is_cur);
+        assert!(!s.pending_downloads.contains_key("t1"));
+        let new_id = crate::services::scanner::path_id(r"D:\Cache\renamed.mp3");
+        assert_eq!(
+            s.pending_downloads[&new_id].cache_path,
+            r"D:\Cache\renamed.mp3"
+        );
+        assert_eq!(s.pending_downloads[&new_id].item_id, "item-1");
     }
 }

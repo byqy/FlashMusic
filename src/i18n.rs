@@ -232,9 +232,10 @@ pub struct Texts {
     pub online_search_no_response: &'static str,
     pub online_search_no_results: &'static str,
     pub online_search_failed_tpl: &'static str,
-    pub online_search_title_tpl: &'static str,
-    pub online_search_source_tpl: &'static str,
     pub online_search_empty_hint_tpl: &'static str,
+    pub online_action_incomplete: &'static str,
+    pub online_download_tip: &'static str,
+    pub pending_download_tip: &'static str,
 }
 
 impl Texts {
@@ -306,14 +307,6 @@ impl Texts {
             "vocal" => self.eq_vocal,
             _ => self.eq_flat,
         }
-    }
-
-    pub fn online_search_title(&self, query: &str) -> String {
-        self.online_search_title_tpl.replace("{query}", query)
-    }
-
-    pub fn online_search_source(&self, name: &str) -> String {
-        self.online_search_source_tpl.replace("{name}", name)
     }
 
     pub fn online_search_failed(&self, err: &str) -> String {
@@ -514,9 +507,10 @@ pub const ZH: Texts = Texts {
     online_search_no_response: "插件没有返回搜索结果",
     online_search_no_results: "没有找到在线结果",
     online_search_failed_tpl: "在线搜索失败：{err}",
-    online_search_title_tpl: "在线搜索『{query}』",
-    online_search_source_tpl: "来源：{name}",
     online_search_empty_hint_tpl: "本地没有找到，按回车在线搜索『{query}』",
+    online_action_incomplete: "插件未完成操作，请重试",
+    online_download_tip: "下载",
+    pending_download_tip: "正式下载到本地库",
 };
 
 pub const EN: Texts = Texts {
@@ -707,9 +701,10 @@ pub const EN: Texts = Texts {
     online_search_no_response: "The plugin returned no search results",
     online_search_no_results: "No results found online",
     online_search_failed_tpl: "Online search failed: {err}",
-    online_search_title_tpl: "Online search for \"{query}\"",
-    online_search_source_tpl: "Source: {name}",
     online_search_empty_hint_tpl: "No local matches. Press Enter to search online for \"{query}\"",
+    online_action_incomplete: "The plugin did not complete the action. Please try again.",
+    online_download_tip: "Download",
+    pending_download_tip: "Download to local library",
 };
 
 pub const RU: Texts = Texts {
@@ -900,9 +895,10 @@ pub const RU: Texts = Texts {
     online_search_no_response: "Плагин не вернул результаты поиска",
     online_search_no_results: "В сети ничего не найдено",
     online_search_failed_tpl: "Ошибка онлайн-поиска: {err}",
-    online_search_title_tpl: "Онлайн-поиск «{query}»",
-    online_search_source_tpl: "Источник: {name}",
     online_search_empty_hint_tpl: "Локально ничего не найдено. Нажмите Enter для онлайн-поиска «{query}»",
+    online_action_incomplete: "Плагин не завершил действие. Попробуйте ещё раз.",
+    online_download_tip: "Скачать",
+    pending_download_tip: "Сохранить в локальную библиотеку",
 };
 
 pub fn texts(lang: ResolvedLang) -> &'static Texts {

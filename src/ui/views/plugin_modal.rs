@@ -617,19 +617,6 @@ fn render_list_item<'a, M: Clone + 'a>(
     row_card.into()
 }
 
-/// 在线搜索面板复用弹窗列表项渲染（与 `PluginModalSchema` 的 `list` 完全同款）
-pub fn view_search_result_item<'a, M: Clone + 'a>(
-    p: UiPalette,
-    t: &'a Texts,
-    item: &'a ListItemSchema,
-    busy: bool,
-    on_action: fn(String, Option<String>) -> M,
-) -> Element<'a, M> {
-    render_list_item(p, t, item, busy, &|action_id, item_id| {
-        on_action(action_id, item_id)
-    })
-}
-
 fn render_modal_button<'a, M: Clone + 'a>(
     p: UiPalette,
     btn: &'a ModalButton,
@@ -722,23 +709,6 @@ fn render_action_button<'a, M: Clone + 'a>(
         b = b.on_press(on_action(btn.id.clone(), item_id));
     }
     b.into()
-}
-
-/// 在线搜索面板复用弹窗动作按钮渲染（`item_id` 为 `None` 表示底部动作）
-pub fn view_search_action_button<'a, M: Clone + 'a>(
-    p: UiPalette,
-    btn: &'a ModalButton,
-    busy: bool,
-    on_action: fn(String, Option<String>) -> M,
-    item_id: Option<String>,
-) -> Element<'a, M> {
-    render_action_button(
-        p,
-        btn,
-        busy,
-        &|action_id, item_id| on_action(action_id, item_id),
-        item_id,
-    )
 }
 
 fn render_alert<'a, M: 'a>(p: UiPalette, content: &str, level: Option<&str>) -> Element<'a, M> {

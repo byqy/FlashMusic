@@ -14,8 +14,10 @@ use iced::{
 
 use crate::i18n::Texts;
 use crate::models::{Playlist, Track};
+use crate::services::plugins::ListItemSchema;
 use crate::ui::icons::{icon_svg, IconKind};
-use crate::ui::theme::{scale_alpha, with_alpha, UiPalette};
+use crate::ui::plugin_runtime::{OnlineSearchPhase, OnlineSearchRuntime};
+use crate::ui::theme::{hex_to_color, scale_alpha, with_alpha, UiPalette};
 use crate::ui::widgets::{
     app_tooltip, auto_hide_scroll, inline_confirm, marquee_text, marquee_text_styled,
     nav_item_button, playing_bars, touch_scroll,
@@ -155,6 +157,14 @@ pub struct SongListProps<'a, 'b> {
     pub has_track_plugin_slots: bool,
     /// 是否存在已启用的在线搜索提供者（本地空结果时显示在线搜索入口）
     pub has_online_search: bool,
+    /// 当前在线搜索结果运行时状态（结果为临时的联网行，追加渲染在本地结果之后）
+    pub online_runtime: Option<&'a OnlineSearchRuntime>,
+    /// 当前悬停的联网结果条目 ID
+    pub hovered_online_item: Option<&'a str>,
+    /// 可发起正式下载的 pending 缓存曲目 ID 集合
+    pub pending_download_ids: &'b HashSet<String>,
+    /// 正在正式下载中的 pending 曲目 ID
+    pub pending_download_busy: Option<&'a str>,
 }
 
 /// 歌曲列表消息回调
@@ -177,6 +187,25 @@ pub struct SongListCallbacks<M> {
     pub on_open_library_settings: M,
     /// 本地无结果时点击「在线搜索」按钮（或按回车）触发在线搜索
     pub on_online_search: M,
+    /// 点击/双击联网结果行（双击由 App 判定为缓存入库）
+    pub on_online_row_click: fn(String) -> M,
+    /// 点击联网结果行右侧下载图标（直接正式下载）
+    pub on_online_row_icon_click: fn(String) -> M,
+    /// 联网结果行悬停进入
+    pub on_online_row_enter: fn(String) -> M,
+    /// 联网结果行悬停离开
+    pub on_online_row_exit: fn(String) -> M,
+    /// 点击 pending 缓存曲目行上的下载按钮（正式下载）
+    pub on_pending_download_click: fn(String) -> M,
+}
+
+/// 联网结果行右侧图标：常态为网络图标，鼠标悬停该行时变为下载图标
+pub fn online_row_icon(hovered: bool) -> IconKind {
+    if hovered {
+        IconKind::Download
+    } else {
+        IconKind::Globe
+    }
 }
 
 /// 渲染虚拟滚动歌曲列表主体
@@ -187,8 +216,8 @@ pub fn view<'a, 'b, M: Clone + 'a>(
     let p = props.palette;
     let t = props.texts;
 
-    // 空状态判断
-    if props.filtered_tracks.is_empty() {
+    // 空状态判断（有联网结果/搜索状态时列表仍渲染在线结果区，不显示本地空状态）
+    if props.filtered_tracks.is_empty() && props.online_runtime.is_none() {
         return empty_state_view(&props, cb.on_open_library_settings, cb.on_online_search);
     }
 
@@ -282,6 +311,11 @@ pub fn view<'a, 'b, M: Clone + 'a>(
         rows = rows.push(Space::with_height(slice.bottom_spacer));
     }
 
+    // 联网结果行（本地结果之后，临时行不进入本地播放队列）
+    if let Some(online) = online_section(&props, &cb) {
+        rows = rows.push(online);
+    }
+
     let on_scroll_fn = cb.on_scroll;
     let list_pad = if props.compact {
         Padding {
@@ -344,6 +378,8 @@ fn song_row<'a, 'b, M: Clone + 'a>(
         alpha,
     );
     let dur_color = with_alpha(p.text_secondary, alpha);
+    let is_pending = props.pending_download_ids.contains(&track.id);
+    let pending_extra = if is_pending { 26.0 } else { 0.0 };
 
     let mut content_row = row![]
         .spacing(8)
@@ -389,7 +425,11 @@ fn song_row<'a, 'b, M: Clone + 'a>(
         } else {
             0.0
         };
-        let right_w = if is_hovered { 74.0 } else { 0.0 };
+        let right_w = if is_hovered {
+            74.0 + pending_extra
+        } else {
+            pending_extra
+        };
         (props.panel_width - 32.0 - 24.0 - lead_w - right_w).max(60.0)
     } else {
         let lead_w = if is_hovered || is_dragging_this || is_current_here {
@@ -398,9 +438,9 @@ fn song_row<'a, 'b, M: Clone + 'a>(
             0.0
         };
         let right_w = if is_hovered || next_anim_progress.is_some() {
-            168.0
+            168.0 + pending_extra
         } else {
-            60.0
+            60.0 + pending_extra
         };
         (props.panel_width - 32.0 - 48.0 - lead_w - right_w).max(80.0)
     };
@@ -448,6 +488,8 @@ fn song_row<'a, 'b, M: Clone + 'a>(
                 track,
                 row_idx,
                 is_fav,
+                is_pending,
+                props.pending_download_busy == Some(track.id.as_str()),
                 props.is_favorites_view,
                 props.active_playlist_id.is_some(),
                 next_anim_progress,
@@ -455,6 +497,14 @@ fn song_row<'a, 'b, M: Clone + 'a>(
                 cb,
             ));
         } else {
+            if is_pending {
+                content_row = content_row.push(pending_download_button(
+                    p,
+                    t,
+                    props.pending_download_busy == Some(track.id.as_str()),
+                    (cb.on_pending_download_click)(track.id.clone()),
+                ));
+            }
             content_row = content_row.push(
                 container(
                     text(dur_text)
@@ -465,17 +515,27 @@ fn song_row<'a, 'b, M: Clone + 'a>(
                 .align_x(Alignment::End),
             );
         }
-    } else if is_hovered {
-        content_row = content_row.push(
-            container(
-                text(dur_text)
-                    .size(crate::ui::theme::fs(10.0))
-                    .color(dur_color),
-            )
-            .width(36.0)
-            .align_x(Alignment::End),
-        );
-        content_row = content_row.push(Space::with_width(30.0));
+    } else {
+        if is_pending {
+            content_row = content_row.push(pending_download_button(
+                p,
+                t,
+                props.pending_download_busy == Some(track.id.as_str()),
+                (cb.on_pending_download_click)(track.id.clone()),
+            ));
+        }
+        if is_hovered {
+            content_row = content_row.push(
+                container(
+                    text(dur_text)
+                        .size(crate::ui::theme::fs(10.0))
+                        .color(dur_color),
+                )
+                .width(36.0)
+                .align_x(Alignment::End),
+            );
+            content_row = content_row.push(Space::with_width(30.0));
+        }
     }
 
     let row_bg = if is_current_here {
@@ -541,6 +601,8 @@ fn normal_row_actions<'a, 'b, M: Clone + 'a>(
     track: &'b Track,
     row_idx: usize,
     is_fav: bool,
+    is_pending: bool,
+    pending_busy: bool,
     is_favorites_view: bool,
     in_playlist_view: bool,
     next_anim_progress: Option<f32>,
@@ -548,6 +610,16 @@ fn normal_row_actions<'a, 'b, M: Clone + 'a>(
     cb: &SongListCallbacks<M>,
 ) -> Element<'a, M> {
     let mut actions = row![].spacing(2).align_y(Alignment::Center);
+
+    // 0. 已缓存未正式下载曲目：常显正式下载按钮（缓存文件转入正式保存目录）
+    if is_pending {
+        actions = actions.push(pending_download_button(
+            p,
+            t,
+            pending_busy,
+            (cb.on_pending_download_click)(track.id.clone()),
+        ));
+    }
 
     // 1. 添加到下一曲（含 300ms 圆环扩散 + 紫底白勾上浮）
     let play_next_btn = row_action_btn(
@@ -1018,6 +1090,278 @@ fn row_action_btn<'a, M: Clone + 'a>(
     app_tooltip(p, btn, tip, tooltip::Position::Top)
 }
 
+/// 已缓存曲目行上的正式下载按钮（插件不可用/请求进行中时禁用并保持图标可见）
+fn pending_download_button<'a, M: Clone + 'a>(
+    p: UiPalette,
+    t: &'a Texts,
+    busy: bool,
+    on_press: M,
+) -> Element<'a, M> {
+    if busy {
+        let btn = button(
+            container(text("…").size(crate::ui::theme::fs(12.0)).color(p.accent))
+                .width(24.0)
+                .height(24.0)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .padding(0)
+        .style(
+            move |_theme: &Theme, _status: button::Status| button::Style {
+                background: None,
+                text_color: p.accent,
+                border: Border {
+                    radius: 4.0.into(),
+                    ..Default::default()
+                },
+                shadow: Shadow::default(),
+            },
+        );
+        app_tooltip(p, btn, t.online_search_busy, tooltip::Position::Top)
+    } else {
+        row_action_btn(
+            p,
+            IconKind::Download,
+            p.accent,
+            p.accent_soft,
+            t.pending_download_tip,
+            on_press,
+        )
+    }
+}
+
+fn online_status_color(p: UiPalette, level: Option<&str>) -> Color {
+    match level {
+        Some("error") => p.danger,
+        Some("success") => hex_to_color("#10b981"),
+        _ => p.text_tertiary,
+    }
+}
+
+/// 联网结果区的不可交互状态行（加载中 / 失败重试 / 空结果 / 状态提示）
+fn online_status_row<'a, M: Clone + 'a>(
+    p: UiPalette,
+    t: &'a Texts,
+    message: &str,
+    color: Color,
+    retry: Option<M>,
+) -> Element<'a, M> {
+    let mut content = row![text(message.to_string())
+        .size(crate::ui::theme::fs(11.0))
+        .color(color)
+        .width(Length::Fill)]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    if let Some(retry_msg) = retry {
+        let btn = button(
+            text(t.online_search_retry)
+                .size(crate::ui::theme::fs(11.0))
+                .color(p.accent),
+        )
+        .padding([3, 10])
+        .style(move |_theme: &Theme, status: button::Status| {
+            let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: if h {
+                    Some(Background::Color(p.accent_soft))
+                } else {
+                    None
+                },
+                text_color: p.accent,
+                border: Border {
+                    radius: 5.0.into(),
+                    ..Default::default()
+                },
+                shadow: Shadow::default(),
+            }
+        })
+        .on_press(retry_msg);
+        content = content.push(btn);
+    }
+    container(content)
+        .width(Length::Fill)
+        .height(ROW_HEIGHT)
+        .padding([0.0, 16.0])
+        .align_y(Alignment::Center)
+        .into()
+}
+
+/// 联网歌曲行：与本地歌曲行同为 34px 单行，只显示标题与右侧图标（常态网络图标 / 悬停下载图标）
+fn online_row<'a, 'b, M: Clone + 'a>(
+    props: &SongListProps<'a, 'b>,
+    cb: &SongListCallbacks<M>,
+    item: &'b ListItemSchema,
+    is_hovered: bool,
+    can_act: bool,
+) -> Element<'a, M> {
+    let p = props.palette;
+    let compact = props.compact;
+    let title_budget = if compact {
+        (props.panel_width - 32.0 - 24.0 - 28.0).max(60.0)
+    } else {
+        (props.panel_width - 32.0 - 48.0 - 28.0).max(80.0)
+    };
+    let title = marquee_text_styled(
+        &item.title,
+        12.0,
+        p.text_primary,
+        None,
+        is_hovered,
+        props.marquee_elapsed_secs,
+        title_budget,
+    );
+    let title_click = mouse_area(
+        container(title)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_y(Alignment::Center)
+            .clip(true),
+    )
+    .on_press((cb.on_online_row_click)(item.id.clone()));
+
+    let icon_el: Element<'a, M> = if is_hovered {
+        let mut icon_btn = button(
+            container(icon_svg(
+                online_row_icon(true),
+                16.0,
+                if can_act {
+                    p.accent
+                } else {
+                    with_alpha(p.text_tertiary, 0.45)
+                },
+            ))
+            .width(24.0)
+            .height(24.0)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+        )
+        .padding(0)
+        .style(move |_theme: &Theme, status: button::Status| {
+            let h = can_act && matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: if h {
+                    Some(Background::Color(p.accent_soft))
+                } else {
+                    None
+                },
+                text_color: p.accent,
+                border: Border {
+                    radius: 4.0.into(),
+                    ..Default::default()
+                },
+                shadow: Shadow::default(),
+            }
+        });
+        if can_act {
+            icon_btn = icon_btn.on_press((cb.on_online_row_icon_click)(item.id.clone()));
+        }
+        app_tooltip(
+            p,
+            icon_btn,
+            props.texts.online_download_tip,
+            tooltip::Position::Top,
+        )
+    } else {
+        container(icon_svg(
+            online_row_icon(false),
+            16.0,
+            with_alpha(p.text_secondary, if can_act { 1.0 } else { 0.45 }),
+        ))
+        .width(24.0)
+        .height(24.0)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .into()
+    };
+
+    let content = row![title_click, icon_el]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .height(Length::Fill);
+    let h_pad = if compact { 8.0 } else { 16.0 };
+    let row_box = container(content)
+        .width(Length::Fill)
+        .height(ROW_HEIGHT)
+        .padding([0.0, h_pad])
+        .style(move |_theme: &Theme| container::Style {
+            background: if is_hovered {
+                Some(Background::Color(p.hover))
+            } else {
+                None
+            },
+            border: Border {
+                radius: 6.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    mouse_area(row_box)
+        .on_enter((cb.on_online_row_enter)(item.id.clone()))
+        .on_exit((cb.on_online_row_exit)(item.id.clone()))
+        .into()
+}
+
+/// 渲染追加在本地结果之后的联网结果区（结果行 + 状态行）
+fn online_section<'a, 'b, M: Clone + 'a>(
+    props: &SongListProps<'a, 'b>,
+    cb: &SongListCallbacks<M>,
+) -> Option<Element<'a, M>> {
+    let runtime = props.online_runtime?;
+    let p = props.palette;
+    let t = props.texts;
+    let busy = runtime.is_busy();
+    let mut col = column![].spacing(0).width(Length::Fill);
+    for item in &runtime.items {
+        let is_hovered = props.hovered_online_item == Some(item.id.as_str());
+        col = col.push(online_row(props, cb, item, is_hovered, !busy));
+    }
+    match &runtime.phase {
+        OnlineSearchPhase::Loading => {
+            col = col.push(online_status_row(
+                p,
+                t,
+                t.online_search_loading,
+                p.text_secondary,
+                None,
+            ));
+        }
+        OnlineSearchPhase::Error(err) => {
+            let msg = t.online_search_failed(err);
+            col = col.push(online_status_row(
+                p,
+                t,
+                &msg,
+                p.danger,
+                Some(cb.on_online_search.clone()),
+            ));
+        }
+        OnlineSearchPhase::Ready | OnlineSearchPhase::ActionBusy => {
+            if runtime.items.is_empty() {
+                let empty_text = runtime
+                    .empty_text
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(t.online_search_no_results);
+                col = col.push(online_status_row(p, t, empty_text, p.text_tertiary, None));
+            }
+            let status_line: Option<(String, Color)> = match &runtime.phase {
+                OnlineSearchPhase::ActionBusy => {
+                    Some((t.online_search_busy.to_string(), p.text_secondary))
+                }
+                _ => runtime
+                    .status
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| (s, online_status_color(p, runtime.status_level.as_deref()))),
+            };
+            if let Some((msg, color)) = status_line {
+                col = col.push(online_status_row(p, t, &msg, color, None));
+            }
+        }
+    }
+    Some(col.into())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn renaming_track_row<'a, M: Clone + 'a>(
     p: UiPalette,
@@ -1208,5 +1552,11 @@ mod tests {
         assert_eq!(short.end, 7);
         assert_eq!(short.top_spacer, 0.0);
         assert_eq!(short.bottom_spacer, 0.0);
+    }
+
+    #[test]
+    fn online_row_icon_switches_between_globe_and_download_on_hover() {
+        assert_eq!(online_row_icon(false), IconKind::Globe);
+        assert_eq!(online_row_icon(true), IconKind::Download);
     }
 }

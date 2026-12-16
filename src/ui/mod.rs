@@ -12,7 +12,8 @@ pub use anim::{compute_panel_targets, HandleFadeAnim, HandleSlot, PanelKind};
 use anim::{drag_autoscroll_delta, PanelWidthAnim, SearchWidthAnim};
 use plugin_runtime::online_search_query_changed;
 pub use plugin_runtime::{
-    AppearanceLayer, OnlineSearchPhase, OnlineSearchRuntime, PluginModalRuntime, PluginToast,
+    AppearanceLayer, OnlineSearchPhase, OnlineSearchRuntime, PendingReplaceResume,
+    PluginModalRuntime, PluginToast, SearchActionContext, SearchActionKind,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -412,8 +413,16 @@ pub enum Message {
     PluginModalClose,
     /// 触发在线搜索（搜索框回车 / 搜索框内在线按钮 / 空结果按钮 / 面板重试）
     OnlineSearchSubmit,
-    /// 点击在线搜索结果行或底部动作（action_id, optional_item_id）
-    OnlineSearchAction(String, Option<String>),
+    /// 点击/双击联网歌曲行（item_id；双击宿主内部判定为缓存入库）
+    OnlineRowClicked(String),
+    /// 点击联网歌曲行右侧图标（item_id；直接正式下载）
+    OnlineRowIconClicked(String),
+    /// 联网歌曲行悬停进入
+    OnlineRowEntered(String),
+    /// 联网歌曲行悬停离开
+    OnlineRowExited(String),
+    /// 点击已缓存曲目行上的下载按钮（track_id；正式保存到本地库）
+    PendingDownloadClicked(String),
     /// 关闭在线搜索结果面板（关闭按钮 / 点击面板外 / Esc）
     CloseOnlineSearch,
     /// 设置页：内容滚动（唤醒自动隐藏滚动条）
@@ -509,7 +518,13 @@ pub struct App {
     /// 缓存当前视图过滤结果与收藏 ID 集合，避免高频滚轮/悬停/动画帧重复克隆整库与重跑拼音搜索
     pub cached_filtered_tracks: Vec<crate::models::Track>,
     pub cached_fav_set: HashSet<String>,
+    /// 当前可发起正式下载的 pending 缓存曲目 ID 集合（插件未启用/未安装时自动隐藏按钮）
+    pub cached_pending_ids: HashSet<String>,
     pub hovered_track: Option<(String, usize)>,
+    /// 联网结果行当前悬停的条目 ID
+    pub hovered_online_item: Option<String>,
+    /// 联网结果行单击（双击判定）记录
+    pub last_online_click: Option<(String, Instant)>,
     pub compact_float_hovered: bool,
     pub compact_float_leave_at: Option<Instant>,
     pub marquee_started_at: Option<Instant>,
@@ -556,6 +571,12 @@ pub struct App {
     pub plugin_modal: Option<PluginModalRuntime>,
     /// 主界面在线搜索结果面板（纯内存状态，不写入 state.json）
     pub online_search: Option<OnlineSearchRuntime>,
+    /// 正在进行中的 search_action 上下文（用于关联插件返回的 import_file 与完成反馈）
+    pub search_action_in_flight: Option<SearchActionContext>,
+    /// 正在正式下载的 pending 曲目 ID（用于禁用重复触发与加载反馈）
+    pub pending_download_busy: Option<String>,
+    /// 正式下载迁移前释放音频占用时记录的原播放态
+    pub pending_replace_resume: Option<PendingReplaceResume>,
     pub plugin_toast: Option<PluginToast>,
     pub track_slot_menu: Option<(String, f32, f32)>,
     pub lyrics_ctx_menu: Option<(f32, f32)>,
@@ -740,7 +761,10 @@ impl App {
             song_last_scroll: None,
             cached_filtered_tracks,
             cached_fav_set,
+            cached_pending_ids: HashSet::new(),
             hovered_track: None,
+            hovered_online_item: None,
+            last_online_click: None,
             compact_float_hovered: false,
             compact_float_leave_at: None,
             marquee_started_at: None,
@@ -784,6 +808,9 @@ impl App {
             cached_lyrics_ctx_slots: Vec::new(),
             plugin_modal: None,
             online_search: None,
+            search_action_in_flight: None,
+            pending_download_busy: None,
+            pending_replace_resume: None,
             plugin_toast: None,
             track_slot_menu: None,
             lyrics_ctx_menu: None,
@@ -816,6 +843,7 @@ impl App {
         app.push_desktop_lyrics_snapshot();
 
         app.refresh_mounted_slots();
+        app.rebuild_list_cache();
         let mut init_tasks = vec![open_task.map(Message::MainWindowOpened)];
         if !initial_external_files.is_empty() {
             init_tasks.push(app.handle_external_paths(initial_external_files));
@@ -1344,6 +1372,24 @@ impl App {
                 }
             }
         }
+        if let Some(ref oid) = self.hovered_online_item {
+            if let Some(panel) = self.online_search.as_ref() {
+                if let Some(item) = panel.items.iter().find(|it| &it.id == oid) {
+                    let est =
+                        crate::ui::widgets::marquee_text::estimate_text_width_px(&item.title, 12.0);
+                    let is_compact =
+                        self.state.main_is_lyrics && self.state.side_content == SideContent::Songs;
+                    let budget = if is_compact {
+                        (self.panel_anim.current[1] - 32.0 - 24.0 - 28.0).max(60.0)
+                    } else {
+                        (self.panel_anim.current[1] - 32.0 - 48.0 - 28.0).max(80.0)
+                    };
+                    if est > budget {
+                        return true;
+                    }
+                }
+            }
+        }
         if let Some(ref pid) = self.hovered_playlist_id {
             if let Some(pl) = self.state.playlists.iter().find(|p| &p.id == pid) {
                 let est = crate::ui::widgets::marquee_text::estimate_text_width_px(&pl.name, 12.0);
@@ -1377,6 +1423,18 @@ impl App {
     fn rebuild_list_cache(&mut self) {
         self.cached_filtered_tracks = self.state.filtered_tracks();
         self.cached_fav_set = self.state.favorite_track_ids.iter().cloned().collect();
+        self.cached_pending_ids = self
+            .state
+            .pending_downloads
+            .iter()
+            .filter(|(tid, pending)| {
+                !pending.download_action_id.trim().is_empty()
+                    && !pending.item_id.trim().is_empty()
+                    && self.state.tracks.iter().any(|t| &t.id == *tid)
+                    && self.runnable_plugin_pack(&pending.plugin_id).is_some()
+            })
+            .map(|(tid, _)| tid.clone())
+            .collect();
     }
 
     fn scroll_to_current_track_task(&self) -> Task<Message> {
@@ -1396,6 +1454,11 @@ impl App {
                 | Message::SongListScrolled(_, _)
                 | Message::SongRowEntered(_, _)
                 | Message::SongRowExited(_)
+                | Message::OnlineRowEntered(_)
+                | Message::OnlineRowExited(_)
+                | Message::OnlineRowClicked(_)
+                | Message::OnlineRowIconClicked(_)
+                | Message::PendingDownloadClicked(_)
                 | Message::CompactFloatHovered(_)
                 | Message::SidebarPlaylistEntered(_)
                 | Message::SidebarPlaylistExited(_)
@@ -3152,6 +3215,14 @@ impl App {
                     {
                         self.close_online_search();
                     }
+                    // 禁用插件时取消其进行中的在线动作请求
+                    if self
+                        .search_action_in_flight
+                        .as_ref()
+                        .is_some_and(|c| c.plugin_id == plugin_id)
+                    {
+                        self.cancel_active_plugin_request();
+                    }
                     // 中止该插件正在进行的后台钩子（排除即将派发的 OnDisable）
                     self.running_hooks.retain(|(pid, _), (_, abort)| {
                         if pid == &plugin_id {
@@ -3241,6 +3312,13 @@ impl App {
             Message::SettingsPluginImportFinished(Some(Ok(info))) => {
                 // 覆盖安装/重载该插件时停止其发起的应用内试听
                 self.stop_preview_for_plugin(&info.plugin_id);
+                if self
+                    .search_action_in_flight
+                    .as_ref()
+                    .is_some_and(|c| c.plugin_id == info.plugin_id)
+                {
+                    self.cancel_active_plugin_request();
+                }
                 // 重载插件可能改变在线搜索提供者：关闭在线面板并停其试听
                 self.close_online_search();
                 self.plugin_packs = plugins::scan_plugins();
@@ -3281,6 +3359,13 @@ impl App {
                     .is_some_and(|p| p.plugin_id == plugin_id)
                 {
                     self.close_online_search();
+                }
+                if self
+                    .search_action_in_flight
+                    .as_ref()
+                    .is_some_and(|c| c.plugin_id == plugin_id)
+                {
+                    self.cancel_active_plugin_request();
                 }
 
                 let lang = resolve_language(&self.state.language).code();
@@ -3436,6 +3521,13 @@ impl App {
                     Ok(info) => {
                         // 预制插件覆盖安装/重载时停止其发起的应用内试听
                         self.stop_preview_for_plugin(&info.plugin_id);
+                        if self
+                            .search_action_in_flight
+                            .as_ref()
+                            .is_some_and(|c| c.plugin_id == info.plugin_id)
+                        {
+                            self.cancel_active_plugin_request();
+                        }
                         self.close_online_search();
                         self.preset_plugin_statuses
                             .insert(plugin_id.clone(), PresetPluginUiStatus::UpToDate);
@@ -3482,6 +3574,7 @@ impl App {
             Message::SettingsRefreshPlugins => {
                 // 刷新即重载全部插件，停止当前应用内试听
                 self.close_online_search();
+                self.cancel_active_plugin_request();
                 self.stop_preview_audio();
                 self.plugin_packs = plugins::scan_plugins();
                 self.sync_appearance_layers();
@@ -3602,6 +3695,9 @@ impl App {
                 }
                 if any_ok {
                     self.close_online_search();
+                    if self.search_action_in_flight.is_some() {
+                        self.cancel_active_plugin_request();
+                    }
                     self.plugin_packs = plugins::scan_plugins();
                     self.sync_appearance_layers();
                     self.refresh_visuals();
@@ -3708,12 +3804,56 @@ impl App {
                 self.trigger_online_search();
                 Task::none()
             }
-            Message::OnlineSearchAction(action_id, item_id) => {
-                self.dispatch_online_search_action(action_id, item_id);
-                // 点击在线结果行/底部动作后释放标题栏搜索框的真实键盘焦点（仅改标志位不够），
-                // 保证随后按空格/方向键执行播放控制而不是输入到搜索框并关闭面板
+            Message::OnlineRowClicked(item_id) => {
+                if self.online_search.as_ref().is_none_or(|p| p.is_busy()) {
+                    return Task::none();
+                }
+                let now = Instant::now();
+                let is_double = self
+                    .last_online_click
+                    .as_ref()
+                    .is_some_and(|(prev_id, prev_t)| {
+                        *prev_id == item_id
+                            && now.duration_since(*prev_t) < Duration::from_millis(450)
+                    });
+                if is_double {
+                    self.last_online_click = None;
+                    self.dispatch_online_row_action(&item_id, "cache");
+                } else {
+                    self.last_online_click = Some((item_id, now));
+                }
+                Task::none()
+            }
+            Message::OnlineRowIconClicked(item_id) => {
+                // 点图标 = 直接正式下载，清掉行单击记录避免与双击缓存判定互相干扰
+                self.last_online_click = None;
+                self.dispatch_online_row_action(&item_id, "download");
                 self.search_focused = false;
                 unfocus_all_inputs()
+            }
+            Message::OnlineRowEntered(item_id) => {
+                if self.dragging_track_id.is_some() {
+                    return Task::none();
+                }
+                let changed = self.hovered_online_item.as_deref() != Some(item_id.as_str());
+                self.hovered_online_item = Some(item_id);
+                if changed {
+                    self.marquee_started_at = Some(Instant::now());
+                }
+                Task::none()
+            }
+            Message::OnlineRowExited(item_id) => {
+                if self.hovered_online_item.as_deref() == Some(item_id.as_str()) {
+                    self.hovered_online_item = None;
+                    if self.hovered_track.is_none() {
+                        self.marquee_started_at = None;
+                    }
+                }
+                Task::none()
+            }
+            Message::PendingDownloadClicked(track_id) => {
+                self.dispatch_pending_download_action(&track_id);
+                Task::none()
             }
             Message::CloseOnlineSearch => {
                 self.close_online_search();
@@ -4382,12 +4522,22 @@ impl App {
                                     .online_search
                                     .as_ref()
                                     .is_some_and(|p| p.plugin_id == plugin_id && p.is_busy());
+                                let action_ctx = self.search_action_in_flight.take();
+                                let was_action = action_ctx.is_some();
                                 match result {
                                     Ok(effects) => {
-                                        tasks.push(self.apply_host_effects(&plugin_id, effects));
+                                        let (task, outcome) = self.apply_host_effects(
+                                            &plugin_id,
+                                            effects,
+                                            action_ctx.as_ref(),
+                                        );
+                                        tasks.push(task);
+                                        if let Some(ctx) = action_ctx {
+                                            self.finish_search_action(ctx, Some(&outcome), None);
+                                        }
                                         // apply_host_effects 已用 search.results 更新面板；
                                         // 若面板仍在等待，说明插件成功返回但没有任何搜索结果
-                                        if panel_busy {
+                                        if panel_busy && !was_action {
                                             let no_response = self.texts.online_search_no_response;
                                             if let Some(ref mut panel) = self.online_search {
                                                 if panel.plugin_id == plugin_id && panel.is_busy() {
@@ -4400,7 +4550,9 @@ impl App {
                                         }
                                     }
                                     Err(err) => {
-                                        if panel_busy {
+                                        if let Some(ctx) = action_ctx {
+                                            self.finish_search_action(ctx, None, Some(err));
+                                        } else if panel_busy {
                                             if let Some(ref mut panel) = self.online_search {
                                                 if panel.plugin_id == plugin_id {
                                                     panel.fail(err);
@@ -4433,7 +4585,9 @@ impl App {
                             if is_current {
                                 self.running_hooks.remove(&key);
                                 if let Ok(effects) = result {
-                                    tasks.push(self.apply_host_effects(&plugin_id, effects));
+                                    let (task, _) =
+                                        self.apply_host_effects(&plugin_id, effects, None);
+                                    tasks.push(task);
                                 }
                             }
                         }

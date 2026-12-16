@@ -540,7 +540,19 @@ fn render_ui_node<'a, M: Clone + 'a>(
                     );
                 }
 
-                if let Some(ref act_id) = item.action_id {
+                if !item.actions.is_empty() {
+                    // 多动作列表：按声明顺序在行右侧渲染按钮，点击回传 action_id=btn.id、item_id=Some(item.id)
+                    let row_disabled = props.busy || item.disabled;
+                    for btn in &item.actions {
+                        item_row = item_row.push(render_modal_button_with_item(
+                            p,
+                            btn,
+                            row_disabled,
+                            cb,
+                            Some(item.id.clone()),
+                        ));
+                    }
+                } else if let Some(ref act_id) = item.action_id {
                     let disabled = props.busy || item.disabled;
                     let act_lbl = item.action_label.as_deref().unwrap_or(t.confirm);
                     let mut act_btn = button(
@@ -598,6 +610,17 @@ fn render_modal_button<'a, M: Clone + 'a>(
     busy: bool,
     cb: &PluginModalCallbacks<M>,
 ) -> Element<'a, M> {
+    render_modal_button_with_item(p, btn, busy, cb, None)
+}
+
+/// 渲染通用动作按钮；`item_id` 非空时作为列表项动作回传（`ui_action` 的 `item_id` 字段）
+fn render_modal_button_with_item<'a, M: Clone + 'a>(
+    p: UiPalette,
+    btn: &'a ModalButton,
+    busy: bool,
+    cb: &PluginModalCallbacks<M>,
+    item_id: Option<String>,
+) -> Element<'a, M> {
     let disabled = busy || btn.disabled;
     let style_kind = btn.style.as_deref().unwrap_or("secondary");
     let text_col = match style_kind {
@@ -653,7 +676,7 @@ fn render_modal_button<'a, M: Clone + 'a>(
         }
     });
     if !disabled {
-        b = b.on_press((cb.on_action)(btn.id.clone(), None));
+        b = b.on_press((cb.on_action)(btn.id.clone(), item_id));
     }
     b.into()
 }

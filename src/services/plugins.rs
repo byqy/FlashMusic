@@ -370,6 +370,9 @@ pub struct ListItemSchema {
     pub action_id: Option<String>,
     #[serde(default)]
     pub disabled: bool,
+    /// 行右侧多动作按钮（按顺序渲染；非空时忽略旧的单按钮 `action_label` / `action_id` 路径）
+    #[serde(default)]
+    pub actions: Vec<ModalButton>,
 }
 
 /// 宿主通用原生弹窗渲染器支持的 10 种业务无关 UI 积木
@@ -515,6 +518,9 @@ pub enum HostEffect {
         file_path: String,
         #[serde(default)]
         auto_play: bool,
+        /// 显式请求「展示刚导入的歌」：仅当 `reveal && auto_play` 时切回全部歌曲并定位滚动
+        #[serde(default)]
+        reveal: bool,
     },
     #[serde(rename = "lyrics.save")]
     LyricsSave {
@@ -532,6 +538,12 @@ pub enum HostEffect {
     PlayerNext,
     #[serde(rename = "player.prev")]
     PlayerPrev,
+    /// 应用内试听指定音频文件（独立于主播放器，不进入曲库、不落盘）
+    #[serde(rename = "player.preview_file")]
+    PlayerPreviewFile { file_path: String },
+    /// 停止当前应用内试听
+    #[serde(rename = "player.preview_stop")]
+    PlayerPreviewStop,
 }
 
 impl HostEffect {
@@ -549,7 +561,9 @@ impl HostEffect {
             | Self::PlayerPause
             | Self::PlayerToggle
             | Self::PlayerNext
-            | Self::PlayerPrev => Permission::PlayerControl,
+            | Self::PlayerPrev
+            | Self::PlayerPreviewFile { .. }
+            | Self::PlayerPreviewStop => Permission::PlayerControl,
         }
     }
 }
@@ -1634,9 +1648,90 @@ mod tests {
             .check_effect_permission(&HostEffect::LibraryImportFile {
                 file_path: "a.mp3".to_string(),
                 auto_play: false,
+                reveal: false,
             })
             .unwrap_err();
         assert!(err.contains("library.import"));
+
+        // 试听相关指令均要求 player.control 权限
+        let preview_err = pack
+            .check_effect_permission(&HostEffect::PlayerPreviewFile {
+                file_path: "a.mp3".to_string(),
+            })
+            .unwrap_err();
+        assert!(preview_err.contains("player.control"));
+        let stop_err = pack
+            .check_effect_permission(&HostEffect::PlayerPreviewStop)
+            .unwrap_err();
+        assert!(stop_err.contains("player.control"));
+    }
+
+    #[test]
+    fn list_actions_and_reveal_and_preview_effect_schemas_parse() {
+        // 列表项 actions 省略时默认为空，保持旧单按钮 schema 完全兼容
+        let legacy: ListItemSchema = serde_json::from_str(
+            r#"{ "id": "a", "title": "旧列表项", "action_label": "应用", "action_id": "apply" }"#,
+        )
+        .unwrap();
+        assert!(legacy.actions.is_empty());
+        assert_eq!(legacy.action_id.as_deref(), Some("apply"));
+
+        // 多动作列表项按声明顺序解析并保留按钮样式/禁用字段
+        let multi: ListItemSchema = serde_json::from_str(
+            r#"{
+                "id": "item-1",
+                "title": "候选歌曲",
+                "actions": [
+                    { "id": "preview", "label": "试听", "style": "secondary" },
+                    { "id": "download_play", "label": "下载并播放", "style": "primary", "disabled": true }
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(multi.actions.len(), 2);
+        assert_eq!(multi.actions[0].id, "preview");
+        assert_eq!(multi.actions[0].label, "试听");
+        assert!(!multi.actions[0].disabled);
+        assert_eq!(multi.actions[1].id, "download_play");
+        assert_eq!(multi.actions[1].style.as_deref(), Some("primary"));
+        assert!(multi.actions[1].disabled);
+
+        // library.import_file 的 reveal 省略时默认 false，旧插件行为不变
+        let effects = parse_final_ndjson_effects(
+            r#"{"ok":true,"effects":[{"type":"library.import_file","file_path":"D:\\M\\a.mp3","auto_play":true}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            effects,
+            vec![HostEffect::LibraryImportFile {
+                file_path: "D:\\M\\a.mp3".to_string(),
+                auto_play: true,
+                reveal: false,
+            }]
+        );
+
+        // reveal 与试听指令按契约协议解析
+        let effects = parse_final_ndjson_effects(
+            r#"{"ok":true,"effects":[{"type":"library.import_file","file_path":"D:\\M\\a.mp3","auto_play":true,"reveal":true},{"type":"player.preview_file","file_path":"D:\\M\\a.mp3"},{"type":"player.preview_stop"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            effects,
+            vec![
+                HostEffect::LibraryImportFile {
+                    file_path: "D:\\M\\a.mp3".to_string(),
+                    auto_play: true,
+                    reveal: true,
+                },
+                HostEffect::PlayerPreviewFile {
+                    file_path: "D:\\M\\a.mp3".to_string(),
+                },
+                HostEffect::PlayerPreviewStop,
+            ]
+        );
+        // 两条试听指令所需权限均为 player.control
+        assert_eq!(effects[1].required_permission(), Permission::PlayerControl);
+        assert_eq!(effects[2].required_permission(), Permission::PlayerControl);
     }
 
     #[test]
@@ -1659,6 +1754,72 @@ mod tests {
         assert!(
             validate_import_audio_path(escape_mp3.to_str().unwrap(), &[allowed.clone()]).is_err()
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preview_reuses_import_root_and_format_validation() {
+        let root = unique_temp_dir("fm-plugin-preview");
+        let plugin_dir = root.join("plugin");
+        let config_dir = root.join("downloads");
+        let watched_dir = root.join("watched");
+        let outside_dir = root.join("outside");
+        for dir in [&plugin_dir, &config_dir, &watched_dir, &outside_dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        // 插件目录、dir 类型配置目录、宿主监控目录各放一个受支持音频文件
+        let in_plugin = plugin_dir.join("a.flac");
+        let in_config = config_dir.join("b.mp3");
+        let in_watched = watched_dir.join("c.ogg");
+        let outside = outside_dir.join("d.wav");
+        let bad_ext = plugin_dir.join("e.exe");
+        for file in [&in_plugin, &in_config, &in_watched, &outside, &bad_ext] {
+            fs::write(file, [0u8; 16]).unwrap();
+        }
+
+        let pack = PluginPack {
+            id: "downloader".to_string(),
+            dir: plugin_dir.clone(),
+            manifest: PluginManifest {
+                api_version: 1,
+                id: "downloader".to_string(),
+                name: LocalizedText::from("下载器"),
+                version: "1.0.0".to_string(),
+                author: None,
+                description: None,
+                permissions: vec![Permission::PlayerControl],
+                command: vec!["tool.exe".to_string()],
+                timeout_ms: DEFAULT_TIMEOUT_MS,
+                slots: Vec::new(),
+                hooks: Vec::new(),
+                settings: vec![PluginSettingField {
+                    key: "save_dir".to_string(),
+                    label: LocalizedText::from("保存目录"),
+                    field_type: "dir".to_string(),
+                    options: Vec::new(),
+                    option_labels: HashMap::new(),
+                    default: String::new(),
+                }],
+                appearance: None,
+            },
+        };
+        let mut config = HashMap::new();
+        config.insert(
+            "save_dir".to_string(),
+            config_dir.to_string_lossy().to_string(),
+        );
+        let watched = vec![watched_dir.to_string_lossy().to_string()];
+        let roots = pack.allowed_import_roots(&config, &watched);
+
+        // 三个授权根目录内均允许试听
+        assert!(validate_import_audio_path(in_plugin.to_str().unwrap(), &roots).is_ok());
+        assert!(validate_import_audio_path(in_config.to_str().unwrap(), &roots).is_ok());
+        assert!(validate_import_audio_path(in_watched.to_str().unwrap(), &roots).is_ok());
+        // 越界路径与非音频扩展名必须被拒绝
+        assert!(validate_import_audio_path(outside.to_str().unwrap(), &roots).is_err());
+        assert!(validate_import_audio_path(bad_ext.to_str().unwrap(), &roots).is_err());
 
         let _ = fs::remove_dir_all(&root);
     }

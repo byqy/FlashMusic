@@ -425,6 +425,10 @@ pub enum Message {
 pub struct App {
     pub state: PlayerState,
     pub audio: AudioEngine,
+    /// 应用内试听专用音频引擎（与主播放器完全隔离，不写入任何持久化状态）
+    pub preview_audio: AudioEngine,
+    /// 当前试听归属的插件 ID（用于关闭弹窗、禁用/卸载/重载插件时精准清理）
+    pub preview_plugin_id: Option<String>,
     pub palette: UiPalette,
     pub texts: &'static Texts,
     pub main_window: Option<window::Id>,
@@ -590,6 +594,7 @@ impl App {
             let _ = storage::save_state(&state.to_persisted());
         }
         let audio = AudioEngine::new(state.eq.enabled, &state.eq.gains);
+        let preview_audio = AudioEngine::new(state.eq.enabled, &state.eq.gains);
 
         let system_dark = win::system_uses_dark_theme();
         let taskbar_is_dark = win::system_taskbar_is_dark();
@@ -656,6 +661,8 @@ impl App {
         let mut app = Self {
             state,
             audio,
+            preview_audio,
+            preview_plugin_id: None,
             palette,
             texts: app_texts,
             main_window: Some(main_id),
@@ -1163,6 +1170,8 @@ impl App {
         else {
             return;
         };
+        // 任何主播放器起播都先停止应用内试听，避免两路音频叠加
+        self.stop_preview_audio();
         self.load_lyrics_for_path(&path);
         match self.audio.load_and_play(&path, 0.0, self.state.volume) {
             Ok(Some(dur)) => {
@@ -1190,17 +1199,78 @@ impl App {
         let _ = storage::save_state(&self.state.to_persisted());
     }
 
+    /// 统一主播放器暂停入口：暂停底层音频、更新播放态并触发状态钩子防抖。
+    /// 保留当前曲目与进度不变（不重置 position，不落盘，不影响试听引擎）。
+    fn pause_main_playback(&mut self) {
+        if !self.state.is_playing {
+            return;
+        }
+        self.audio.pause();
+        self.state.is_playing = false;
+        self.pending_play_state_hook_at = Some(Instant::now() + Duration::from_millis(300));
+    }
+
+    /// 停止应用内试听并释放其独立音频输出（不触碰主播放器状态，不写入 state.json）
+    fn stop_preview_audio(&mut self) {
+        self.preview_audio.stop();
+        self.preview_plugin_id = None;
+    }
+
+    /// 仅当试听归属指定插件时停止（关闭弹窗、禁用/卸载/重载插件时精准清理）
+    fn stop_preview_for_plugin(&mut self, plugin_id: &str) {
+        if self.preview_plugin_id.as_deref() == Some(plugin_id) {
+            self.stop_preview_audio();
+        }
+    }
+
+    /// 计算歌曲列表中指定行的居中滚动偏移（定位当前曲与插件导入定位共用）
+    fn scroll_offset_for_row(row_idx: usize, viewport_h: f32) -> f32 {
+        (row_idx as f32 * ROW_HEIGHT - viewport_h * 0.5 + ROW_HEIGHT * 0.5).max(0.0)
+    }
+
+    /// 在已重建的列表缓存中按曲目 ID 定位并滚动居中
+    fn scroll_to_track_id_task(&self, track_id: &str) -> Task<Message> {
+        let Some(idx) = self
+            .cached_filtered_tracks
+            .iter()
+            .position(|t| t.id == track_id)
+        else {
+            return Task::none();
+        };
+        scrollable::scroll_to(
+            song_list_scroll_id(),
+            scrollable::AbsoluteOffset {
+                x: 0.0,
+                y: Self::scroll_offset_for_row(idx, self.song_viewport_h),
+            },
+        )
+    }
+
+    /// 插件 `library.import_file` 显式定位（`reveal=true && auto_play=true`）：
+    /// 切回全部歌曲、清空搜索与搜索焦点/展开动画状态、关闭设置页，再按现有逻辑起播并滚动定位。
+    fn reveal_imported_track(&mut self, track_id: &str, index: usize) -> Task<Message> {
+        self.state.switch_to_all_songs_for_reveal();
+        self.search_focused = false;
+        self.search_expanded = false;
+        self.sync_search_target(true);
+        self.show_settings = false;
+        self.rebuild_list_cache();
+        self.play_track_at(index, false, false);
+        self.rebuild_list_cache();
+        Task::batch([unfocus_all_inputs(), self.scroll_to_track_id_task(track_id)])
+    }
+
     /// 播放 / 暂停切换（支持首次恢复上次进度起播）
     pub fn toggle_play_pause(&mut self) {
         if self.state.is_playing {
-            self.audio.pause();
-            self.state.is_playing = false;
-            self.pending_play_state_hook_at = Some(Instant::now() + Duration::from_millis(300));
+            self.pause_main_playback();
             return;
         }
         if let Some(cur_idx) = self.state.current_index {
             let path = self.state.tracks.get(cur_idx).map(|t| t.path.clone());
             if let Some(p) = path {
+                // 主播放器恢复/重新加载起播前，先停止应用内试听
+                self.stop_preview_audio();
                 if self.audio.has_loaded_path(&p) {
                     match self.audio.play(self.state.position, self.state.volume) {
                         Ok(()) => self.state.is_playing = true,
@@ -1299,22 +1369,7 @@ impl App {
         let Some(cur) = self.state.current_track() else {
             return Task::none();
         };
-        let Some(idx) = self
-            .cached_filtered_tracks
-            .iter()
-            .position(|t| t.id == cur.id)
-        else {
-            return Task::none();
-        };
-        let target_y =
-            (idx as f32 * ROW_HEIGHT - self.song_viewport_h * 0.5 + ROW_HEIGHT * 0.5).max(0.0);
-        scrollable::scroll_to(
-            song_list_scroll_id(),
-            scrollable::AbsoluteOffset {
-                x: 0.0,
-                y: target_y,
-            },
-        )
+        self.scroll_to_track_id_task(&cur.id)
     }
 
     /// Iced 更新函数（高频交互/动画消息跳过列表缓存重建，确保万首曲库 O(1) 零卡顿）
@@ -1527,6 +1582,8 @@ impl App {
                         }
                         return window::close(id);
                     }
+                    // 退出应用前停止应用内试听并释放独立音频输出
+                    self.stop_preview_audio();
                     self.desktop_lyrics.shutdown();
                     self.tray = None;
                     return iced::exit();
@@ -2523,6 +2580,7 @@ impl App {
             Message::ToggleMute => {
                 self.state.volume = if self.state.volume <= 0.001 { 0.7 } else { 0.0 };
                 self.audio.set_volume(self.state.volume);
+                self.preview_audio.set_volume(self.state.volume);
                 let _ = storage::save_state(&self.state.to_persisted());
                 Task::none()
             }
@@ -2530,6 +2588,7 @@ impl App {
                 self.volume_dragging = dragging;
                 self.state.volume = v.clamp(0.0, 1.0);
                 self.audio.set_volume(self.state.volume);
+                self.preview_audio.set_volume(self.state.volume);
                 if !dragging {
                     let _ = storage::save_state(&self.state.to_persisted());
                 }
@@ -2941,12 +3000,16 @@ impl App {
                 self.state.eq.enabled = !self.state.eq.enabled;
                 self.audio
                     .update_eq(self.state.eq.enabled, &self.state.eq.gains);
+                self.preview_audio
+                    .update_eq(self.state.eq.enabled, &self.state.eq.gains);
                 let _ = storage::save_state(&self.state.to_persisted());
                 Task::none()
             }
             Message::SettingsApplyEqPreset(id) => {
                 if self.state.apply_eq_preset(&id) {
                     self.audio
+                        .update_eq(self.state.eq.enabled, &self.state.eq.gains);
+                    self.preview_audio
                         .update_eq(self.state.eq.enabled, &self.state.eq.gains);
                     let _ = storage::save_state(&self.state.to_persisted());
                 }
@@ -3008,6 +3071,8 @@ impl App {
                 self.state.set_eq_band(band, gain);
                 self.audio
                     .update_eq(self.state.eq.enabled, &self.state.eq.gains);
+                self.preview_audio
+                    .update_eq(self.state.eq.enabled, &self.state.eq.gains);
                 if !dragging {
                     let _ = storage::save_state(&self.state.to_persisted());
                 }
@@ -3016,6 +3081,8 @@ impl App {
             Message::SettingsEqResetFlat => {
                 self.state.reset_eq();
                 self.audio
+                    .update_eq(self.state.eq.enabled, &self.state.eq.gains);
+                self.preview_audio
                     .update_eq(self.state.eq.enabled, &self.state.eq.gains);
                 let _ = storage::save_state(&self.state.to_persisted());
                 Task::none()
@@ -3035,6 +3102,8 @@ impl App {
                     .position(|id| id == &plugin_id)
                 {
                     self.state.plugins.enabled_ids.remove(pos);
+                    // 禁用插件时停止其发起的应用内试听
+                    self.stop_preview_for_plugin(&plugin_id);
                     // 中止该插件正在进行的后台钩子（排除即将派发的 OnDisable）
                     self.running_hooks.retain(|(pid, _), (_, abort)| {
                         if pid == &plugin_id {
@@ -3122,6 +3191,8 @@ impl App {
                 Message::SettingsPluginImportFinished,
             ),
             Message::SettingsPluginImportFinished(Some(Ok(info))) => {
+                // 覆盖安装/重载该插件时停止其发起的应用内试听
+                self.stop_preview_for_plugin(&info.plugin_id);
                 self.plugin_packs = plugins::scan_plugins();
                 self.sync_appearance_layers();
                 self.refresh_visuals();
@@ -3152,6 +3223,8 @@ impl App {
                     return Task::none();
                 }
                 self.uninstall_confirm = None;
+                // 卸载插件时停止其发起的应用内试听
+                self.stop_preview_for_plugin(&plugin_id);
 
                 let lang = resolve_language(&self.state.language).code();
                 let display_name = self
@@ -3304,6 +3377,8 @@ impl App {
             Message::SettingsPresetPluginArchiveInstalled { plugin_id, result } => {
                 match result {
                     Ok(info) => {
+                        // 预制插件覆盖安装/重载时停止其发起的应用内试听
+                        self.stop_preview_for_plugin(&info.plugin_id);
                         self.preset_plugin_statuses
                             .insert(plugin_id.clone(), PresetPluginUiStatus::UpToDate);
                         self.plugin_packs = plugins::scan_plugins();
@@ -3347,6 +3422,8 @@ impl App {
                 Task::none()
             }
             Message::SettingsRefreshPlugins => {
+                // 刷新即重载全部插件，停止当前应用内试听
+                self.stop_preview_audio();
                 self.plugin_packs = plugins::scan_plugins();
                 self.sync_appearance_layers();
                 self.refresh_visuals();
@@ -3559,6 +3636,10 @@ impl App {
                 Task::none()
             }
             Message::PluginModalClose => {
+                // 关闭发起试听的插件弹窗时，停止该插件的应用内试听
+                if let Some(pid) = self.plugin_modal.as_ref().map(|m| m.plugin_id.clone()) {
+                    self.stop_preview_for_plugin(&pid);
+                }
                 self.cancel_active_plugin_request();
                 self.plugin_modal = None;
                 Task::none()
@@ -3835,6 +3916,11 @@ impl App {
                     }
                 }
                 let mut tasks = Vec::new();
+                // 应用内试听自然结束（或输出错误导致结束）后仅释放试听引擎，
+                // 绝不触发主播放器自动下一首、不修改主进度、不写入 state.json
+                if self.preview_plugin_id.is_some() && self.preview_audio.is_finished_or_failed() {
+                    self.stop_preview_audio();
+                }
                 // 托盘常驻（主窗已关闭）播放期间：同步进度、自然播完自动切歌并推送桌面歌词
                 if self.main_window.is_none() && self.state.is_playing {
                     if self.audio.is_finished() {
@@ -3921,6 +4007,7 @@ impl App {
                         TrayAppEvent::MenuQuit => {
                             tray::arm_quit_watchdog();
                             if self.flush_persist().is_ok() {
+                                self.stop_preview_audio();
                                 tray::mark_quit_confirmed();
                                 self.desktop_lyrics.shutdown();
                                 self.tray = None;
@@ -4049,6 +4136,7 @@ impl App {
                                 continue;
                             }
                             self.audio.stop();
+                            self.stop_preview_audio();
                             match updater::launch_installer(&setup_path) {
                                 Ok(()) => {
                                     tray::mark_quit_confirmed();
@@ -4188,7 +4276,9 @@ impl App {
                                     }
                                 }
                                 match result {
-                                    Ok(effects) => self.apply_host_effects(&plugin_id, effects),
+                                    Ok(effects) => {
+                                        tasks.push(self.apply_host_effects(&plugin_id, effects))
+                                    }
                                     Err(err) => {
                                         if let Some(ref mut modal) = self.plugin_modal {
                                             if modal.plugin_id == plugin_id {
@@ -4217,7 +4307,7 @@ impl App {
                             if is_current {
                                 self.running_hooks.remove(&key);
                                 if let Ok(effects) = result {
-                                    self.apply_host_effects(&plugin_id, effects);
+                                    tasks.push(self.apply_host_effects(&plugin_id, effects));
                                 }
                             }
                         }
@@ -4319,6 +4409,11 @@ impl App {
     }
 }
 
+/// 插件导入的 `reveal` 仅在同时请求自动播放时生效（仅导入不切视图、不滚动）
+fn reveal_import_active(reveal: bool, auto_play: bool) -> bool {
+    reveal && auto_play
+}
+
 /// 安全释放所有输入框的键盘焦点（不会像 `focus_next` 那样在未聚焦时反向聚焦到搜索框）
 fn unfocus_all_inputs<T: Send + 'static>() -> Task<T> {
     struct UnfocusAll;
@@ -4399,5 +4494,26 @@ mod tests {
         assert_eq!(search_target_widths(600.0), (120.0, 228.0));
         assert_eq!(search_target_widths(900.0), (170.0, 340.0));
         assert_eq!(search_target_widths(1400.0), (170.0, 340.0));
+    }
+
+    #[test]
+    fn reveal_import_requires_both_reveal_and_auto_play() {
+        assert!(reveal_import_active(true, true));
+        // reveal=true 但未自动播放：视为仅导入，不切视图不滚动
+        assert!(!reveal_import_active(true, false));
+        // 普通自动播放导入（旧插件行为）：不切视图不清搜索不滚动
+        assert!(!reveal_import_active(false, true));
+        assert!(!reveal_import_active(false, false));
+    }
+
+    #[test]
+    fn scroll_offset_centers_row_and_never_negative() {
+        // 首行视口较高时时偏移钳制到 0
+        assert_eq!(App::scroll_offset_for_row(0, 500.0), 0.0);
+        // 第 10 行按 ROW_HEIGHT 居中
+        let expected = 10.0 * ROW_HEIGHT - 250.0 + ROW_HEIGHT * 0.5;
+        assert!((App::scroll_offset_for_row(10, 500.0) - expected).abs() < 0.001);
+        // 单调递增
+        assert!(App::scroll_offset_for_row(11, 500.0) > App::scroll_offset_for_row(10, 500.0));
     }
 }

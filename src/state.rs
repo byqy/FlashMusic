@@ -492,6 +492,13 @@ impl PlayerState {
         self.search_query.clear();
     }
 
+    /// 插件显式导入定位（`library.import_file` 的 `reveal=true`）：切回「全部歌曲」并清空搜索词。
+    /// 不改变当前播放曲目与播放来源，仅用于后续显式起播前重置浏览视图。
+    pub fn switch_to_all_songs_for_reveal(&mut self) {
+        self.active_playlist_id = None;
+        self.search_query.clear();
+    }
+
     /// 合并扫描结果并统计真正新增路径数，重定位 current_index
     pub fn merge_imported_tracks(&mut self, folders: &[String], scanned: Vec<Track>) -> usize {
         let before_paths: HashSet<String> = self.tracks.iter().map(|t| t.path.clone()).collect();
@@ -1233,5 +1240,27 @@ mod tests {
         assert!(s.toggle_playlist_track(&pl.id, "t1"));
         assert!(!s.toggle_playlist_track(&pl.id, "t1"));
         assert!(s.playlists[0].track_ids.is_empty());
+    }
+
+    #[test]
+    fn reveal_resets_browse_view_and_search_without_touching_playback_source() {
+        let mut s = state_with_tracks();
+        let pl = s.create_playlist("夜晚").unwrap();
+        s.add_to_playlist(&pl.id, "t2");
+        s.active_playlist_id = Some(pl.id.clone());
+        s.playing_from_playlist_id = Some(pl.id.clone());
+        s.search_query = "a".to_string();
+        s.prepare_play_at(1, false, true);
+        let cur_before = s.current_track().map(|t| t.id.clone());
+
+        s.switch_to_all_songs_for_reveal();
+
+        // 浏览视图切回全部歌曲、搜索词清空，但当前曲目与播放来源保持不变
+        assert_eq!(s.active_playlist_id, None);
+        assert!(s.search_query.is_empty());
+        assert_eq!(s.playing_from_playlist_id, Some(pl.id));
+        assert_eq!(s.current_track().map(|t| t.id.clone()), cur_before);
+        assert_eq!(s.queue_tracks().len(), 1);
+        assert_eq!(s.view_tracks().len(), 3);
     }
 }

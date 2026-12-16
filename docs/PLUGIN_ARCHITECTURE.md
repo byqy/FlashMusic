@@ -131,7 +131,7 @@
 | `ui.toast` | `ui.toast` 轻提示 |
 | `library.import` | `library.import_file`（将本地音频文件安全导入曲库） |
 | `lyrics.write` | `lyrics.save`（为指定曲目写入 `.lrc` 并刷新歌词） |
-| `player.control` | `player.play_track` / `player.pause` / `player.toggle` / `player.next` / `player.prev` |
+| `player.control` | `player.play_track` / `player.pause` / `player.toggle` / `player.next` / `player.prev` / `player.preview_file` / `player.preview_stop` |
 | `events.playback` | 订阅 `on_track_change` / `on_play_state_change` 钩子 |
 
 > 设置页「插件」卡片直接将每个插件的 `permissions` 渲染为语义化徽章，用户在启用前可直观看到该插件申请的能力边界。
@@ -265,13 +265,17 @@
 | `ui.toast` | `ui.toast` | `message: String`, `level?: "info" \| "success" \| "error"` | 在主窗口底部展示轻量自动消失提示条（3.5s） |
 | `appearance.apply` | `appearance` | `patch: AppearancePatch` | 校验图片路径在插件目录内且 `<= 10 MB`，压入外观覆写栈并立即重绘 |
 | `appearance.reset` | `appearance` | 无 | 移除该插件的外观覆写层并释放图片句柄 |
-| `library.import_file` | `library.import` | `file_path: String`, `auto_play?: bool` | `canonicalize` 校验文件存在、扩展名为 `mp3/flac/wav/m4a/ogg`，且位于该插件 `dir`、插件 `dir` 类型配置项或宿主 `watched_folders` 之一内；读取 `lofty` 时长、生成 FNV-1a ID、文件名去扩展名作标题，按现有去重合并规则（不破坏原序、补填时长）入库并原子落盘 |
+| `library.import_file` | `library.import` | `file_path: String`, `auto_play?: bool`（默认 `false`）, `reveal?: bool`（默认 `false`） | `canonicalize` 校验文件存在、扩展名为 `mp3/flac/wav/m4a/ogg`，且位于该插件 `dir`、插件 `dir` 类型配置项或宿主 `watched_folders` 之一内；读取 `lofty` 时长、生成 FNV-1a ID、文件名去扩展名作标题，按现有去重合并规则（不破坏原序、补填时长）入库并原子落盘。处理时若当前有应用内试听会先停止试听。仅当 `reveal=true && auto_play=true` 时，导入完成后额外切到「全部歌曲」、清空搜索词与搜索焦点/相关动画状态、关闭设置页、重建列表缓存、按原逻辑起播并滚动定位到刚导入曲目（来源保持全部歌曲）；`reveal=true && auto_play=false` 视为仅导入（不切视图），`reveal=false` 时完全保持旧行为（`auto_play` 仅起播，不换视图、不清搜索、不滚动） |
 | `lyrics.save` | `lyrics.write` | `track_id?: String`（默认当前曲）, `lrc: String` | 校验 `lrc.len() <= 2 MB` 且曲目存在，UTF-8 写入音频同目录同名 `.lrc`（若不可写回退首个 `lyric_folders`），若为当前播放曲则立即刷新主歌词与桌面歌词 |
 | `player.play_track` | `player.control` | `track_id: String` | 若曲目存在于曲库，显式起播该曲 |
 | `player.pause` | `player.control` | 无 | 暂停播放 |
 | `player.toggle` | `player.control` | 无 | 切换播放/暂停 |
 | `player.next` | `player.control` | 无 | 下一首 |
 | `player.prev` | `player.control` | 无 | 上一首 |
+| `player.preview_file` | `player.control` | `file_path: String` | 应用内试听指定音频文件：路径安全校验复用 `library.import_file` 的授权根目录（插件 `dir`、插件 `dir` 类型配置项、宿主 `watched_folders`）与音频格式限制（`mp3/flac/wav/m4a/ogg`，拒绝越界路径）；校验或播放失败仅以 Toast 报错，不影响整条插件响应。试听使用独立于主播放器的引擎，不写入曲库与 `state.json`，不改变主播放器的曲目/播放态/进度/歌词/队列/托盘/任务栏与播放钩子；音量跟随当前宿主音量，EQ 跟随宿主 EQ。开始前先停止已有试听；若主播放器正在播放，按现有暂停逻辑暂停主播放（保留主曲目与进度）。新的 `player.preview_file`、`player.preview_stop`、`library.import_file`、任何主播放起播/恢复、关闭发起预览的插件弹窗、禁用/卸载/重载该插件或退出应用均会停止试听；试听自然结束或出错仅释放试听引擎，绝不触发主播放器自动下一首或写盘 |
+| `player.preview_stop` | `player.control` | 无 | 停止当前应用内试听并释放试听引擎 |
+
+> **协议兼容性**：`api_version` 保持 `1`。上述 `actions`、`reveal` 与 `player.preview_file` / `player.preview_stop` 均为向后兼容的可选新增能力；旧插件不声明 `permissions` 中新增所需权限、不传新字段时行为与旧版完全一致。
 
 ---
 
@@ -315,7 +319,7 @@
 | `select` | `key`, `label`, `options: [String]`, `value` | 通用选项切换 |
 | `button_row` | `buttons: [{ id, label, style?: "primary" \| "secondary" \| "danger", disabled?: bool }]` | 横向按钮组，点击触发 `ui_action(id)` |
 | `progress` | `value?: 0.0..1.0`, `label?: String` | 进度条（`value` 缺省时显示文本态加载提示） |
-| `list` | `empty_text`, `items: [{ id, title, subtitle?, badge?, action_label?, action_id?, disabled? }]` | 通用滚动列表；点击整行或右侧按钮触发 `ui_action(action_id, item_id)` |
+| `list` | `empty_text`, `items: [{ id, title, subtitle?, badge?, action_label?, action_id?, disabled?, actions?: [{ id, label, style?, disabled? }] }]` | 通用滚动列表；**整行不可点击**。若某个 `item.actions` 非空，则在行右侧按声明顺序渲染这些按钮（复用按钮样式与禁用逻辑，同时遵守 `item.disabled` 与弹窗 `busy`），点击回传 `ui_action(action_id=btn.id, item_id=item.id)`；若 `actions` 为空则完全保持旧的 `action_label` / `action_id` 单按钮路径（默认标签为确认文案），点击回传 `ui_action(action_id=item.action_id, item_id=item.id)` |
 
 > **极简且完备**：仅用这 10 个纯通用 UI 积木，就能无障碍表达在线搜索下载、歌词候选匹配、多主题切换器、定时停止设置、听歌统计排行榜等几乎所有桌面工具界面，而宿主代码里**连一个“歌曲搜索”或“主题卡片”的字段都不存在**。
 > **键盘与输入法兼容**：当通用插件弹窗打开时，宿主暂停响应全局单键播放快捷键（如 `Space` / 方向键），防止输入框打字误触；支持 `Esc` 关闭弹窗并取消进行中的任务；弹窗内输入框与现有 Win32 IME 中文上屏逻辑完全兼容。

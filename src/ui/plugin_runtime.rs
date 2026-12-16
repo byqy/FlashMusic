@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Gradient};
 use iced::widget::{container, image as iced_image, stack, Space};
-use iced::{Background, Color, ContentFit, Element, Length, Point, Rectangle, Renderer, Theme};
+use iced::{
+    Background, Color, ContentFit, Element, Length, Point, Rectangle, Renderer, Task, Theme,
+};
 
 use crate::i18n::{resolve_language, texts};
 use crate::services::plugins::{
@@ -467,17 +469,22 @@ impl App {
         self.running_hooks.insert(key, (seq, join.abort_handle()));
     }
 
-    /// 执行插件返回的受控宿主指令列表（逐条校验权限与安全边界）
-    pub(super) fn apply_host_effects(&mut self, plugin_id: &str, effects: Vec<HostEffect>) {
+    /// 执行插件返回的受控宿主指令列表（逐条校验权限与安全边界），返回需要合入调用方批处理的 UI Task
+    pub(super) fn apply_host_effects(
+        &mut self,
+        plugin_id: &str,
+        effects: Vec<HostEffect>,
+    ) -> Task<Message> {
         let Some(pack) = self
             .plugin_packs
             .iter()
             .find(|p| p.id == plugin_id)
             .cloned()
         else {
-            return;
+            return Task::none();
         };
 
+        let mut tasks: Vec<Task<Message>> = Vec::new();
         for eff in effects {
             if let Err(err) = pack.check_effect_permission(&eff) {
                 self.show_toast(err, "error");
@@ -486,6 +493,12 @@ impl App {
             match eff {
                 HostEffect::UiOpenModal { modal } => {
                     let schema = *modal;
+                    // 被替换的旧弹窗若属于其他插件且发起了试听，关闭旧弹窗语义上应停止其试听
+                    if let Some(old_pid) = self.plugin_modal.as_ref().map(|m| m.plugin_id.clone()) {
+                        if old_pid != plugin_id {
+                            self.stop_preview_for_plugin(&old_pid);
+                        }
+                    }
                     let (form, active_input_key) = Self::init_modal_form(&schema);
                     self.plugin_modal = Some(PluginModalRuntime {
                         plugin_id: plugin_id.to_string(),
@@ -529,6 +542,7 @@ impl App {
                         .as_ref()
                         .is_some_and(|m| m.plugin_id == plugin_id)
                     {
+                        self.stop_preview_for_plugin(plugin_id);
                         self.cancel_active_plugin_request();
                         self.plugin_modal = None;
                     }
@@ -557,7 +571,10 @@ impl App {
                 HostEffect::LibraryImportFile {
                     file_path,
                     auto_play,
+                    reveal,
                 } => {
+                    // 任何导入操作都先停止当前应用内试听
+                    self.stop_preview_audio();
                     let config =
                         resolve_plugin_config(&pack, self.state.plugins.configs.get(&pack.id));
                     let roots = pack.allowed_import_roots(&config, &self.state.watched_folders);
@@ -580,7 +597,12 @@ impl App {
                                     .iter()
                                     .position(|t| t.id == track_id || t.path == safe_str)
                                 {
-                                    self.play_track_at(idx, false, false);
+                                    if super::reveal_import_active(reveal, auto_play) {
+                                        let matched_id = self.state.tracks[idx].id.clone();
+                                        tasks.push(self.reveal_imported_track(&matched_id, idx));
+                                    } else {
+                                        self.play_track_at(idx, false, false);
+                                    }
                                 }
                             }
                         }
@@ -656,7 +678,41 @@ impl App {
                         self.play_track_at(idx, false, true);
                     }
                 }
+                HostEffect::PlayerPreviewFile { file_path } => {
+                    // 新的试听请求到达即停止当前试听（无论新路径是否通过校验）
+                    self.stop_preview_audio();
+                    let config =
+                        resolve_plugin_config(&pack, self.state.plugins.configs.get(&pack.id));
+                    let roots = pack.allowed_import_roots(&config, &self.state.watched_folders);
+                    match validate_import_audio_path(&file_path, &roots) {
+                        Ok(safe_path) => {
+                            let safe_str = safe_path.to_string_lossy().to_string();
+                            // 按现有暂停逻辑暂停主播放（保留主曲目与进度）
+                            self.pause_main_playback();
+                            let volume = self.state.volume;
+                            match self.preview_audio.load_and_play(&safe_str, 0.0, volume) {
+                                Ok(_) => {
+                                    self.preview_plugin_id = Some(plugin_id.to_string());
+                                }
+                                Err(err) => {
+                                    self.preview_audio.stop();
+                                    self.preview_plugin_id = None;
+                                    self.show_toast(format!("试听失败: {err}"), "error");
+                                }
+                            }
+                        }
+                        Err(err) => self.show_toast(err, "error"),
+                    }
+                }
+                HostEffect::PlayerPreviewStop => {
+                    self.stop_preview_audio();
+                }
             }
+        }
+        if tasks.is_empty() {
+            Task::none()
+        } else {
+            Task::batch(tasks)
         }
     }
 }

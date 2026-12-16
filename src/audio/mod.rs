@@ -426,6 +426,11 @@ impl AudioEngine {
     pub fn is_finished(&self) -> bool {
         self.sink.as_ref().map(|s| s.empty()).unwrap_or(false)
     }
+
+    /// 是否已自然播放完毕或底层输出流报错（供应用内试听巡检释放，不参与主播放器判定）
+    pub fn is_finished_or_failed(&self) -> bool {
+        self.is_finished() || self.is_output_failed()
+    }
 }
 
 #[cfg(test)]

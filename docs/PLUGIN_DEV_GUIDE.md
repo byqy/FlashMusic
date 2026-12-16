@@ -36,8 +36,9 @@
   - 单次调用累计 `stdout` 上限 **`4 MB`**，超限会被宿主立即强杀。
   - `lyrics.save` 歌词文本上限 **`2 MB`**，禁止包含空字节 `\0`。
   - 外观背景图仅允许位于插件自身目录内（严禁 `..` 路径穿越），单文件上限 **`10 MB`**，格式支持 `png / jpg / jpeg / webp / bmp`。
-  - `library.import_file` 仅允许导入位于「插件目录」、「插件 `dir` 类型配置目录」或「宿主监控音乐文件夹」之内的 `mp3 / flac / wav / m4a / ogg` 文件。
+  - `library.import_file` 仅允许导入位于「插件目录」、「插件 `dir` 类型配置目录」或「宿主监控音乐文件夹」之内的 `mp3 / flac / wav / m4a / ogg` 文件；`player.preview_file` 复用同一套路径与格式校验，只试听文件、不导入曲库。
   - **Windows UTF-8 必做**：脚本语言（尤其是 Python）在 Windows 管道模式下默认可能使用系统代码页（GBK），入口处务必强制 `stdin`/`stdout` 使用 UTF-8。
+  - **协议兼容性**：`api_version` 保持 `1`。列表项 `actions`、`library.import_file` 的 `reveal` 与 `player.preview_file` / `player.preview_stop` 均为向后兼容的可选新增能力，不使用时与旧版行为完全一致。
 
 ---
 
@@ -147,7 +148,7 @@
 | `ui.toast` | `ui.toast` 底部轻提示 |
 | `library.import` | `library.import_file`（将本地音频文件导入曲库） |
 | `lyrics.write` | `lyrics.save`（保存 `.lrc` 并实时刷新主歌词与桌面歌词） |
-| `player.control` | `player.play_track` / `player.pause` / `player.toggle` / `player.next` / `player.prev` |
+| `player.control` | `player.play_track` / `player.pause` / `player.toggle` / `player.next` / `player.prev` / `player.preview_file` / `player.preview_stop` |
 | `events.playback` | 订阅 `on_track_change`、`on_play_state_change` 钩子 |
 
 ### 2.3 `slots` 宿主匿名挂载点一览
@@ -276,7 +277,10 @@
 { "type": "appearance.reset" }
 
 // 7. 导入本地音频文件入库（需 library.import）
-{ "type": "library.import_file", "file_path": "D:\\Music\\song.flac", "auto_play": false }
+// auto_play 默认 false；reveal 默认 false。
+// 仅当 reveal=true 且 auto_play=true 时，导入后切回「全部歌曲」、清空搜索、关闭设置页并滚动定位到刚导入的曲目；
+// reveal=true 但 auto_play=false 视为仅导入（不切视图）；reveal=false 保持旧的仅导入/仅起播行为。
+{ "type": "library.import_file", "file_path": "D:\\Music\\song.flac", "auto_play": true, "reveal": true }
 
 // 8. 写入 .lrc 歌词并刷新（需 lyrics.write）
 // 强烈建议始终显式传入 track_id（切歌时防串台：只写入目标曲目，仅当其仍为当前曲时才刷新界面）
@@ -288,7 +292,17 @@
 { "type": "player.toggle" }
 { "type": "player.next" }
 { "type": "player.prev" }
+
+// 14. 应用内试听指定音频文件，不进入曲库、不落盘（需 player.control）
+// 路径校验与 library.import_file 完全一致；校验或播放失败只弹 Toast，不会让本次响应整体失败。
+// 试听使用独立引擎，不影响主播放器的曲目/进度/歌词/队列/托盘/播放钩子；主播放器正在播放时会先被暂停（保留曲目与进度）。
+{ "type": "player.preview_file", "file_path": "D:\\Music\\song.flac" }
+
+// 15. 停止当前应用内试听（需 player.control）
+{ "type": "player.preview_stop" }
 ```
+
+> 试听会在以下时机自动停止：新的 `player.preview_file`、`player.preview_stop`、`library.import_file`、任何主播放器起播/恢复（切歌、上一首/下一首、外部打开、插件播放指令等）、关闭发起预览的插件弹窗、禁用/卸载/重载该插件、退出应用。试听自然结束或出错只会释放试听引擎，绝不会触发主播放器自动下一首或写盘。
 
 ---
 
@@ -369,6 +383,15 @@
           "action_label": "应用",
           "action_id": "apply_item",
           "disabled": false
+        },
+        {
+          "id": "cand_2",
+          "title": "青玉案 - 云の泣（试听示例）",
+          "subtitle": "04:08 · 多动作按钮",
+          "actions": [
+            { "id": "preview_item", "label": "试听", "style": "secondary" },
+            { "id": "download_play", "label": "下载并播放", "style": "primary", "disabled": false }
+          ]
         }
       ]
     }
@@ -384,7 +407,9 @@
 ```
 
 - `width` 自动钳制在 `320..=760`，`height` 自动钳制在 `220..=560`。
-- 点击列表项右侧按钮触发 `ui_action`，其中 `action_id = item.action_id`、`item_id = item.id`。
+- **列表项整行不可点击**，只有行右侧按钮可触发 `ui_action`。
+- 当 `item.actions` 非空时，宿主按顺序在行右侧渲染全部按钮（按钮样式与禁用逻辑同 `ModalButton`，同时遵守 `item.disabled` 与弹窗 `busy`），点击回传 `action_id = btn.id`、`item_id = item.id`。
+- 当 `item.actions` 为空时，保持旧版单按钮行为：点击 `action_label`（缺省为确认文案）按钮回传 `action_id = item.action_id`、`item_id = item.id`。旧插件无需修改。
 - 点击遮罩、右上角叉号或按 `Esc` 会直接关闭弹窗并中止正在运行的子进程。
 
 ---
@@ -555,3 +580,4 @@ $req | python .\main.py
 3. **静默防重复请求**：对于 `on_track_change` 自动下载歌词，建议在插件目录内记录短期失败缓存（如某 `track_id` 24 小时内未匹配到歌词则直接返回空 `effects`），避免纯音乐反复切回时重复联网。
 4. **文件名即标题**：FlashMusic 的 `current_track.title` 恒等于音频文件名去扩展名（不含 ID3 歌手/专辑字段），解析歌名与歌手时请兼容 `歌手 - 歌名`、`歌名 - 歌手`、`歌名` 及 `[FLAC]` / `(Live)` 等常见后缀。
 5. **严禁污染 `stdout`**：第三方库或运行时若向 `stdout` 打印非 JSON 内容会被忽略，但若输出过大可能触发 `4 MB` 上限拦截；调试日志一律输出到 `stderr` 或文件。
+6. **试听与主播放器隔离**：`player.preview_file` 只试听、不入库不落盘，且试听期间主播放器会被暂停；插件弹窗关闭、插件被禁用/卸载/重载时宿主会停止该插件的试听，请勿依赖试听状态跨弹窗生命周期持久存在。试听定位/下载后自动播放请使用 `library.import_file` 的 `reveal=true` + `auto_play=true`。

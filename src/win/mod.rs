@@ -531,6 +531,139 @@ pub fn apply_win11_rounded_corners(hwnd_raw: isize) {
     }
 }
 
+/// winres 编译嵌入的应用主图标资源 ID（对应 `1 ICON "assets/icons/icon.ico"`）
+#[cfg(target_os = "windows")]
+const APP_ICON_RESOURCE_ID: u16 = 1;
+
+/// 按像素尺寸缓存从 exe 内置资源加载的固定默认紫应用图标，避免托盘反复开关主窗泄漏 GDI 句柄
+#[cfg(target_os = "windows")]
+fn load_cached_app_icon(cx: i32, cy: i32) -> Option<isize> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HINSTANCE;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DestroyIcon, LoadImageW, HICON, IMAGE_ICON, LR_DEFAULTCOLOR,
+    };
+
+    static APP_ICON_CACHE: OnceLock<Mutex<HashMap<(i32, i32), isize>>> = OnceLock::new();
+    let cache = APP_ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+
+    if let Ok(guard) = cache.lock() {
+        if let Some(&cached) = guard.get(&(cx, cy)) {
+            return Some(cached);
+        }
+    }
+
+    let handle = unsafe {
+        let hmodule = GetModuleHandleW(None).ok()?;
+        let hinst = HINSTANCE(hmodule.0);
+        LoadImageW(
+            Some(hinst),
+            PCWSTR(APP_ICON_RESOURCE_ID as usize as *const u16),
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_DEFAULTCOLOR,
+        )
+        .ok()?
+    };
+    if handle.0.is_null() {
+        return None;
+    }
+
+    let icon_raw = handle.0 as isize;
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(&existing) = guard.get(&(cx, cy)) {
+            unsafe {
+                let _ = DestroyIcon(HICON(handle.0));
+            }
+            return Some(existing);
+        }
+        guard.insert((cx, cy), icon_raw);
+        return Some(icon_raw);
+    }
+
+    unsafe {
+        let _ = DestroyIcon(HICON(handle.0));
+    }
+    None
+}
+
+/// 获取指定窗口当前 DPI 下的标准大小图标像素尺寸
+#[cfg(target_os = "windows")]
+unsafe fn icon_dimensions(hwnd: windows::Win32::Foundation::HWND, small: bool) -> (i32, i32) {
+    use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
+    };
+
+    let (cx_metric, cy_metric) = if small {
+        (SM_CXSMICON, SM_CYSMICON)
+    } else {
+        (SM_CXICON, SM_CYICON)
+    };
+    let dpi = GetDpiForWindow(hwnd);
+    let (cx, cy) = if dpi > 0 {
+        (
+            GetSystemMetricsForDpi(cx_metric, dpi),
+            GetSystemMetricsForDpi(cy_metric, dpi),
+        )
+    } else {
+        (GetSystemMetrics(cx_metric), GetSystemMetrics(cy_metric))
+    };
+    if small {
+        (cx.max(16), cy.max(16))
+    } else {
+        (cx.max(32), cy.max(32))
+    }
+}
+
+/// 为主窗口绑定 exe 内置固定默认紫应用图标（修复任务栏悬停预览框与 Alt-Tab 显示系统默认图标的问题）
+pub fn apply_window_icon(hwnd_raw: isize) {
+    #[cfg(target_os = "windows")]
+    {
+        if hwnd_raw == 0 {
+            return;
+        }
+        unsafe {
+            use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SendMessageW, SetClassLongPtrW, GCLP_HICON, GCLP_HICONSM, ICON_BIG, ICON_SMALL,
+                WM_SETICON,
+            };
+
+            let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+            let (sm_cx, sm_cy) = icon_dimensions(hwnd, true);
+            if let Some(hicon_sm) = load_cached_app_icon(sm_cx, sm_cy) {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_SMALL as usize)),
+                    Some(LPARAM(hicon_sm)),
+                );
+                let _ = SetClassLongPtrW(hwnd, GCLP_HICONSM, hicon_sm);
+            }
+
+            let (big_cx, big_cy) = icon_dimensions(hwnd, false);
+            if let Some(hicon_big) = load_cached_app_icon(big_cx, big_cy) {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_BIG as usize)),
+                    Some(LPARAM(hicon_big)),
+                );
+                let _ = SetClassLongPtrW(hwnd, GCLP_HICON, hicon_big);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd_raw;
+    }
+}
+
 /// 窗口边缘缩放方向
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResizeDirection {
@@ -621,4 +754,112 @@ fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
     let g = u8::from_str_radix(&s[2..4], 16).ok()?;
     let b = u8::from_str_radix(&s[4..6], 16).ok()?;
     Some((r, g, b))
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_apply_window_icon_zero_hwnd_is_noop() {
+        apply_window_icon(0);
+    }
+
+    #[test]
+    fn test_apply_window_icon_binds_small_big_and_class_icons() {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, GetClassLongPtrW, RegisterClassExW,
+            SendMessageW, UnregisterClassW, GCLP_HICON, GCLP_HICONSM, HICON, ICON_BIG, ICON_SMALL,
+            ICON_SMALL2, WM_GETICON, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+
+        unsafe extern "system" fn test_wndproc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        let first = load_cached_app_icon(16, 16).expect("测试进程应能加载内置主图标资源");
+        let second = load_cached_app_icon(16, 16).expect("二次加载应命中图标缓存");
+        assert_eq!(first, second, "同尺寸图标应复用进程内缓存句柄");
+
+        let class_name: Vec<u16> = OsStr::new("FlashMusicIconBindingTestClass")
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let hmodule = unsafe { GetModuleHandleW(None).expect("获取当前模块句柄失败") };
+        let hinst = HINSTANCE(hmodule.0);
+
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(test_wndproc),
+            hInstance: hinst,
+            hIcon: HICON::default(),
+            hIconSm: HICON::default(),
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+            ..Default::default()
+        };
+        let atom = unsafe { RegisterClassExW(&wc) };
+        assert_ne!(atom, 0, "注册临时测试窗口类失败");
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR(class_name.as_ptr()),
+                WS_POPUP,
+                0,
+                0,
+                16,
+                16,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .expect("创建临时测试窗口失败")
+        };
+
+        apply_window_icon(hwnd.0 as isize);
+
+        unsafe {
+            let icon_small = SendMessageW(
+                hwnd,
+                WM_GETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(0)),
+            );
+            let icon_small2 = SendMessageW(
+                hwnd,
+                WM_GETICON,
+                Some(WPARAM(ICON_SMALL2 as usize)),
+                Some(LPARAM(0)),
+            );
+            let icon_big = SendMessageW(
+                hwnd,
+                WM_GETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(0)),
+            );
+            let class_hicon_sm = GetClassLongPtrW(hwnd, GCLP_HICONSM);
+            let class_hicon = GetClassLongPtrW(hwnd, GCLP_HICON);
+
+            assert_ne!(icon_small.0, 0, "WM_GETICON(ICON_SMALL) 不应为空");
+            assert_ne!(icon_small2.0, 0, "WM_GETICON(ICON_SMALL2) 不应为空");
+            assert_ne!(icon_big.0, 0, "WM_GETICON(ICON_BIG) 不应为空");
+            assert_ne!(class_hicon_sm, 0, "GCLP_HICONSM 不应为空");
+            assert_ne!(class_hicon, 0, "GCLP_HICON 不应为空");
+
+            let _ = DestroyWindow(hwnd);
+            let _ = UnregisterClassW(PCWSTR(class_name.as_ptr()), Some(hinst));
+        }
+    }
 }

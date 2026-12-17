@@ -1494,6 +1494,7 @@ impl App {
                     match handle.as_raw() {
                         RawWindowHandle::Win32(win32) => {
                             let hwnd = win32.hwnd.get();
+                            win::apply_window_icon(hwnd);
                             win::apply_win11_rounded_corners(hwnd);
                             win::enable_window_ime(hwnd);
                             win::force_window_foreground(hwnd);

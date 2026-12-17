@@ -1669,10 +1669,8 @@ impl App {
                 window::close(id)
             }
             Message::ToggleSettings => {
-                if !self.show_settings {
-                    // 进入设置页前关闭在线结果面板并停止其试听
-                    self.close_online_search();
-                }
+                // 进入/退出设置页时保留当前联网搜索结果与状态，返回歌曲列表后继续显示；
+                // 只有插件本身被禁用/卸载/重载或搜索词变化时才清理。
                 self.show_settings = !self.show_settings;
                 self.font_picker_open = false;
                 if !self.show_settings {

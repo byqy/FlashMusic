@@ -269,6 +269,23 @@ pub fn parse_release_response(
     }))
 }
 
+fn strip_github_tag_prefix<'a>(location: &'a str, owner: &str, repo: &str) -> Option<&'a str> {
+    let trimmed = location.trim();
+    let abs = if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+        format!("https://github.com{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    let expected = format!("https://github.com/{owner}/{repo}/releases/tag/");
+    let lower_abs = abs.to_ascii_lowercase();
+    let lower_exp = expected.to_ascii_lowercase();
+    if lower_abs.starts_with(&lower_exp) {
+        let offset = expected.len();
+        return Some(&trimmed[trimmed.len().saturating_sub(abs.len() - offset)..]);
+    }
+    None
+}
+
 /// 从 `https://github.com/byqy/FlashMusic/releases/latest` 的 `302 Location` 重定向 URL 解析最新版本
 ///
 /// 该路径属于普通网页重定向，不受 GitHub REST API 每 IP 每小时 60 次匿名限流影响。
@@ -277,9 +294,7 @@ pub fn parse_release_redirect_location(
     current_version: &str,
 ) -> Result<UpdateCheckOutcome, String> {
     let trimmed = location.trim();
-    let expected_prefix = "https://github.com/byqy/FlashMusic/releases/tag/";
-    let rest = trimmed
-        .strip_prefix(expected_prefix)
+    let rest = strip_github_tag_prefix(trimmed, "byqy", "FlashMusic")
         .ok_or_else(|| format!("重定向地址不在预期仓库路径: {trimmed}"))?;
     let tag_part = rest
         .split(['?', '#', '/'])
@@ -444,9 +459,7 @@ pub fn parse_plugin_redirect_location(
     current_version: Option<&str>,
 ) -> Result<UpdateCheckOutcome, String> {
     let trimmed = location.trim();
-    let expected_prefix = format!("https://github.com/{owner}/{repo}/releases/tag/");
-    let rest = trimmed
-        .strip_prefix(&expected_prefix)
+    let rest = strip_github_tag_prefix(trimmed, owner, repo)
         .ok_or_else(|| format!("插件重定向地址不在预期仓库路径: {trimmed}"))?;
     let tag_part = rest
         .split(['?', '#', '/'])
@@ -625,7 +638,7 @@ struct ParsedUrl {
     path_and_query: String,
 }
 
-/// 严格校验 HTTPS 更新链接并限定在 GitHub 官方域名白名单内（拒绝 `http://`、`@`、`#` 与控制字符）
+/// 严格校验 HTTPS 更新链接并限定在 GitHub 官方域名白名单与 443 端口内（拒绝 `http://`、`@`、`#` 与控制字符）
 fn parse_http_url(url: &str) -> Result<ParsedUrl, String> {
     let trimmed = url.trim();
     if trimmed
@@ -634,12 +647,19 @@ fn parse_http_url(url: &str) -> Result<ParsedUrl, String> {
     {
         return Err("更新链接包含非法字符".to_string());
     }
-    let rest = trimmed
-        .strip_prefix("https://")
-        .ok_or_else(|| "仅允许使用 HTTPS 协议的更新链接".to_string())?;
-    let (authority, path_and_query) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
+    if trimmed.len() < 8 || !trimmed[..8].eq_ignore_ascii_case("https://") {
+        return Err("仅允许使用 HTTPS 协议的更新链接".to_string());
+    }
+    let rest = &trimmed[8..];
+    let (authority, path_and_query) = match rest.find(['/', '?']) {
+        Some(idx) => {
+            if rest.as_bytes()[idx] == b'?' {
+                (&rest[..idx], format!("/{}", &rest[idx..]))
+            } else {
+                (&rest[..idx], rest[idx..].to_string())
+            }
+        }
+        None => (rest, "/".to_string()),
     };
     if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
         return Err("无效的更新服务器地址".to_string());
@@ -653,14 +673,85 @@ fn parse_http_url(url: &str) -> Result<ParsedUrl, String> {
         }
         None => (authority.to_ascii_lowercase(), 443),
     };
+    if port != 443 {
+        return Err(format!("安全拦截：不允许的更新服务器端口 ({port})"));
+    }
     if !ALLOWED_GITHUB_HOSTS.contains(&host.as_str()) {
         return Err(format!("安全拦截：不允许的更新服务器域名 ({host})"));
     }
     Ok(ParsedUrl {
         host,
         port,
-        path_and_query: path_and_query.to_string(),
+        path_and_query,
     })
+}
+
+/// 将重定向 Location（支持绝对 URL、`//host/...`、`/path` 及相对路径）解析为完整 URL
+fn resolve_redirect_url(base: &ParsedUrl, location: &str) -> String {
+    let loc = location.trim();
+    if loc.len() >= 8 && loc[..8].eq_ignore_ascii_case("https://")
+        || loc.len() >= 7 && loc[..7].eq_ignore_ascii_case("http://")
+    {
+        return loc.to_string();
+    }
+    if loc.starts_with("//") {
+        return format!("https:{loc}");
+    }
+    if loc.starts_with('/') {
+        return format!("https://{}{loc}", base.host);
+    }
+    let base_path = base.path_and_query.split('?').next().unwrap_or("/");
+    let parent = match base_path.rfind('/') {
+        Some(idx) => &base_path[..=idx],
+        None => "/",
+    };
+    format!("https://{}{parent}{loc}", base.host)
+}
+
+#[cfg(target_os = "windows")]
+fn query_location_header(request: *mut core::ffi::c_void) -> Result<String, String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+    use windows::Win32::Networking::WinHttp::{WinHttpQueryHeaders, WINHTTP_QUERY_LOCATION};
+
+    const MAX_LOCATION_BYTES: usize = 16 * 1024;
+    let mut byte_len = 0u32;
+    let first = unsafe {
+        WinHttpQueryHeaders(
+            request,
+            WINHTTP_QUERY_LOCATION,
+            PCWSTR::null(),
+            None,
+            &mut byte_len,
+            std::ptr::null_mut(),
+        )
+    };
+    if let Err(e) = first {
+        if e.code() != ERROR_INSUFFICIENT_BUFFER.into() {
+            return Err(format!("读取重定向 Location 长度失败: {e}"));
+        }
+    }
+    if byte_len == 0 || (byte_len as usize) > MAX_LOCATION_BYTES {
+        return Err("重定向 Location 头长度异常".to_string());
+    }
+    let mut loc_buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+    let mut actual_len = (loc_buf.len() * 2) as u32;
+    unsafe {
+        WinHttpQueryHeaders(
+            request,
+            WINHTTP_QUERY_LOCATION,
+            PCWSTR::null(),
+            Some(loc_buf.as_mut_ptr().cast()),
+            &mut actual_len,
+            std::ptr::null_mut(),
+        )
+        .map_err(|e| format!("读取重定向 Location 失败: {e}"))?;
+    }
+    let chars = (actual_len as usize / 2).min(loc_buf.len());
+    Ok(String::from_utf16_lossy(&loc_buf[..chars])
+        .trim()
+        .trim_end_matches('\0')
+        .to_string())
 }
 
 #[cfg(target_os = "windows")]
@@ -673,10 +764,8 @@ fn open_winhttp_request(
         WinHttpAddRequestHeaders, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
         WinHttpQueryHeaders, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
         WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
-        WINHTTP_DISABLE_REDIRECTS, WINHTTP_ENABLE_SSL_REVOCATION, WINHTTP_FLAG_SECURE,
-        WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_OPTION_ENABLE_FEATURE,
-        WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
-        WINHTTP_QUERY_STATUS_CODE,
+        WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE,
+        WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
     };
 
     let mut current_url = url.to_string();
@@ -725,20 +814,15 @@ fn open_winhttp_request(
         }
         let request = WinHttpHandle(request);
 
-        // 禁用自动重定向并开启证书吊销检查，每一跳均强制经过 HTTPS 与域名白名单校验
+        // 强制禁用自动重定向，每一跳均经过 HTTPS 与域名白名单校验（不强开在线 OCSP/CRL 吊销检查以防代理/内网受阻）
         let disable_bytes = WINHTTP_DISABLE_REDIRECTS.to_ne_bytes();
-        let enable_bytes = WINHTTP_ENABLE_SSL_REVOCATION.to_ne_bytes();
         unsafe {
-            let _ = WinHttpSetOption(
+            WinHttpSetOption(
                 Some(request.0),
                 WINHTTP_OPTION_DISABLE_FEATURE,
                 Some(&disable_bytes),
-            );
-            let _ = WinHttpSetOption(
-                Some(request.0),
-                WINHTTP_OPTION_ENABLE_FEATURE,
-                Some(&enable_bytes),
-            );
+            )
+            .map_err(|e| format!("禁用自动重定向失败: {e}"))?;
         }
 
         if accept_github_json {
@@ -774,25 +858,8 @@ fn open_winhttp_request(
         }
 
         if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
-            let mut loc_buf = [0u16; 2048];
-            let mut byte_len = (loc_buf.len() * 2) as u32;
-            unsafe {
-                WinHttpQueryHeaders(
-                    request.0,
-                    WINHTTP_QUERY_LOCATION,
-                    PCWSTR::null(),
-                    Some(loc_buf.as_mut_ptr().cast()),
-                    &mut byte_len,
-                    std::ptr::null_mut(),
-                )
-                .map_err(|e| format!("读取重定向 Location 失败: {e}"))?;
-            }
-            let chars = (byte_len as usize) / 2;
-            let next_loc = String::from_utf16_lossy(&loc_buf[..chars])
-                .trim()
-                .trim_end_matches('\0')
-                .to_string();
-            current_url = next_loc;
+            let next_loc = query_location_header(request.0)?;
+            current_url = resolve_redirect_url(&parsed, &next_loc);
             continue;
         }
 
@@ -832,8 +899,7 @@ fn winhttp_head_redirect_location(url: &str) -> Result<String, String> {
         WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
         WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE,
-        WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
-        WINHTTP_QUERY_STATUS_CODE,
+        WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
     };
 
     let parsed = parse_http_url(url)?;
@@ -880,14 +946,15 @@ fn winhttp_head_redirect_location(url: &str) -> Result<String, String> {
     }
     let request = WinHttpHandle(request);
 
-    // 禁用自动重定向，直接读取 302 Location 头中的目标 tag URL
+    // 强制禁用自动重定向，直接读取 302 Location 头中的目标 tag URL
     let disable_bytes = WINHTTP_DISABLE_REDIRECTS.to_ne_bytes();
     unsafe {
-        let _ = WinHttpSetOption(
+        WinHttpSetOption(
             Some(request.0),
             WINHTTP_OPTION_DISABLE_FEATURE,
             Some(&disable_bytes),
-        );
+        )
+        .map_err(|e| format!("禁用自动重定向失败: {e}"))?;
         WinHttpSendRequest(request.0, None, None, 0, 0, 0)
             .map_err(|e| format!("发送重定向探测请求失败: {e}"))?;
         WinHttpReceiveResponse(request.0, std::ptr::null_mut())
@@ -911,22 +978,7 @@ fn winhttp_head_redirect_location(url: &str) -> Result<String, String> {
         return Err(format!("重定向探测返回非预期状态码 HTTP {status_code}"));
     }
 
-    let mut loc_buf = [0u16; 1024];
-    let mut byte_len = (loc_buf.len() * 2) as u32;
-    unsafe {
-        WinHttpQueryHeaders(
-            request.0,
-            WINHTTP_QUERY_LOCATION,
-            PCWSTR::null(),
-            Some(loc_buf.as_mut_ptr().cast()),
-            &mut byte_len,
-            std::ptr::null_mut(),
-        )
-        .map_err(|e| format!("读取 Location 头失败: {e}"))?;
-    }
-    let chars = (byte_len as usize) / 2;
-    let location = String::from_utf16_lossy(&loc_buf[..chars]);
-    Ok(location.trim().trim_end_matches('\0').to_string())
+    query_location_header(request.0)
 }
 
 #[cfg(target_os = "windows")]
@@ -1271,5 +1323,28 @@ mod tests {
         assert!(parse_http_url("https://user@github.com/byqy/FlashMusic").is_err());
         assert!(parse_http_url("https://github.com/byqy/FlashMusic#frag").is_err());
         assert!(parse_http_url("https://github.com/byqy/FlashMusic\r\nEvil").is_err());
+        assert!(parse_http_url("HTTPS://github.com/byqy/FlashMusic").is_ok());
+        assert_eq!(
+            parse_http_url("https://github.com?foo=bar")
+                .unwrap()
+                .path_and_query,
+            "/?foo=bar"
+        );
+        assert!(parse_http_url("https://github.com:8080/byqy/FlashMusic").is_err());
+        assert!(parse_http_url("https://github.com:0/byqy/FlashMusic").is_err());
+
+        let base = parse_http_url("https://github.com/byqy/FlashMusic/releases/latest").unwrap();
+        assert_eq!(
+            resolve_redirect_url(&base, "/byqy/FlashMusic/releases/tag/v1.5.0"),
+            "https://github.com/byqy/FlashMusic/releases/tag/v1.5.0"
+        );
+        assert_eq!(
+            resolve_redirect_url(&base, "//objects.githubusercontent.com/a.exe"),
+            "https://objects.githubusercontent.com/a.exe"
+        );
+        assert!(
+            parse_release_redirect_location("/BYQY/flashmusic/releases/tag/v1.5.0", "1.4.0")
+                .is_ok()
+        );
     }
 }

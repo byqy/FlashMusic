@@ -159,11 +159,13 @@ fn find_registered_app_name() -> Option<String> {
 
     let mut found = None;
     let mut idx = 0u32;
+    const MAX_REG_NAME_UNITS: usize = 4096;
+    const MAX_REG_DATA_BYTES: usize = 16 * 1024;
+    let mut name_buf = vec![0u16; 256];
+    let mut data_buf = vec![0u8; 1024];
     loop {
-        let mut name_buf = [0u16; 256];
         let mut name_len = name_buf.len() as u32;
         let mut val_type = 0u32;
-        let mut data_buf = [0u8; 1024];
         let mut data_len = data_buf.len() as u32;
         let err = unsafe {
             RegEnumValueW(
@@ -178,6 +180,20 @@ fn find_registered_app_name() -> Option<String> {
             )
         };
         if err == windows::Win32::Foundation::ERROR_MORE_DATA {
+            let need_data = (data_len as usize).min(MAX_REG_DATA_BYTES);
+            let mut grew = false;
+            if need_data > data_buf.len() {
+                data_buf.resize(need_data, 0);
+                grew = true;
+            }
+            if name_len as usize + 1 >= name_buf.len() && name_buf.len() < MAX_REG_NAME_UNITS {
+                let next = (name_buf.len() * 2).min(MAX_REG_NAME_UNITS);
+                name_buf.resize(next, 0);
+                grew = true;
+            }
+            if grew {
+                continue;
+            }
             idx += 1;
             continue;
         }

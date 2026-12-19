@@ -464,6 +464,7 @@ impl App {
         self.palette = self.resolve_current_palette();
         self.cached_iced_theme = self.palette.to_iced_theme();
         self.texts = texts(resolve_language(&self.state.language));
+        self.rebuild_filtered_fonts_cache();
         self.refresh_mounted_slots();
         self.sync_tray_and_taskbar(true);
     }

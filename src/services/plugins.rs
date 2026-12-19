@@ -873,14 +873,18 @@ fn is_dangerous_root(path: &Path) -> bool {
     false
 }
 
-/// 校验插件 ID 合法性（仅允许小写 ASCII 字母数字与 `-`/`_`，长度 1..=64，拒绝保留设备名，防大小写碰撞覆盖）
+/// 校验插件 ID 合法性（允许 ASCII 字母数字与 `-`/`_`，长度 1..=64，拒绝保留设备名；兼容旧版大写 ID 扫描与卸载）
 pub fn is_valid_plugin_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
         && !is_windows_reserved_name(id)
         && id
             .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn is_lowercase_plugin_id(id: &str) -> bool {
+    is_valid_plugin_id(id) && id.bytes().all(|b| !b.is_ascii_uppercase())
 }
 
 /// 获取插件根目录（%APPDATA%\xyz.byqy.flashmusic\plugins）
@@ -1216,6 +1220,39 @@ pub fn parse_final_ndjson_effects(stdout: &str) -> Result<Vec<HostEffect>, Strin
     last_final.unwrap_or_else(|| Err("插件未返回有效的 JSON 响应".to_string()))
 }
 
+/// 解析并校验插件可执行命令路径（拦截 UNC、`C:evil.exe`、ADS、`..` 及越界软链；返回非 verbatim 路径以兼容 `.bat`/`.cmd`）
+fn resolve_plugin_command(plugin_dir: &Path, program: &str) -> Result<String, String> {
+    if program.starts_with(r"\\") || program.starts_with("//") {
+        return Err("安全拦截：禁止从网络路径启动插件".to_string());
+    }
+    if program.contains(':') {
+        return Err("安全拦截：插件启动路径禁止包含盘符或冒号".to_string());
+    }
+    let prog_path = Path::new(program);
+    if prog_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
+    {
+        return Err("安全拦截：插件启动路径禁止包含越界组件".to_string());
+    }
+    let has_sep = program.contains('/') || program.contains('\\');
+    let candidate = plugin_dir.join(program);
+    if candidate.is_file() {
+        let canon_dir =
+            fs::canonicalize(plugin_dir).map_err(|e| format!("无法解析插件目录: {e}"))?;
+        let canon_cand =
+            fs::canonicalize(&candidate).map_err(|e| format!("无法解析插件程序: {e}"))?;
+        if !canon_cand.starts_with(&canon_dir) {
+            return Err("安全拦截：插件可执行文件越出插件目录".to_string());
+        }
+        Ok(candidate.to_string_lossy().to_string())
+    } else if has_sep {
+        Err(format!("安全拦截：插件可执行文件不存在 ({program})"))
+    } else {
+        Ok(program.to_string())
+    }
+}
+
 /// 执行一次插件子进程调用，支持流式进度回传、stdout 字节上限与超时强杀
 async fn run_plugin_process(
     plugin: &PluginPack,
@@ -1229,57 +1266,51 @@ async fn run_plugin_process(
         .split_first()
         .ok_or_else(|| "该插件为纯声明式插件，未配置可执行命令".to_string())?;
 
-    // 严禁 UNC 网络路径（防 SMB NTLM 泄漏与远程执行）和越界相对路径
-    if program.starts_with(r"\\") || program.starts_with("//") {
-        return Err("安全拦截：禁止从网络路径启动插件".to_string());
-    }
-    let has_sep = program.contains('/') || program.contains('\\');
-    if has_sep
-        && Path::new(program)
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-    {
-        return Err("安全拦截：插件启动路径禁止包含 ..".to_string());
-    }
-
-    // 优先将相对路径解析到插件目录内，若含路径分隔符则必须位于插件目录内
-    let resolved_program = {
-        let candidate = plugin.dir.join(program);
-        if candidate.is_file() {
-            if has_sep {
-                let canon_dir =
-                    fs::canonicalize(&plugin.dir).map_err(|e| format!("无法解析插件目录: {e}"))?;
-                let canon_cand =
-                    fs::canonicalize(&candidate).map_err(|e| format!("无法解析插件程序: {e}"))?;
-                if !canon_cand.starts_with(&canon_dir) {
-                    return Err("安全拦截：插件可执行文件越出插件目录".to_string());
-                }
-                canon_cand.to_string_lossy().to_string()
-            } else {
-                candidate.to_string_lossy().to_string()
-            }
-        } else if has_sep {
-            return Err(format!("安全拦截：插件可执行文件不存在 ({program})"));
-        } else {
-            program.clone()
-        }
-    };
+    let resolved_program = resolve_plugin_command(&plugin.dir, program)?;
 
     let mut cmd = Command::new(&resolved_program);
     cmd.env_clear();
-    for var in [
+    const ALLOWED_ENV_VARS: &[&str] = &[
         "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "WINDIR",
         "PATH",
-        "TEMP",
-        "TMP",
         "PATHEXT",
         "COMSPEC",
+        "TEMP",
+        "TMP",
         "USERPROFILE",
         "APPDATA",
         "LOCALAPPDATA",
-    ] {
-        if let Some(val) = std::env::var_os(var) {
-            cmd.env(var, val);
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "HOME",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "COMMONPROGRAMFILES",
+        "PROCESSOR_ARCHITECTURE",
+        "NUMBER_OF_PROCESSORS",
+        "OS",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "PYTHONUTF8",
+        "PYTHONIOENCODING",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+    ];
+    for (key, val) in std::env::vars_os() {
+        if let Some(k) = key.to_str() {
+            if ALLOWED_ENV_VARS
+                .iter()
+                .any(|allowed| k.eq_ignore_ascii_case(allowed))
+            {
+                cmd.env(key, val);
+            }
         }
     }
     cmd.args(args)
@@ -1306,43 +1337,68 @@ async fn run_plugin_process(
 
     let plugin_id = plugin.id.clone();
     let io_fut = async move {
-        if let Some(mut stdin) = stdin_opt {
-            let _ = stdin.write_all(req_line.as_bytes()).await;
-            let _ = stdin.write_all(b"\n").await;
-            let _ = stdin.shutdown().await;
-        }
-        // 使用 AsyncReadExt::take 限制原始 stdout 总字节数，彻底防止无换行符单行绕过 OOM 护栏
-        let bounded = tokio::io::AsyncReadExt::take(stdout, (MAX_STDOUT_BYTES + 1) as u64);
-        let mut lines = BufReader::new(bounded).lines();
-        let mut total_bytes: usize = 0;
-        let mut last_final: Option<Result<Vec<HostEffect>, String>> = None;
+        let write_fut = async move {
+            if let Some(mut stdin) = stdin_opt {
+                let _ = stdin.write_all(req_line.as_bytes()).await;
+                let _ = stdin.write_all(b"\n").await;
+                let _ = stdin.shutdown().await;
+            }
+        };
+        let read_fut = async move {
+            let bounded = tokio::io::AsyncReadExt::take(stdout, (MAX_STDOUT_BYTES + 1) as u64);
+            let mut reader = BufReader::new(bounded);
+            let mut line_buf = Vec::new();
+            let mut total_bytes: usize = 0;
+            let mut last_final: Option<Result<Vec<HostEffect>, String>> = None;
 
-        while let Ok(Some(line)) = lines.next_line().await {
-            total_bytes = total_bytes.saturating_add(line.len() + 1);
-            if total_bytes > MAX_STDOUT_BYTES {
-                let _ = child.kill().await;
-                return Err("安全拦截：插件输出超过 4 MB 上限".to_string());
-            }
-            match parse_ndjson_line(&line) {
-                NdjsonLine::Progress { progress, message } => {
-                    if let Some((request_id, ref tx)) = progress_tx {
-                        let _ = tx.send(PluginStreamEvent::Progress {
-                            request_id,
-                            plugin_id: plugin_id.clone(),
-                            progress,
-                            message,
-                        });
-                        crate::win::notify_background_wake();
+            loop {
+                line_buf.clear();
+                let n = match reader.read_until(b'\n', &mut line_buf).await {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(_) => break,
+                };
+                total_bytes = total_bytes.saturating_add(n);
+                if total_bytes > MAX_STDOUT_BYTES {
+                    drop(reader);
+                    return Err("安全拦截：插件输出超过 4 MB 上限".to_string());
+                }
+                let line_str = String::from_utf8_lossy(&line_buf);
+                let line = line_str.trim_end_matches(['\r', '\n']);
+                match parse_ndjson_line(line) {
+                    NdjsonLine::Progress { progress, message } => {
+                        if let Some((request_id, ref tx)) = progress_tx {
+                            let _ = tx.send(PluginStreamEvent::Progress {
+                                request_id,
+                                plugin_id: plugin_id.clone(),
+                                progress,
+                                message,
+                            });
+                            crate::win::notify_background_wake();
+                        }
                     }
+                    NdjsonLine::Final(res) => {
+                        last_final = Some(res);
+                    }
+                    NdjsonLine::Ignored => {}
                 }
-                NdjsonLine::Final(res) => {
-                    last_final = Some(res);
-                }
-                NdjsonLine::Ignored => {}
+            }
+            drop(reader);
+            Ok(last_final)
+        };
+        let writer_handle = tokio::spawn(write_fut);
+        let read_res = read_fut.await;
+        writer_handle.abort();
+        match read_res {
+            Ok(last_final) => {
+                let _ = child.wait().await;
+                last_final.unwrap_or_else(|| Err("插件未返回有效的 JSON 响应".to_string()))
+            }
+            Err(err) => {
+                let _ = child.kill().await;
+                Err(err)
             }
         }
-        let _ = child.wait().await;
-        last_final.unwrap_or_else(|| Err("插件未返回有效的 JSON 响应".to_string()))
     };
 
     let clamped_timeout = timeout_ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS);
@@ -1576,9 +1632,9 @@ pub fn install_plugin_archive_with_expected_id(
             .and_then(|s| s.to_str())
             .map(str::to_string)
     });
-    let plugin_id = if is_valid_plugin_id(&manifest.id) {
+    let plugin_id = if is_lowercase_plugin_id(&manifest.id) {
         manifest.id.clone()
-    } else if let Some(fb) = fallback_id.filter(|id| is_valid_plugin_id(id)) {
+    } else if let Some(fb) = fallback_id.filter(|id| is_lowercase_plugin_id(id)) {
         manifest.id = fb.clone();
         fb
     } else {
@@ -1802,7 +1858,9 @@ mod tests {
     fn valid_plugin_id_checks() {
         assert!(is_valid_plugin_id("aurora-night"));
         assert!(is_valid_plugin_id("my_plugin_01"));
-        assert!(!is_valid_plugin_id("my_Plugin_01"));
+        assert!(is_valid_plugin_id("my_Plugin_01"));
+        assert!(is_lowercase_plugin_id("my_plugin_01"));
+        assert!(!is_lowercase_plugin_id("my_Plugin_01"));
         assert!(!is_valid_plugin_id("con"));
         assert!(!is_valid_plugin_id("nul"));
         assert!(!is_valid_plugin_id(""));
@@ -2283,6 +2341,12 @@ mod tests {
         assert!(sanitize_archive_rel_path("CON.txt").is_err());
         assert!(sanitize_archive_rel_path("sub/NUL").is_err());
         assert!(sanitize_archive_rel_path("sub/ok.txt").is_ok());
+
+        // 拦截驱动器相对路径、ADS 冒号、UNC 与父目录穿越
+        assert!(resolve_plugin_command(&root, "C:evil.exe").is_err());
+        assert!(resolve_plugin_command(&root, r"\\server\share\evil.exe").is_err());
+        assert!(resolve_plugin_command(&root, "../evil.exe").is_err());
+        assert!(resolve_plugin_command(&root, "foo:bar.exe").is_err());
 
         // 预期插件 ID 不匹配必须被拦截
         let mismatch_pkg = root.join("mismatch.fmplugin");

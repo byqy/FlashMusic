@@ -15,16 +15,15 @@ mod imp {
     use std::time::Duration;
     use windows::core::{GUID, PCWSTR};
     use windows::Win32::Media::MediaFoundation::{
-        IMFSourceReader, MFAudioFormat_Float, MFCreateMFByteStreamOnStream, MFCreateMediaType,
+        IMFSourceReader, MFAudioFormat_Float, MFCreateFile, MFCreateMediaType,
         MFCreateSourceReaderFromByteStream, MFMediaType_Audio, MFStartup, MFSTARTUP_NOSOCKET,
-        MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
-        MF_PD_DURATION, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
-        MF_SOURCE_READERF_ERROR, MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
-        MF_VERSION,
+        MF_ACCESSMODE_READ, MF_FILEFLAGS_NONE, MF_MT_AUDIO_NUM_CHANNELS,
+        MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+        MF_OPENMODE_FAIL_IF_NOT_EXIST, MF_PD_DURATION, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
+        MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR,
+        MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_MEDIASOURCE, MF_VERSION,
     };
     use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-    use windows::Win32::System::Com::STGM_READ;
-    use windows::Win32::UI::Shell::SHCreateStreamOnFileEx;
 
     const AUDIO_STREAM: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
     const MEDIA_SOURCE: u32 = MF_SOURCE_READER_MEDIASOURCE.0 as u32;
@@ -48,11 +47,14 @@ mod imp {
             .chain(std::iter::once(0))
             .collect();
         unsafe {
-            // 使用本地文件字节流打开，避免 MFCreateSourceReaderFromURL 解析远程 URL 或误解释 `#`/`%`
-            let stream = SHCreateStreamOnFileEx(PCWSTR(wide.as_ptr()), STGM_READ.0, 0, false, None)
-                .map_err(|e| format!("Media Foundation 打开文件失败: {e}"))?;
-            let byte_stream = MFCreateMFByteStreamOnStream(&stream)
-                .map_err(|e| format!("Media Foundation 创建字节流失败: {e}"))?;
+            // 使用 MFCreateFile（以 FILE_SHARE_READ 共享打开并自动设置 MF_BYTESTREAM_ORIGIN_NAME，不解析远程 URL）
+            let byte_stream = MFCreateFile(
+                MF_ACCESSMODE_READ,
+                MF_OPENMODE_FAIL_IF_NOT_EXIST,
+                MF_FILEFLAGS_NONE,
+                PCWSTR(wide.as_ptr()),
+            )
+            .map_err(|e| format!("Media Foundation 打开文件失败: {e}"))?;
             let reader = MFCreateSourceReaderFromByteStream(&byte_stream, None)
                 .map_err(|e| format!("Media Foundation 创建解码器失败: {e}"))?;
 
@@ -171,14 +173,48 @@ mod imp {
                         return false;
                     }
                     if (flags
-                        & (MF_SOURCE_READERF_ENDOFSTREAM.0
-                            | MF_SOURCE_READERF_ERROR.0
-                            | MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0)
-                            as u32)
+                        & (MF_SOURCE_READERF_ENDOFSTREAM.0 | MF_SOURCE_READERF_ERROR.0) as u32)
                         != 0
                     {
                         self.eof = true;
                         return false;
+                    }
+                    // 格式变更通知为正常行为（AAC/WMA/MP3 首帧常触发），重新确认浮点 PCM 输出与声道/采样率后继续读取
+                    if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 {
+                        if let Ok(actual) = reader.GetCurrentMediaType(AUDIO_STREAM) {
+                            let is_float = actual
+                                .GetGUID(&MF_MT_SUBTYPE)
+                                .is_ok_and(|g| g == MFAudioFormat_Float);
+                            if !is_float {
+                                if let Ok(out_type) = MFCreateMediaType() {
+                                    let _ = out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+                                    let _ = out_type.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float);
+                                    let _ =
+                                        reader.SetCurrentMediaType(AUDIO_STREAM, None, &out_type);
+                                }
+                            }
+                            if let Ok(cur_type) = reader.GetCurrentMediaType(AUDIO_STREAM) {
+                                if let Ok(ch) = cur_type.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS) {
+                                    if ch > 0 {
+                                        self.channels = ch as u16;
+                                    }
+                                }
+                                if let Ok(sr) = cur_type.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)
+                                {
+                                    if sr > 0 {
+                                        self.sample_rate = sr;
+                                    }
+                                }
+                            }
+                        }
+                        if sample_opt.is_none() {
+                            empty_retries += 1;
+                            if empty_retries >= MAX_EMPTY_READ_RETRIES {
+                                self.eof = true;
+                                return false;
+                            }
+                            continue;
+                        }
                     }
                     let Some(sample) = sample_opt else {
                         empty_retries += 1;

@@ -352,6 +352,8 @@ impl AudioEngine {
                 .current_position()
                 .filter(|p| *p > 0.0)
                 .unwrap_or(fallback_pos);
+            // 静默卡死恢复必须强制销毁并重建 WASAPI OutputStream，避免 load_and_play 复用卡死流
+            self.output = None;
             return self.load_and_play(&path, resume_pos, volume).is_ok();
         }
         false
@@ -393,6 +395,8 @@ impl AudioEngine {
         // 若当前音频输出流已失效（报错/切换设备/try_seek 超时），自动在最新默认音频设备上重建并定位继续
         if let Some((was_paused, vol)) = need_recover {
             if let Some(path) = self.loaded_path.clone() {
+                // try_seek 超时/流异常恢复必须强制重建 WASAPI OutputStream
+                self.output = None;
                 if self.load_and_play(&path, target_secs, vol).is_ok() && was_paused {
                     self.pause();
                 }

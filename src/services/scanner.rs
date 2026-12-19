@@ -54,6 +54,16 @@ pub fn track_from_path(path: &Path) -> Track {
     }
 }
 
+fn entry_kind(entry: &fs::DirEntry, path: &Path) -> Option<(bool, bool)> {
+    let ft = entry.file_type().ok()?;
+    if ft.is_symlink() {
+        let meta = fs::metadata(path).ok()?;
+        Some((meta.is_dir(), meta.is_file()))
+    } else {
+        Some((ft.is_dir(), ft.is_file()))
+    }
+}
+
 fn scan_recursive(dir: &Path, depth: usize, out: &mut Vec<Track>) {
     if depth > MAX_DEPTH {
         return;
@@ -63,13 +73,13 @@ fn scan_recursive(dir: &Path, depth: usize, out: &mut Vec<Track>) {
         Err(_) => return,
     };
     for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
+        let path = entry.path();
+        let Some((is_dir, is_file)) = entry_kind(&entry, &path) else {
             continue;
         };
-        let path = entry.path();
-        if ft.is_dir() {
+        if is_dir {
             scan_recursive(&path, depth + 1, out);
-        } else if ft.is_file() && is_audio_file(&path) {
+        } else if is_file && is_audio_file(&path) {
             out.push(track_from_path(&path));
         }
     }
@@ -100,16 +110,16 @@ pub async fn scan_folders_async(folders: Vec<String>) -> ScanResult {
         })
 }
 
-/// 异步扫描文件夹并同时在后台线程池校验已有曲目磁盘存在性
+/// 异步扫描文件夹并同时在后台线程池校验已有曲目磁盘存在性（返回路径-存在性配对，防并发修改错位）
 pub async fn scan_folders_with_missing_check_async(
     folders: Vec<String>,
     existing_paths: Vec<String>,
-) -> (ScanResult, Vec<bool>) {
-    let fallback_len = existing_paths.len();
+) -> (ScanResult, Vec<(String, bool)>) {
     tokio::task::spawn_blocking(move || {
         let scan = scan_folders_sync(&folders);
         let exists = check_paths_exist(&existing_paths);
-        (scan, exists)
+        let pairs = existing_paths.into_iter().zip(exists).collect();
+        (scan, pairs)
     })
     .await
     .unwrap_or_else(|_| {
@@ -118,7 +128,7 @@ pub async fn scan_folders_with_missing_check_async(
                 tracks: Vec::new(),
                 scanned: 0,
             },
-            vec![true; fallback_len],
+            Vec::new(),
         )
     })
 }
@@ -149,13 +159,13 @@ fn scan_lyric_recursive(dir: &Path, depth: usize, out: &mut Vec<LyricFile>) {
         Err(_) => return,
     };
     for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
+        let path = entry.path();
+        let Some((is_dir, is_file)) = entry_kind(&entry, &path) else {
             continue;
         };
-        let path = entry.path();
-        if ft.is_dir() {
+        if is_dir {
             scan_lyric_recursive(&path, depth + 1, out);
-        } else if ft.is_file() && is_lyric_file(&path) {
+        } else if is_file && is_lyric_file(&path) {
             let name = path
                 .file_stem()
                 .and_then(|s| s.to_str())

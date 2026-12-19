@@ -174,8 +174,8 @@ mod imp {
         SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA,
         SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ULW_ALPHA, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
         WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCRBUTTONUP,
-        WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     pub const WM_APP_CMD: u32 = WM_APP + 101;
@@ -952,6 +952,12 @@ mod imp {
                         actions.push(PendingWinAction::SetVisible(vis));
                         if vis {
                             dirty = true;
+                        } else {
+                            self.roll_started_at = None;
+                            self.leaving_lines = None;
+                            unsafe {
+                                let _ = KillTimer(Some(self.hwnd), TIMER_ROLL);
+                            }
                         }
                         self.sync_sweep_timer();
                     }
@@ -968,7 +974,8 @@ mod imp {
                             "{}|{}|{}|{}",
                             next.track_id, next.cur_time_ms, next.cur_text, next.next_text
                         );
-                        if !self.last_line_key.is_empty()
+                        if self.visible
+                            && !self.last_line_key.is_empty()
                             && self.last_line_key != next_key
                             && next.has_lyrics
                             && self.snapshot.has_lyrics
@@ -1028,21 +1035,17 @@ mod imp {
                     }
                     (false, Vec::new(), None)
                 });
-                // 在释放 RefCell 借用后再执行可能同步重入 wnd_proc 的 Win32 窗口操作
+                // 先处理不需要显示窗口的样式切换与关闭，并在显示窗口前完成最新帧渲染，避免闪出隐藏前旧帧
+                let mut need_render = dirty;
+                let mut show_after_render = false;
                 for act in actions {
                     match act {
                         PendingWinAction::SetVisible(vis) => {
                             if vis {
-                                let _ = SetWindowPos(
-                                    hwnd,
-                                    Some(HWND_TOPMOST),
-                                    0,
-                                    0,
-                                    0,
-                                    0,
-                                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                                );
+                                show_after_render = true;
+                                need_render = true;
                             } else {
+                                show_after_render = false;
                                 let _ = ShowWindow(hwnd, SW_HIDE);
                             }
                         }
@@ -1088,7 +1091,7 @@ mod imp {
                         }
                     }
                 }
-                if dirty {
+                if need_render {
                     CTX.with(|cell| {
                         if let Ok(mut guard) = cell.try_borrow_mut() {
                             if let Some(ref mut ctx) = *guard {
@@ -1096,6 +1099,17 @@ mod imp {
                             }
                         }
                     });
+                }
+                if show_after_render {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
                 }
                 LRESULT(0)
             }
@@ -1157,18 +1171,43 @@ mod imp {
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_CONTEXTMENU | WM_NCRBUTTONUP => LRESULT(0),
+            WM_SETTINGCHANGE => {
+                crate::win::mark_system_theme_changed();
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             WM_CLOSE => {
-                // Alt+F4：仅隐藏窗口并通知主状态机关闭开关，绝不销毁窗口也不影响主程序
+                // Alt+F4：仅隐藏窗口、停止动画定时器并重置锁定穿透态，绝不销毁窗口也不影响主程序
                 let _ = ShowWindow(hwnd, SW_HIDE);
+                let _ = KillTimer(Some(hwnd), TIMER_ROLL);
                 CTX.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
                         if let Some(ref mut ctx) = *guard {
                             ctx.visible = false;
+                            ctx.roll_started_at = None;
+                            ctx.leaving_lines = None;
+                            ctx.sync_sweep_timer();
+                            ctx.unlocked = false;
                             let _ = ctx.ev_tx.send(DesktopLyricsEvent::ClosedByUser);
                             crate::win::notify_background_wake();
                         }
                     }
                 });
+                UNLOCKED.with(|u| u.set(false));
+                let locked_ex = WS_EX_LAYERED.0
+                    | WS_EX_TOPMOST.0
+                    | WS_EX_TOOLWINDOW.0
+                    | WS_EX_TRANSPARENT.0
+                    | WS_EX_NOACTIVATE.0;
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, locked_ex as isize);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -1397,7 +1436,7 @@ mod imp {
             let _ = PostMessageW(Some(hwnd), WM_APP_CMD, WPARAM(0), LPARAM(0));
 
             let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }

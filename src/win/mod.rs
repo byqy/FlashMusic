@@ -18,11 +18,11 @@ pub fn background_wake_notifier() -> Arc<Notify> {
         .clone()
 }
 
-/// 唤醒 UI 订阅处理托盘/任务栏/桌面歌词/IPC/系统主题等异步事件
+/// 唤醒 UI 订阅处理托盘/任务栏/桌面歌词/IPC/系统主题等异步事件（若订阅尚未初始化则预存 permit，绝不丢唤醒）
 pub fn notify_background_wake() {
-    if let Some(n) = BG_WAKE_NOTIFY.get() {
-        n.notify_one();
-    }
+    BG_WAKE_NOTIFY
+        .get_or_init(|| Arc::new(Notify::new()))
+        .notify_one();
 }
 
 /// 标记系统深浅色主题或系统设置已变更并唤醒 UI
@@ -339,7 +339,12 @@ mod ime_hook {
                 }
             } else if msg == WM_NCDESTROY {
                 if is_main {
-                    HOOKED_HWND.store(0, Ordering::SeqCst);
+                    let _ = HOOKED_HWND.compare_exchange(
+                        hwnd.0 as isize,
+                        0,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    );
                 }
                 let _ = RemoveWindowSubclass(hwnd, Some(ime_subclass_proc), IME_SUBCLASS_ID);
             }

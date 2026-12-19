@@ -117,19 +117,27 @@ pub fn rename_track_file_on_disk(path: &str, new_name: &str) -> Result<RenameRes
     {
         use std::os::windows::ffi::OsStrExt;
         use windows::core::PCWSTR;
-        use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+        use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
         use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
 
-        let old_w: Vec<u16> = old
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let new_w: Vec<u16> = new_path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        let to_long_wide = |p: &Path| -> Vec<u16> {
+            let s = p.to_string_lossy();
+            let full = if s.len() >= 248 && !s.starts_with(r"\\?\") {
+                if let Some(unc) = s.strip_prefix(r"\\") {
+                    format!(r"\\?\UNC\{unc}")
+                } else {
+                    format!(r"\\?\{s}")
+                }
+            } else {
+                s.into_owned()
+            };
+            std::ffi::OsStr::new(&full)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        };
+        let old_w = to_long_wide(&old);
+        let new_w = to_long_wide(&new_path);
         let res = unsafe {
             MoveFileExW(
                 PCWSTR(old_w.as_ptr()),
@@ -137,9 +145,9 @@ pub fn rename_track_file_on_disk(path: &str, new_name: &str) -> Result<RenameRes
                 MOVE_FILE_FLAGS(0),
             )
         };
-        if res.is_err() {
-            let err = unsafe { GetLastError() };
-            if err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS {
+        if let Err(err) = res {
+            let code = err.code();
+            if code == ERROR_ALREADY_EXISTS.into() || code == ERROR_FILE_EXISTS.into() {
                 return Err(RenameError::TargetExists);
             }
             return Err(RenameError::RenameFailed);
@@ -166,6 +174,25 @@ pub fn rename_track_file_on_disk(path: &str, new_name: &str) -> Result<RenameRes
     })
 }
 
+/// 规范化 Shell API 路径：统一反斜杠并剥离短路径的 `\\?\` / `\\?\UNC\` 前缀（`ILCreateFromPathW` 不接受 verbatim 前缀）
+fn normalize_shell_path(path: &str) -> String {
+    let normalized = path.replace('/', "\\");
+    if let Some(rest) = normalized
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| normalized.strip_prefix(r"\\?\unc\"))
+    {
+        let unc = format!(r"\\{rest}");
+        if unc.len() <= 260 {
+            return unc;
+        }
+    } else if let Some(rest) = normalized.strip_prefix(r"\\?\") {
+        if rest.len() <= 260 {
+            return rest.to_string();
+        }
+    }
+    normalized
+}
+
 /// 在 Windows 资源管理器中打开文件所在目录并选中该文件（使用 Shell API，避免命令解析与逗号注入）
 pub fn reveal_in_folder(path: &str) -> Result<(), String> {
     if !Path::new(path).exists() {
@@ -176,9 +203,24 @@ pub fn reveal_in_folder(path: &str) -> Result<(), String> {
         use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
         use windows::core::PCWSTR;
+        use windows::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+        };
         use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
 
-        let wide: Vec<u16> = OsStr::new(path)
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _com = ComGuard(hr.is_ok());
+
+        let shell_path = normalize_shell_path(path);
+        let wide: Vec<u16> = OsStr::new(&shell_path)
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
@@ -195,7 +237,7 @@ pub fn reveal_in_folder(path: &str) -> Result<(), String> {
 
 /// 使用 Windows 原生 `MultiByteToWideChar(CP_936)` 进行 GBK 解码，避免引入 `encoding_rs` 全量 CJK 码表
 fn decode_gbk_bytes(bytes: &[u8]) -> String {
-    if bytes.is_empty() {
+    if bytes.is_empty() || bytes.len() > i32::MAX as usize {
         return String::new();
     }
     #[cfg(target_os = "windows")]
@@ -343,5 +385,21 @@ mod tests {
         };
         #[cfg(target_os = "windows")]
         assert_eq!(decode_lyric_bytes(&gbk_bytes), text);
+    }
+
+    #[test]
+    fn normalize_shell_path_strips_verbatim_and_normalizes_slashes() {
+        assert_eq!(
+            normalize_shell_path(r"\\?\C:\Users\byqy\a.mp3"),
+            r"C:\Users\byqy\a.mp3"
+        );
+        assert_eq!(
+            normalize_shell_path(r"\\?\UNC\server\share\a.mp3"),
+            r"\\server\share\a.mp3"
+        );
+        assert_eq!(
+            normalize_shell_path("D:/music/test song.mp3"),
+            r"D:\music\test song.mp3"
+        );
     }
 }

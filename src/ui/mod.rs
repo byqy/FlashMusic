@@ -302,8 +302,8 @@ pub enum Message {
     SettingsAddMusicFolder,
     /// 设置页：文件夹多选返回并开始扫描
     SettingsMusicFoldersPicked(Vec<String>),
-    /// 设置页：扫描曲库完成（携带并发校验的已有曲目存在性掩码）
-    SettingsMusicScanFinished(crate::models::ScanResult, Vec<bool>),
+    /// 设置页：扫描曲库完成（携带按路径关联的已有曲目存在性结果，防止并发修改索引错位误删）
+    SettingsMusicScanFinished(crate::models::ScanResult, Vec<(String, bool)>),
     /// 设置页：移除音乐监控文件夹
     SettingsRemoveMusicFolder(String),
     /// 设置页：重新扫描音乐文件夹
@@ -434,8 +434,8 @@ pub enum Message {
     ImeCommit(String),
     /// 动画帧心跳（仅在播放中或面板/搜索框动画期运行）
     AnimationTick(Instant),
-    /// 启动阶段异步磁盘存在性校验完成
-    StartupMissingFilesChecked(Vec<bool>),
+    /// 启动阶段异步磁盘存在性校验完成（按路径关联，防止并发增删导致索引错位）
+    StartupMissingFilesChecked(Vec<(String, bool)>),
     /// 异步枚举系统字体列表完成
     SystemFontsLoaded(Vec<SystemFontItem>),
     /// 异步构建歌词索引完成
@@ -860,9 +860,12 @@ impl App {
             let paths: Vec<String> = app.state.tracks.iter().map(|t| t.path.clone()).collect();
             init_tasks.push(Task::perform(
                 async move {
-                    tokio::task::spawn_blocking(move || scanner::check_paths_exist(&paths))
-                        .await
-                        .unwrap_or_default()
+                    tokio::task::spawn_blocking(move || {
+                        let exists = scanner::check_paths_exist(&paths);
+                        paths.into_iter().zip(exists).collect::<Vec<_>>()
+                    })
+                    .await
+                    .unwrap_or_default()
                 },
                 Message::StartupMissingFilesChecked,
             ));
@@ -895,8 +898,11 @@ impl App {
         let mut plugin_paths = Vec::new();
         let mut audio_paths = Vec::new();
         for p in paths {
-            // 拒绝 UNC 网络路径，防止外部参数诱导 SMB 认证泄露或远程加载
-            if p.starts_with(r"\\") || p.starts_with("//") {
+            // 拒绝 UNC 网络路径（\\server\share、\\?\UNC\...、//...），但允许本地 verbatim \\?\C:\... 路径
+            let is_unc = (p.starts_with(r"\\") && !p.starts_with(r"\\?\"))
+                || p.to_ascii_lowercase().starts_with(r"\\?\unc\")
+                || p.starts_with("//");
+            if is_unc {
                 continue;
             }
             let pb = PathBuf::from(&p);
@@ -934,6 +940,7 @@ impl App {
                 }
             }
             if added_any {
+                self.rebuild_list_cache();
                 storage::save_state_async(self.state.to_persisted());
             }
             if let Some(idx) = first_index {
@@ -1243,7 +1250,7 @@ impl App {
     }
 
     /// 使用预编译 TitleMatcher 重建字体搜索过滤缓存
-    fn rebuild_filtered_fonts_cache(&mut self) {
+    pub(super) fn rebuild_filtered_fonts_cache(&mut self) {
         let matcher = TitleMatcher::new(self.font_search.trim());
         self.cached_default_font_matches = matcher.is_empty()
             || matcher.matches(self.texts.font_default)
@@ -1596,7 +1603,6 @@ impl App {
                 | Message::VolumeHovered(_)
                 | Message::GlobalCursorMoved(_)
                 | Message::GlobalMousePressed(_)
-                | Message::GlobalMouseReleased
                 | Message::GlobalTouchPressed(_, _, _)
                 | Message::GlobalTouchMoved(_, _)
                 | Message::GlobalTouchEnded(_, _)
@@ -1638,6 +1644,7 @@ impl App {
             Message::MainWindowOpened(id) => {
                 self.main_window = Some(id);
                 self.close_btn_hovered = false;
+                win::mark_system_theme_changed();
                 window::run_with_handle(id, |handle| {
                     use raw_window_handle::RawWindowHandle;
                     match handle.as_raw() {
@@ -1658,6 +1665,8 @@ impl App {
                 self.main_hwnd = hwnd;
                 #[cfg(target_os = "windows")]
                 if let Some(h) = hwnd {
+                    // 若旧实例仍持有相同/复用的 HWND，先 Drop 移除旧子类化再挂载新子类化
+                    self.taskbar = None;
                     self.taskbar = TaskbarToolbar::attach(
                         h,
                         self.state.is_playing,
@@ -2636,10 +2645,13 @@ impl App {
                 self.menu_create_error = None;
                 Task::none()
             }
-            Message::SongOpenFolder(path) => {
-                let _ = file_ops::reveal_in_folder(&path);
-                Task::none()
-            }
+            Message::SongOpenFolder(path) => Task::perform(
+                async move {
+                    let _ = tokio::task::spawn_blocking(move || file_ops::reveal_in_folder(&path))
+                        .await;
+                },
+                |_| Message::Noop,
+            ),
             Message::SongStartRename(track_id) => {
                 if let Some(title) = self
                     .state
@@ -3163,14 +3175,11 @@ impl App {
                 let lyric_task = self.trigger_lyric_index_rebuild();
                 Task::batch([rescan_task, lyric_task])
             }
-            Message::SettingsMusicScanFinished(scan_res, exists_mask) => {
+            Message::SettingsMusicScanFinished(scan_res, exists_pairs) => {
                 self.scanning_library = false;
-                let mut exists_by_path: HashMap<String, bool> = self
-                    .state
-                    .tracks
-                    .iter()
-                    .zip(exists_mask)
-                    .map(|(t, ok)| (t.path.to_lowercase(), ok))
+                let mut exists_by_path: HashMap<String, bool> = exists_pairs
+                    .into_iter()
+                    .map(|(p, ok)| (p.to_lowercase(), ok))
                     .collect();
                 for tr in &scan_res.tracks {
                     exists_by_path.insert(tr.path.to_lowercase(), true);
@@ -4830,9 +4839,24 @@ impl App {
                     Task::batch(tasks)
                 }
             }
-            Message::StartupMissingFilesChecked(exists) => {
-                if exists.len() == self.state.tracks.len() {
-                    let (pruned, _) = self.state.apply_missing_files_mask(&exists, false);
+            Message::StartupMissingFilesChecked(exists_pairs) => {
+                if !exists_pairs.is_empty() && !self.state.tracks.is_empty() {
+                    let exists_by_path: HashMap<String, bool> = exists_pairs
+                        .into_iter()
+                        .map(|(p, ok)| (p.to_lowercase(), ok))
+                        .collect();
+                    let aligned: Vec<bool> = self
+                        .state
+                        .tracks
+                        .iter()
+                        .map(|t| {
+                            exists_by_path
+                                .get(&t.path.to_lowercase())
+                                .copied()
+                                .unwrap_or(true)
+                        })
+                        .collect();
+                    let (pruned, _) = self.state.apply_missing_files_mask(&aligned, false);
                     if pruned > 0 {
                         storage::save_state_async(self.state.to_persisted());
                     }

@@ -220,10 +220,16 @@ where
         {
             return;
         }
+        let reset_states = ch != self.channels || sr != self.sample_rate || (!self.enabled && en);
         if ch != self.channels {
             self.channels = ch;
             self.states = vec![[BiquadState::default(); 10]; ch];
-            self.channel_cursor = 0;
+        } else if reset_states {
+            for ch_states in &mut self.states {
+                for st in ch_states.iter_mut() {
+                    st.reset();
+                }
+            }
         }
         self.sample_rate = sr;
         self.applied_version = ver;
@@ -250,12 +256,9 @@ where
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         let sample = self.inner.next()?;
-        let ch_idx = self.channel_cursor;
-        let next_ch = ch_idx + 1;
-        self.channel_cursor = if next_ch >= self.channels { 0 } else { next_ch };
-
-        if ch_idx == 0 {
-            if self.pending_frames == 0 {
+        if self.channel_cursor == 0 {
+            let cur_ch = self.inner.channels().max(1) as usize;
+            if self.pending_frames == 0 || cur_ch != self.channels {
                 self.sync_if_needed();
             }
             self.pending_frames += 1;
@@ -264,6 +267,9 @@ where
                 self.pending_frames = 0;
             }
         }
+        let ch_idx = self.channel_cursor;
+        let next_ch = ch_idx + 1;
+        self.channel_cursor = if next_ch >= self.channels { 0 } else { next_ch };
 
         // 真旁通或全 0 dB：直接输出原始干声样本，无任何相位与算力开销
         if !self.enabled || self.active_len == 0 {
@@ -468,5 +474,58 @@ mod tests {
         assert_eq!(src.channel_cursor, 0);
         assert_eq!(src.states[0][0].z1, 0.0);
         assert_eq!(src.states[0][0].z2, 0.0);
+    }
+
+    #[test]
+    fn channel_count_change_keeps_cursor_aligned() {
+        struct SwitchingChannelSource {
+            pos: usize,
+            channels: u16,
+        }
+        impl Iterator for SwitchingChannelSource {
+            type Item = f32;
+            fn next(&mut self) -> Option<f32> {
+                if self.pos == 2 {
+                    self.channels = 2;
+                }
+                self.pos += 1;
+                Some(0.1)
+            }
+        }
+        impl Source for SwitchingChannelSource {
+            fn current_frame_len(&self) -> Option<usize> {
+                None
+            }
+            fn channels(&self) -> u16 {
+                self.channels
+            }
+            fn sample_rate(&self) -> u32 {
+                44100
+            }
+            fn total_duration(&self) -> Option<Duration> {
+                None
+            }
+        }
+
+        let shared = Arc::new(EqShared::new(false, [0.0; 10]));
+        let mut src = EqSource::new(
+            SwitchingChannelSource {
+                pos: 0,
+                channels: 1,
+            },
+            shared,
+        );
+        // 第 1、2 个单声道样本正常推进
+        let _ = src.next();
+        assert_eq!(src.channel_cursor, 0);
+        let _ = src.next();
+        assert_eq!(src.channel_cursor, 0);
+        // 第 3 个样本前声道数切为 2：先同步为 2 声道再按 ch=0 消费并把游标推进到 1
+        let _ = src.next();
+        assert_eq!(src.channels, 2);
+        assert_eq!(src.channel_cursor, 1);
+        // 第 4 个样本按 ch=1 消费后回卷到 0
+        let _ = src.next();
+        assert_eq!(src.channel_cursor, 0);
     }
 }

@@ -152,16 +152,27 @@ pub fn acquire_or_forward(args: &[String]) -> InstanceAcquireResult {
 fn forward_to_primary(files: &[String]) {
     use std::fs::OpenOptions;
     use std::io::Write;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_PIPE_BUSY;
+    use windows::Win32::System::Pipes::WaitNamedPipeW;
 
     let payload = serde_json::to_string(files).unwrap_or_else(|_| "[]".to_string());
-    // 最多短暂重试 3 次，避开主实例刚处理完上一个连接重建管道的瞬间
-    for _ in 0..3 {
-        if let Ok(mut pipe) = OpenOptions::new().write(true).open(PIPE_NAME) {
-            let _ = pipe.write_all(payload.as_bytes());
-            let _ = pipe.flush();
-            return;
+    let wide_pipe: Vec<u16> = PIPE_NAME.encode_utf16().chain(std::iter::once(0)).collect();
+    // 最多等待/重试约 1 秒，兼容资源管理器同时打开多个文件时的瞬间占线
+    for _ in 0..10 {
+        match OpenOptions::new().write(true).open(PIPE_NAME) {
+            Ok(mut pipe) => {
+                let _ = pipe.write_all(payload.as_bytes());
+                let _ = pipe.flush();
+                return;
+            }
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) => unsafe {
+                let _ = WaitNamedPipeW(PCWSTR(wide_pipe.as_ptr()), 150);
+            },
+            Err(_) => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
 
@@ -172,7 +183,7 @@ fn forward_to_primary(files: &[String]) {
 fn spawn_pipe_server(tx: mpsc::UnboundedSender<Vec<String>>) {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, WAIT_OBJECT_0,
+        CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, WAIT_OBJECT_0,
     };
     use windows::Win32::Security::{
         AddAccessAllowedAce, GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor,
@@ -199,8 +210,8 @@ fn spawn_pipe_server(tx: mpsc::UnboundedSender<Vec<String>>) {
 
     struct PipeSecurity {
         sd: SECURITY_DESCRIPTOR,
-        _acl_buf: Vec<u8>,
-        _token_user_buf: Vec<u8>,
+        _acl_buf: Vec<u64>,
+        _token_user_buf: Vec<u64>,
     }
 
     unsafe fn build_current_user_security() -> Option<PipeSecurity> {
@@ -212,7 +223,8 @@ fn spawn_pipe_server(tx: mpsc::UnboundedSender<Vec<String>>) {
             let _ = CloseHandle(token);
             return None;
         }
-        let mut token_user_buf = vec![0u8; needed as usize];
+        // 使用 Vec<u64> 确保满足 TOKEN_USER 与 ACL 的 8 字节/4 字节对齐要求
+        let mut token_user_buf = vec![0u64; (needed as usize).div_ceil(8)];
         let ok = GetTokenInformation(
             token,
             TokenUser,
@@ -226,7 +238,7 @@ fn spawn_pipe_server(tx: mpsc::UnboundedSender<Vec<String>>) {
         }
         let user_sid = (*(token_user_buf.as_ptr() as *const TOKEN_USER)).User.Sid;
         let acl_size = 256usize;
-        let mut acl_buf = vec![0u8; acl_size];
+        let mut acl_buf = vec![0u64; acl_size / 8];
         let acl_ptr = acl_buf.as_mut_ptr() as *mut ACL;
         let acl_rev = windows::Win32::Security::ACE_REVISION(ACL_REVISION_NUM);
         if InitializeAcl(acl_ptr, acl_size as u32, acl_rev).is_err() {
@@ -260,18 +272,27 @@ fn spawn_pipe_server(tx: mpsc::UnboundedSender<Vec<String>>) {
         });
         let sa_ptr = sa.as_ref().map(|s| s as *const SECURITY_ATTRIBUTES);
 
-        let pipe = unsafe {
-            CreateNamedPipeW(
-                PCWSTR(wide_pipe.as_ptr()),
-                PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                1,
-                4096,
-                4096,
-                0,
-                sa_ptr,
-            )
-        };
+        // 重试最多 10×100ms，避免旧实例释放互斥量后管道句柄尚未完全销毁导致永久失去单实例 IPC
+        let mut pipe = windows::Win32::Foundation::HANDLE::default();
+        for _ in 0..10 {
+            let cand = unsafe {
+                CreateNamedPipeW(
+                    PCWSTR(wide_pipe.as_ptr()),
+                    PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    1,
+                    4096,
+                    4096,
+                    0,
+                    sa_ptr,
+                )
+            };
+            if !cand.is_invalid() {
+                pipe = cand;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
         if pipe.is_invalid() {
             return;
         }
@@ -301,21 +322,30 @@ fn spawn_pipe_server(tx: mpsc::UnboundedSender<Vec<String>>) {
                             GetOverlappedResult(pipe, &ov, &mut transferred, false).is_ok()
                         } else {
                             let _ = CancelIo(pipe);
+                            let mut tr = 0u32;
+                            let _ = GetOverlappedResult(pipe, &ov, &mut tr, true);
                             false
                         }
                     }
-                    Err(_) => false,
+                    Err(_) => {
+                        let _ = DisconnectNamedPipe(pipe);
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        false
+                    }
                 }
             };
 
             if connected {
                 let mut raw = Vec::new();
                 let mut buf = [0u8; 4096];
+                let mut timed_out = false;
+                let mut overflow = false;
                 let deadline = std::time::Instant::now()
                     + std::time::Duration::from_millis(IPC_READ_TIMEOUT_MS as u64);
                 loop {
                     let now = std::time::Instant::now();
-                    if now >= deadline || raw.len() >= MAX_IPC_BYTES {
+                    if now >= deadline {
+                        timed_out = true;
                         break;
                     }
                     let remain_ms = deadline
@@ -323,7 +353,7 @@ fn spawn_pipe_server(tx: mpsc::UnboundedSender<Vec<String>>) {
                         .as_millis()
                         .min(IPC_READ_TIMEOUT_MS as u128)
                         as u32;
-                    let max_chunk = (MAX_IPC_BYTES - raw.len()).min(buf.len());
+                    let max_chunk = (MAX_IPC_BYTES + 1 - raw.len()).min(buf.len());
                     unsafe {
                         let _ = ResetEvent(event);
                     }
@@ -331,18 +361,22 @@ fn spawn_pipe_server(tx: mpsc::UnboundedSender<Vec<String>>) {
                         hEvent: event,
                         ..Default::default()
                     };
-                    let mut read_bytes = 0u32;
+                    // Overlapped ReadFile 必须将 lpNumberOfBytesRead 置为 None，统一经 GetOverlappedResult 获取字节数
                     let ok = unsafe {
-                        ReadFile(
-                            pipe,
-                            Some(&mut buf[..max_chunk]),
-                            Some(&mut read_bytes),
-                            Some(&mut read_ov),
-                        )
+                        ReadFile(pipe, Some(&mut buf[..max_chunk]), None, Some(&mut read_ov))
                     };
                     let got = match ok {
-                        Ok(()) => read_bytes,
-                        Err(_) if unsafe { GetLastError() } == ERROR_IO_PENDING => {
+                        Ok(()) => {
+                            let mut tr = 0u32;
+                            if unsafe { GetOverlappedResult(pipe, &read_ov, &mut tr, false) }
+                                .is_ok()
+                            {
+                                tr
+                            } else {
+                                0
+                            }
+                        }
+                        Err(e) if e.code() == ERROR_IO_PENDING.into() => {
                             let wait = unsafe { WaitForSingleObject(event, remain_ms) };
                             if wait == WAIT_OBJECT_0 {
                                 let mut tr = 0u32;
@@ -354,8 +388,11 @@ fn spawn_pipe_server(tx: mpsc::UnboundedSender<Vec<String>>) {
                                     0
                                 }
                             } else {
+                                timed_out = true;
                                 unsafe {
                                     let _ = CancelIo(pipe);
+                                    let mut tr = 0u32;
+                                    let _ = GetOverlappedResult(pipe, &read_ov, &mut tr, true);
                                 }
                                 0
                             }
@@ -366,17 +403,22 @@ fn spawn_pipe_server(tx: mpsc::UnboundedSender<Vec<String>>) {
                         break;
                     }
                     raw.extend_from_slice(&buf[..got as usize]);
-                }
-                if raw.len() <= MAX_IPC_BYTES {
-                    let files = serde_json::from_slice::<Vec<String>>(&raw).unwrap_or_default();
-                    let send_ok = tx.send(files).is_ok();
-                    if send_ok {
-                        crate::win::notify_background_wake();
-                    } else {
-                        unsafe {
-                            let _ = DisconnectNamedPipe(pipe);
-                        }
+                    if raw.len() > MAX_IPC_BYTES {
+                        overflow = true;
                         break;
+                    }
+                }
+                if !timed_out && !overflow {
+                    if let Ok(files) = serde_json::from_slice::<Vec<String>>(&raw) {
+                        let send_ok = tx.send(files).is_ok();
+                        if send_ok {
+                            crate::win::notify_background_wake();
+                        } else {
+                            unsafe {
+                                let _ = DisconnectNamedPipe(pipe);
+                            }
+                            break;
+                        }
                     }
                 }
                 unsafe {

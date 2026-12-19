@@ -48,6 +48,9 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "makensis 打包失败" }
 
     $SetupPath = Join-Path $DistDir "FlashMusic_${AppVersion}_x64-setup.exe"
+    # 避免工作区处于低完整性沙盒目录时生成的 exe 继承 Low Mandatory Level，导致安装/运行时被系统降权拦截
+    & icacls $ExePath /setintegritylevel Medium 2>&1 | Out-Null
+    & icacls $SetupPath /setintegritylevel Medium 2>&1 | Out-Null
     $SetupSizeMB = [Math]::Round((Get-Item $SetupPath).Length / 1MB, 2)
     Write-Host "打包完成：$SetupPath ($SetupSizeMB MB)" -ForegroundColor Green
 }

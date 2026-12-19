@@ -32,27 +32,67 @@ fn is_ascii_abbrev_query(key: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }
 
+/// 预编译歌曲搜索匹配器：单次查询只构造一次 `PinyinMatcher`，避免万首曲库逐曲重建开销
+pub struct TitleMatcher<'a> {
+    is_empty: bool,
+    key_lower: String,
+    is_abbrev: bool,
+    pinyin: Option<PinyinMatcher<'a>>,
+}
+
+impl<'a> TitleMatcher<'a> {
+    pub fn new(query: &'a str) -> Self {
+        let raw = query.trim();
+        if raw.is_empty() {
+            return Self {
+                is_empty: true,
+                key_lower: String::new(),
+                is_abbrev: false,
+                pinyin: None,
+            };
+        }
+        let key_lower = raw.to_lowercase();
+        let is_abbrev = is_ascii_abbrev_query(&key_lower);
+        let pinyin = Some(
+            PinyinMatcher::builder(raw)
+                .pinyin_notations(PinyinNotation::Ascii | PinyinNotation::AsciiFirstLetter)
+                .build(),
+        );
+        Self {
+            is_empty: false,
+            key_lower,
+            is_abbrev,
+            pinyin,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.is_empty
+    }
+
+    pub fn matches(&self, title: &str) -> bool {
+        if self.is_empty {
+            return true;
+        }
+        if title.to_lowercase().contains(&self.key_lower) {
+            return true;
+        }
+        if self.is_abbrev && ascii_initials(title).contains(&self.key_lower) {
+            return true;
+        }
+        self.pinyin
+            .as_ref()
+            .is_some_and(|matcher| matcher.is_match(title))
+    }
+}
+
 /// 全项目唯一歌曲搜索匹配判定（供列表过滤与改名后是否清空搜索共用）。
 /// 三路匹配任一命中即可：
 /// 1) 原串大小写不敏感子串（覆盖英/数/俄/日/韩/标点/汉字）
 /// 2) 英文词首字母连续子串（保守版：不跳词、不拆连写词、跳过纯数字）
 /// 3) 简繁汉字拼音匹配（全拼、部分全拼、首字母、多音字）
 pub fn matches_title(title: &str, query: &str) -> bool {
-    let raw = query.trim();
-    if raw.is_empty() {
-        return true;
-    }
-    let key = raw.to_lowercase();
-    if title.to_lowercase().contains(&key) {
-        return true;
-    }
-    if is_ascii_abbrev_query(&key) && ascii_initials(title).contains(&key) {
-        return true;
-    }
-    let matcher = PinyinMatcher::builder(raw)
-        .pinyin_notations(PinyinNotation::Ascii | PinyinNotation::AsciiFirstLetter)
-        .build();
-    matcher.is_match(title)
+    TitleMatcher::new(query).matches(title)
 }
 
 #[cfg(test)]
@@ -81,5 +121,22 @@ mod tests {
         assert!(matches_title("周杰伦 - 夜曲", "yequ"));
         assert!(matches_title("河圖 - 寵兒", "ce"));
         assert!(matches_title("河圖 - 青山有劍", "qingshan"));
+    }
+
+    #[test]
+    fn title_matcher_matches_consistently_with_matches_title() {
+        let cases = [
+            ("周杰伦 - 夜曲", "yq"),
+            ("周杰伦 - 夜曲", "yequ"),
+            ("Imagine Dragons - Believer", "id"),
+            ("Imagine Dragons - Believer", "ib"),
+            ("Кино - Группа крови", "группа"),
+            ("BIGBANG - Fantastic Baby", ""),
+            ("BIGBANG - Fantastic Baby", "bb"),
+        ];
+        for (title, query) in cases {
+            let m = TitleMatcher::new(query);
+            assert_eq!(m.matches(title), matches_title(title, query));
+        }
     }
 }

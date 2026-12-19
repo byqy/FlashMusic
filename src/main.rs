@@ -20,18 +20,14 @@ pub fn main() -> iced::Result {
     // 2. 主线程初始化 COM STA（供 ITaskbarList3 与 rfd 原生对话框复用）
     win::init_com_sta();
 
-    // 3. 读取持久化自定义字体并启动 Iced 守护进程
-    let initial_font = storage::load_state().font_family;
-    theme::set_active_font(initial_font.as_deref());
+    // 3. 单次读取持久化状态与字体配置，复用 cosmic-text 系统字体路径索引（避免预加载 ~39MB 字体字节常驻内存）
+    let persisted = storage::load_state();
+    theme::set_active_font(persisted.font_family.as_deref());
 
-    let mut daemon = iced::daemon("FlashMusic", App::update, App::view)
+    let daemon = iced::daemon("FlashMusic", App::update, App::view)
         .subscription(App::subscription)
         .theme(App::theme)
         .default_font(theme::font_regular());
 
-    for font_bytes in win::load_windows_system_fonts() {
-        daemon = daemon.font(font_bytes);
-    }
-
-    daemon.run_with(App::new)
+    daemon.run_with(move || App::new_with_state(persisted))
 }

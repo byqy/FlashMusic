@@ -184,8 +184,55 @@ mod imp {
     const LOGICAL_W: f32 = 720.0;
     const LOGICAL_H: f32 = 132.0;
 
+    struct ComGuard {
+        initialized: bool,
+    }
+
+    impl ComGuard {
+        fn init_sta() -> Self {
+            // S_OK (0) 与 S_FALSE (1) 均增加 COM 引用计数，必须在作用域末尾（全部 COM 对象释放后）配对释放
+            let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            Self {
+                initialized: hr.is_ok(),
+            }
+        }
+    }
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.initialized {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    struct CachedKaraokeLayout {
+        text: String,
+        font_size: u32,
+        font_family: String,
+        layout_w_bits: u32,
+        height_bits: u32,
+        layout: windows::Win32::Graphics::DirectWrite::IDWriteTextLayout,
+        text_left: f32,
+        text_w: f32,
+    }
+
+    struct CachedKaraokeBrushes {
+        from_key: [u32; 4],
+        to_key: [u32; 4],
+        start_x_bits: u32,
+        end_x_bits: u32,
+        brush: windows::Win32::Graphics::Direct2D::ID2D1LinearGradientBrush,
+    }
+
+    struct CachedSolidBrush {
+        color_key: [u32; 4],
+        brush: windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    }
+
     struct WindowCtx {
         hwnd: HWND,
+        hwnd_out: Arc<AtomicIsize>,
         cmd_rx: std::sync::mpsc::Receiver<DesktopLyricsCmd>,
         ev_tx: mpsc::UnboundedSender<DesktopLyricsEvent>,
         visible: bool,
@@ -208,13 +255,24 @@ mod imp {
         fmt_cur: Option<IDWriteTextFormat>,
         fmt_next: Option<IDWriteTextFormat>,
         fmt_idle: Option<IDWriteTextFormat>,
+        karaoke_layout: Option<CachedKaraokeLayout>,
+        karaoke_grad_brush: Option<CachedKaraokeBrushes>,
+        pending_brush: Option<CachedSolidBrush>,
         mem_dc: HDC,
         dib: HBITMAP,
         old_obj: HGDIOBJ,
     }
 
+    enum PendingWinAction {
+        SetVisible(bool),
+        SetUnlocked(bool),
+        Shutdown,
+    }
+
     thread_local! {
         static CTX: RefCell<Option<WindowCtx>> = const { RefCell::new(None) };
+        /// 独立存储解锁态，避免 WM_NCHITTEST/WM_SETCURSOR/WM_LBUTTONDOWN 重入借用 CTX 导致 panic
+        static UNLOCKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -240,7 +298,11 @@ mod imp {
                 ..Default::default()
             };
             let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-            let dib = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+            let Ok(dib) = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+            else {
+                let _ = DeleteDC(dc);
+                return None;
+            };
             let old = SelectObject(dc, dib.into());
             Some((dc, dib, old))
         }
@@ -676,7 +738,7 @@ mod imp {
 
         #[allow(clippy::too_many_arguments)]
         unsafe fn draw_karaoke_line(
-            &self,
+            &mut self,
             text: &str,
             _size_px: f32,
             top: f32,
@@ -693,74 +755,131 @@ mod imp {
             let Some(fmt) = self.fmt_cur.as_ref() else {
                 return;
             };
-            let wide = to_wide(text);
-            let slice = &wide[..wide.len().saturating_sub(1)];
             let layout_w = (width - 24.0).max(1.0);
-            let Ok(layout) = self
-                .dwrite_factory
-                .CreateTextLayout(slice, fmt, layout_w, height)
-            else {
+            let layout_w_bits = layout_w.to_bits();
+            let height_bits = height.to_bits();
+            let need_layout = self.karaoke_layout.as_ref().is_none_or(|c| {
+                c.text != text
+                    || c.font_size != self.snapshot.font_size
+                    || c.font_family != self.snapshot.font_family
+                    || c.layout_w_bits != layout_w_bits
+                    || c.height_bits != height_bits
+            });
+            if need_layout {
+                let wide = to_wide(text);
+                let slice = &wide[..wide.len().saturating_sub(1)];
+                let Ok(layout) = self
+                    .dwrite_factory
+                    .CreateTextLayout(slice, fmt, layout_w, height)
+                else {
+                    return;
+                };
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                if layout.GetMetrics(&mut metrics).is_err() {
+                    return;
+                }
+                self.karaoke_layout = Some(CachedKaraokeLayout {
+                    text: text.to_string(),
+                    font_size: self.snapshot.font_size,
+                    font_family: self.snapshot.font_family.clone(),
+                    layout_w_bits,
+                    height_bits,
+                    layout,
+                    text_left: 12.0 + metrics.left,
+                    text_w: metrics.widthIncludingTrailingWhitespace.max(0.0),
+                });
+            }
+            let Some(cached) = self.karaoke_layout.as_ref() else {
                 return;
             };
-            let mut metrics = DWRITE_TEXT_METRICS::default();
-            if layout.GetMetrics(&mut metrics).is_err() {
-                return;
-            }
             let origin = windows_numerics::Vector2 { X: 12.0, Y: top };
-            let text_left = 12.0 + metrics.left;
-            let text_w = metrics.widthIncludingTrailingWhitespace.max(0.0);
+            let text_left = cached.text_left;
+            let text_w = cached.text_w;
             let fp = fill_progress.clamp(0.0, 1.0);
             let split_x = text_left + text_w * fp;
 
             if fp > 0.0 {
                 let clip_right = if fp >= 1.0 { width } else { split_x };
                 if clip_right > 0.5 {
-                    let stops = [
-                        D2D1_GRADIENT_STOP {
-                            position: 0.0,
-                            color: sung_from,
-                        },
-                        D2D1_GRADIENT_STOP {
-                            position: 1.0,
-                            color: sung_to,
-                        },
+                    let from_key = [
+                        sung_from.r.to_bits(),
+                        sung_from.g.to_bits(),
+                        sung_from.b.to_bits(),
+                        sung_from.a.to_bits(),
                     ];
-                    let grad_props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: windows_numerics::Vector2 {
-                            X: text_left,
-                            Y: top,
-                        },
-                        endPoint: windows_numerics::Vector2 {
-                            X: text_left + text_w.max(1.0),
-                            Y: top,
-                        },
-                    };
-                    if let Ok(stop_col) = self.rt.CreateGradientStopCollection(
-                        &stops,
-                        D2D1_GAMMA_2_2,
-                        D2D1_EXTEND_MODE_CLAMP,
-                    ) {
-                        if let Ok(sung_brush) =
-                            self.rt
-                                .CreateLinearGradientBrush(&grad_props, None, &stop_col)
-                        {
-                            self.rt.PushAxisAlignedClip(
-                                &D2D_RECT_F {
-                                    left: 0.0,
-                                    top,
-                                    right: clip_right,
-                                    bottom: top + height,
-                                },
-                                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                            );
-                            self.rt.DrawTextLayout(
-                                origin,
-                                &layout,
-                                &sung_brush,
-                                windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
-                            );
-                            self.rt.PopAxisAlignedClip();
-                        }
+                    let to_key = [
+                        sung_to.r.to_bits(),
+                        sung_to.g.to_bits(),
+                        sung_to.b.to_bits(),
+                        sung_to.a.to_bits(),
+                    ];
+                    let start_x_bits = text_left.to_bits();
+                    let end_x_bits = (text_left + text_w.max(1.0)).to_bits();
+                    let need_brush = self.karaoke_grad_brush.as_ref().is_none_or(|b| {
+                        b.from_key != from_key
+                            || b.to_key != to_key
+                            || b.start_x_bits != start_x_bits
+                            || b.end_x_bits != end_x_bits
+                    });
+                    if need_brush {
+                        let stops = [
+                            D2D1_GRADIENT_STOP {
+                                position: 0.0,
+                                color: sung_from,
+                            },
+                            D2D1_GRADIENT_STOP {
+                                position: 1.0,
+                                color: sung_to,
+                            },
+                        ];
+                        let grad_props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                            startPoint: windows_numerics::Vector2 {
+                                X: text_left,
+                                Y: 0.0,
+                            },
+                            endPoint: windows_numerics::Vector2 {
+                                X: text_left + text_w.max(1.0),
+                                Y: 0.0,
+                            },
+                        };
+                        self.karaoke_grad_brush = self
+                            .rt
+                            .CreateGradientStopCollection(
+                                &stops,
+                                D2D1_GAMMA_2_2,
+                                D2D1_EXTEND_MODE_CLAMP,
+                            )
+                            .ok()
+                            .and_then(|stop_col| {
+                                self.rt
+                                    .CreateLinearGradientBrush(&grad_props, None, &stop_col)
+                                    .ok()
+                            })
+                            .map(|brush| CachedKaraokeBrushes {
+                                from_key,
+                                to_key,
+                                start_x_bits,
+                                end_x_bits,
+                                brush,
+                            });
+                    }
+                    if let Some(grad) = self.karaoke_grad_brush.as_ref() {
+                        self.rt.PushAxisAlignedClip(
+                            &D2D_RECT_F {
+                                left: 0.0,
+                                top,
+                                right: clip_right,
+                                bottom: top + height,
+                            },
+                            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        );
+                        self.rt.DrawTextLayout(
+                            origin,
+                            &cached.layout,
+                            &grad.brush,
+                            windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        );
+                        self.rt.PopAxisAlignedClip();
                     } else if let Ok(sung_brush) = self.rt.CreateSolidColorBrush(&sung_to, None) {
                         self.rt.PushAxisAlignedClip(
                             &D2D_RECT_F {
@@ -773,7 +892,7 @@ mod imp {
                         );
                         self.rt.DrawTextLayout(
                             origin,
-                            &layout,
+                            &cached.layout,
                             &sung_brush,
                             windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
                         );
@@ -782,7 +901,24 @@ mod imp {
                 }
             }
             if fp < 1.0 {
-                if let Ok(pending_brush) = self.rt.CreateSolidColorBrush(&pending_color, None) {
+                let color_key = [
+                    pending_color.r.to_bits(),
+                    pending_color.g.to_bits(),
+                    pending_color.b.to_bits(),
+                    pending_color.a.to_bits(),
+                ];
+                let need_pending = self
+                    .pending_brush
+                    .as_ref()
+                    .is_none_or(|b| b.color_key != color_key);
+                if need_pending {
+                    self.pending_brush = self
+                        .rt
+                        .CreateSolidColorBrush(&pending_color, None)
+                        .ok()
+                        .map(|brush| CachedSolidBrush { color_key, brush });
+                }
+                if let Some(pb) = self.pending_brush.as_ref() {
                     let clip_left = if fp <= 0.0 { 0.0 } else { split_x };
                     if clip_left < width {
                         self.rt.PushAxisAlignedClip(
@@ -796,8 +932,8 @@ mod imp {
                         );
                         self.rt.DrawTextLayout(
                             origin,
-                            &layout,
-                            &pending_brush,
+                            &cached.layout,
+                            &pb.brush,
                             windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
                         );
                         self.rt.PopAxisAlignedClip();
@@ -806,27 +942,14 @@ mod imp {
             }
         }
 
-        fn process_commands(&mut self) -> bool {
+        fn process_commands(&mut self) -> (bool, Vec<PendingWinAction>) {
             let mut dirty = false;
+            let mut actions = Vec::new();
             while let Ok(cmd) = self.cmd_rx.try_recv() {
                 match cmd {
                     DesktopLyricsCmd::SetVisible(vis) => {
                         self.visible = vis;
-                        unsafe {
-                            if vis {
-                                let _ = SetWindowPos(
-                                    self.hwnd,
-                                    Some(HWND_TOPMOST),
-                                    0,
-                                    0,
-                                    0,
-                                    0,
-                                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                                );
-                            } else {
-                                let _ = ShowWindow(self.hwnd, SW_HIDE);
-                            }
-                        }
+                        actions.push(PendingWinAction::SetVisible(vis));
                         if vis {
                             dirty = true;
                         }
@@ -835,39 +958,8 @@ mod imp {
                     DesktopLyricsCmd::SetUnlocked(unlocked) => {
                         if self.unlocked != unlocked {
                             self.unlocked = unlocked;
-                            // 仅切换穿透与非激活属性，严禁重设窗口位置以防弹回！
-                            unsafe {
-                                let base = WS_EX_LAYERED.0 | WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0;
-                                let next_ex = if unlocked {
-                                    base
-                                } else {
-                                    base | WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0
-                                };
-                                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, next_ex as isize);
-                                let _ = SetWindowPos(
-                                    self.hwnd,
-                                    None,
-                                    0,
-                                    0,
-                                    0,
-                                    0,
-                                    SWP_NOMOVE
-                                        | SWP_NOSIZE
-                                        | SWP_NOZORDER
-                                        | SWP_NOACTIVATE
-                                        | SWP_FRAMECHANGED,
-                                );
-                                if !unlocked {
-                                    let mut rc = RECT::default();
-                                    if GetWindowRect(self.hwnd, &mut rc).is_ok() {
-                                        let _ =
-                                            self.ev_tx.send(DesktopLyricsEvent::PositionChanged {
-                                                x: rc.left,
-                                                y: rc.top,
-                                            });
-                                    }
-                                }
-                            }
+                            UNLOCKED.with(|u| u.set(unlocked));
+                            actions.push(PendingWinAction::SetUnlocked(unlocked));
                             dirty = true;
                         }
                     }
@@ -897,18 +989,13 @@ mod imp {
                         dirty = true;
                     }
                     DesktopLyricsCmd::Shutdown => {
-                        unsafe {
-                            let _ = DestroyWindow(self.hwnd);
-                            PostQuitMessage(0);
-                        }
-                        return false;
+                        self.hwnd_out.store(0, Ordering::Release);
+                        actions.push(PendingWinAction::Shutdown);
+                        return (false, actions);
                     }
                 }
             }
-            if dirty {
-                self.render();
-            }
-            true
+            (dirty, actions)
         }
     }
 
@@ -930,36 +1017,107 @@ mod imp {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        match msg {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
             WM_APP_CMD => {
-                CTX.with(|cell| {
-                    if let Some(ref mut ctx) = *cell.borrow_mut() {
-                        ctx.process_commands();
+                let (dirty, actions, ev_tx) = CTX.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(ref mut ctx) = *guard {
+                            let (d, a) = ctx.process_commands();
+                            return (d, a, Some(ctx.ev_tx.clone()));
+                        }
                     }
+                    (false, Vec::new(), None)
                 });
+                // 在释放 RefCell 借用后再执行可能同步重入 wnd_proc 的 Win32 窗口操作
+                for act in actions {
+                    match act {
+                        PendingWinAction::SetVisible(vis) => {
+                            if vis {
+                                let _ = SetWindowPos(
+                                    hwnd,
+                                    Some(HWND_TOPMOST),
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                                );
+                            } else {
+                                let _ = ShowWindow(hwnd, SW_HIDE);
+                            }
+                        }
+                        PendingWinAction::SetUnlocked(unlocked) => {
+                            // 仅切换穿透与非激活属性，严禁重设窗口位置以防弹回！
+                            let base = WS_EX_LAYERED.0 | WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0;
+                            let next_ex = if unlocked {
+                                base
+                            } else {
+                                base | WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0
+                            };
+                            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex as isize);
+                            let _ = SetWindowPos(
+                                hwnd,
+                                None,
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE
+                                    | SWP_NOSIZE
+                                    | SWP_NOZORDER
+                                    | SWP_NOACTIVATE
+                                    | SWP_FRAMECHANGED,
+                            );
+                            if !unlocked {
+                                let mut rc = RECT::default();
+                                if GetWindowRect(hwnd, &mut rc).is_ok() {
+                                    if let Some(ref tx) = ev_tx {
+                                        let _ = tx.send(DesktopLyricsEvent::PositionChanged {
+                                            x: rc.left,
+                                            y: rc.top,
+                                        });
+                                        crate::win::notify_background_wake();
+                                    }
+                                }
+                            }
+                        }
+                        PendingWinAction::Shutdown => {
+                            let _ = DestroyWindow(hwnd);
+                            PostQuitMessage(0);
+                            return LRESULT(0);
+                        }
+                    }
+                }
+                if dirty {
+                    CTX.with(|cell| {
+                        if let Ok(mut guard) = cell.try_borrow_mut() {
+                            if let Some(ref mut ctx) = *guard {
+                                ctx.render();
+                            }
+                        }
+                    });
+                }
                 LRESULT(0)
             }
             WM_TIMER if wparam.0 == TIMER_ROLL || wparam.0 == TIMER_SWEEP => {
                 CTX.with(|cell| {
-                    if let Some(ref mut ctx) = *cell.borrow_mut() {
-                        ctx.render();
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(ref mut ctx) = *guard {
+                            ctx.render();
+                        }
                     }
                 });
                 LRESULT(0)
             }
             WM_NCHITTEST => {
                 // 解锁态直接返回 HTCAPTION，使鼠标与 Windows 原生触摸屏拖动均顺滑生效
-                let unlocked =
-                    CTX.with(|c| c.borrow().as_ref().map(|x| x.unlocked).unwrap_or(false));
-                if unlocked {
+                if UNLOCKED.with(|u| u.get()) {
                     return LRESULT(HTCAPTION as isize);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_LBUTTONDOWN => {
-                let unlocked =
-                    CTX.with(|c| c.borrow().as_ref().map(|x| x.unlocked).unwrap_or(false));
-                if unlocked {
+                if UNLOCKED.with(|u| u.get()) {
                     return DefWindowProcW(
                         hwnd,
                         WM_NCLBUTTONDOWN,
@@ -973,20 +1131,25 @@ mod imp {
                 let mut rc = RECT::default();
                 if GetWindowRect(hwnd, &mut rc).is_ok() {
                     CTX.with(|cell| {
-                        if let Some(ref ctx) = *cell.borrow() {
-                            let _ = ctx.ev_tx.send(DesktopLyricsEvent::PositionChanged {
-                                x: rc.left,
-                                y: rc.top,
-                            });
+                        if let Ok(guard) = cell.try_borrow() {
+                            if let Some(ref ctx) = *guard {
+                                let _ = ctx.ev_tx.send(DesktopLyricsEvent::PositionChanged {
+                                    x: rc.left,
+                                    y: rc.top,
+                                });
+                                crate::win::notify_background_wake();
+                            }
                         }
                     });
                 }
                 LRESULT(0)
             }
             WM_SETCURSOR => {
-                let unlocked =
-                    CTX.with(|c| c.borrow().as_ref().map(|x| x.unlocked).unwrap_or(false));
-                let cur_id = if unlocked { IDC_SIZEALL } else { IDC_ARROW };
+                let cur_id = if UNLOCKED.with(|u| u.get()) {
+                    IDC_SIZEALL
+                } else {
+                    IDC_ARROW
+                };
                 if let Ok(hcur) = LoadCursorW(None, cur_id) {
                     SetCursor(Some(hcur));
                     return LRESULT(1);
@@ -998,15 +1161,19 @@ mod imp {
                 // Alt+F4：仅隐藏窗口并通知主状态机关闭开关，绝不销毁窗口也不影响主程序
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 CTX.with(|cell| {
-                    if let Some(ref mut ctx) = *cell.borrow_mut() {
-                        ctx.visible = false;
-                        let _ = ctx.ev_tx.send(DesktopLyricsEvent::ClosedByUser);
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(ref mut ctx) = *guard {
+                            ctx.visible = false;
+                            let _ = ctx.ev_tx.send(DesktopLyricsEvent::ClosedByUser);
+                            crate::win::notify_background_wake();
+                        }
                     }
                 });
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-        }
+        }));
+        res.unwrap_or_else(|_| DefWindowProcW(hwnd, msg, wparam, lparam))
     }
 
     /// 计算初始窗口物理坐标：
@@ -1043,7 +1210,7 @@ mod imp {
         hwnd_out: Arc<AtomicIsize>,
     ) {
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let _com_guard = ComGuard::init_sta();
             let hinst = GetModuleHandleW(None).unwrap_or_default();
             let class_name = w!("FlashMusicDesktopLyricsClass");
 
@@ -1105,7 +1272,6 @@ mod imp {
                 Some(hinst.into()),
                 None,
             ) else {
-                CoUninitialize();
                 return;
             };
 
@@ -1126,20 +1292,19 @@ mod imp {
             );
             if repaired {
                 let _ = ev_tx.send(DesktopLyricsEvent::PositionChanged { x, y });
+                crate::win::notify_background_wake();
             }
 
             let Ok(d2d_factory) =
                 D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
             else {
                 let _ = DestroyWindow(hwnd);
-                CoUninitialize();
                 return;
             };
             let Ok(dwrite_factory) =
                 DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED)
             else {
                 let _ = DestroyWindow(hwnd);
-                CoUninitialize();
                 return;
             };
             let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
@@ -1154,7 +1319,6 @@ mod imp {
             };
             let Ok(rt) = d2d_factory.CreateDCRenderTarget(&rt_props) else {
                 let _ = DestroyWindow(hwnd);
-                CoUninitialize();
                 return;
             };
             let dash_style = d2d_factory
@@ -1168,12 +1332,12 @@ mod imp {
                 .ok();
             let Some((mem_dc, dib, old_obj)) = create_dib_surface(phys_w, phys_h) else {
                 let _ = DestroyWindow(hwnd);
-                CoUninitialize();
                 return;
             };
 
             let mut ctx = WindowCtx {
                 hwnd,
+                hwnd_out: hwnd_out.clone(),
                 cmd_rx,
                 ev_tx,
                 visible: initial_visible,
@@ -1211,11 +1375,15 @@ mod imp {
                 fmt_cur: None,
                 fmt_next: None,
                 fmt_idle: None,
+                karaoke_layout: None,
+                karaoke_grad_brush: None,
+                pending_brush: None,
                 mem_dc,
                 dib,
                 old_obj,
             };
 
+            UNLOCKED.with(|u| u.set(false));
             if initial_visible {
                 ctx.render();
                 let _ = ShowWindow(hwnd, SW_SHOWNA);
@@ -1234,17 +1402,18 @@ mod imp {
                 DispatchMessageW(&msg);
             }
 
+            hwnd_out.store(0, Ordering::Release);
             CTX.with(|cell| {
                 *cell.borrow_mut() = None;
             });
-            CoUninitialize();
+            // _com_guard 在所有 COM 接口 Drop 完成后自动调用 CoUninitialize
         }
     }
 
     #[cfg(test)]
     pub(super) fn probe_render_non_empty_pixels() -> Result<usize, String> {
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let _com_guard = ComGuard::init_sta();
             let hinst = GetModuleHandleW(None).unwrap_or_default();
             let class_name = w!("FlashMusicDesktopLyricsProbeClass");
             let wc = WNDCLASSW {
@@ -1358,7 +1527,12 @@ mod imp {
 
             let slice =
                 std::slice::from_raw_parts(bits as *const u8, (phys_w * phys_h * 4) as usize);
-            let non_zero_alpha = slice.chunks_exact(4).filter(|px| px[3] > 0).count();
+            let non_zero_alpha = slice
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[3] > 0)
+                .count();
 
             let pt_src = POINT { x: 0, y: 0 };
             let size = SIZE {
@@ -1387,7 +1561,6 @@ mod imp {
             let _ = DeleteObject(dib.into());
             let _ = DeleteDC(dc);
             let _ = DestroyWindow(hwnd);
-            CoUninitialize();
             Ok(non_zero_alpha)
         }
     }

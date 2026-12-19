@@ -15,16 +15,20 @@ mod imp {
     use std::time::Duration;
     use windows::core::{GUID, PCWSTR};
     use windows::Win32::Media::MediaFoundation::{
-        IMFSourceReader, MFAudioFormat_Float, MFCreateMediaType, MFCreateSourceReaderFromURL,
-        MFMediaType_Audio, MFStartup, MFSTARTUP_NOSOCKET, MF_MT_AUDIO_NUM_CHANNELS,
-        MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_PD_DURATION,
-        MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
-        MF_SOURCE_READER_MEDIASOURCE, MF_VERSION,
+        IMFSourceReader, MFAudioFormat_Float, MFCreateMFByteStreamOnStream, MFCreateMediaType,
+        MFCreateSourceReaderFromByteStream, MFMediaType_Audio, MFStartup, MFSTARTUP_NOSOCKET,
+        MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+        MF_PD_DURATION, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
+        MF_SOURCE_READERF_ERROR, MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
+        MF_VERSION,
     };
     use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+    use windows::Win32::System::Com::STGM_READ;
+    use windows::Win32::UI::Shell::SHCreateStreamOnFileEx;
 
     const AUDIO_STREAM: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
     const MEDIA_SOURCE: u32 = MF_SOURCE_READER_MEDIASOURCE.0 as u32;
+    const MAX_EMPTY_READ_RETRIES: u32 = 64;
 
     static MF_INIT: OnceLock<Result<(), String>> = OnceLock::new();
 
@@ -44,8 +48,13 @@ mod imp {
             .chain(std::iter::once(0))
             .collect();
         unsafe {
-            let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None)
+            // 使用本地文件字节流打开，避免 MFCreateSourceReaderFromURL 解析远程 URL 或误解释 `#`/`%`
+            let stream = SHCreateStreamOnFileEx(PCWSTR(wide.as_ptr()), STGM_READ.0, 0, false, None)
                 .map_err(|e| format!("Media Foundation 打开文件失败: {e}"))?;
+            let byte_stream = MFCreateMFByteStreamOnStream(&stream)
+                .map_err(|e| format!("Media Foundation 创建字节流失败: {e}"))?;
+            let reader = MFCreateSourceReaderFromByteStream(&byte_stream, None)
+                .map_err(|e| format!("Media Foundation 创建解码器失败: {e}"))?;
 
             // 配置输出格式为 32-bit IEEE Float PCM，直接与 EqSource/rodio 对接
             let out_type = MFCreateMediaType()
@@ -143,6 +152,7 @@ mod imp {
                 return false;
             };
             unsafe {
+                let mut empty_retries = 0u32;
                 loop {
                     let mut flags: u32 = 0;
                     let mut sample_opt = None;
@@ -160,33 +170,60 @@ mod imp {
                         self.eof = true;
                         return false;
                     }
-                    if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
+                    if (flags
+                        & (MF_SOURCE_READERF_ENDOFSTREAM.0
+                            | MF_SOURCE_READERF_ERROR.0
+                            | MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0)
+                            as u32)
+                        != 0
+                    {
                         self.eof = true;
                         return false;
                     }
                     let Some(sample) = sample_opt else {
+                        empty_retries += 1;
+                        if empty_retries >= MAX_EMPTY_READ_RETRIES {
+                            self.eof = true;
+                            return false;
+                        }
                         continue;
                     };
                     let Ok(buf) = sample.ConvertToContiguousBuffer() else {
+                        empty_retries += 1;
+                        if empty_retries >= MAX_EMPTY_READ_RETRIES {
+                            self.eof = true;
+                            return false;
+                        }
                         continue;
                     };
                     let mut ptr: *mut u8 = std::ptr::null_mut();
                     let mut cur_len: u32 = 0;
                     if buf.Lock(&mut ptr, None, Some(&mut cur_len)).is_err() {
+                        empty_retries += 1;
+                        if empty_retries >= MAX_EMPTY_READ_RETRIES {
+                            self.eof = true;
+                            return false;
+                        }
                         continue;
                     }
                     let byte_len = cur_len as usize;
                     if !ptr.is_null() && byte_len >= 4 {
-                        let raw = std::slice::from_raw_parts(ptr, byte_len);
                         let count = byte_len / 4;
-                        self.buffer.reserve(count);
-                        for &chunk in raw.as_chunks::<4>().0 {
-                            self.buffer.push(f32::from_le_bytes(chunk));
-                        }
+                        self.buffer.resize(count, 0.0);
+                        std::ptr::copy_nonoverlapping(
+                            ptr,
+                            self.buffer.as_mut_ptr() as *mut u8,
+                            count * 4,
+                        );
                     }
                     let _ = buf.Unlock();
                     if !self.buffer.is_empty() {
                         return true;
+                    }
+                    empty_retries += 1;
+                    if empty_retries >= MAX_EMPTY_READ_RETRIES {
+                        self.eof = true;
+                        return false;
                     }
                 }
             }

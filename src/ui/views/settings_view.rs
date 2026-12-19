@@ -33,7 +33,6 @@ use crate::utils::accent::ACCENT_PRESETS;
 use crate::utils::equalizer::{
     gain_to_percent, percent_to_gain, BAND_FREQUENCIES, BUILTIN_PRESETS, MAX_CUSTOM_PRESETS,
 };
-use crate::utils::search::matches_title;
 
 fn format_band_label(freq: u32) -> String {
     if freq >= 1000 {
@@ -118,6 +117,8 @@ pub struct SettingsViewProps<'a> {
     pub ui_font_scale: u32,
     pub font_picker_open: bool,
     pub font_search: &'a str,
+    pub filtered_font_indices: &'a [usize],
+    pub default_font_matches: bool,
     pub accent_color: &'a str,
     pub color_picker_open: bool,
     pub color_picker_hsv: (f32, f32, f32),
@@ -1224,12 +1225,8 @@ pub fn view<'a, M: Clone + 'a>(
                 }
             });
 
-        let fq = props.font_search.trim();
         let mut font_list = column![].spacing(3).width(Length::Fill);
-        if fq.is_empty()
-            || matches_title(t.font_default, fq)
-            || matches_title("微软雅黑 Microsoft YaHei", fq)
-        {
+        if props.default_font_matches {
             let is_default = props.font_family.is_none();
             font_list = font_list.push(font_option_row(
                 p,
@@ -1238,15 +1235,11 @@ pub fn view<'a, M: Clone + 'a>(
                 (cb.on_select_font)(None),
             ));
         }
-        for item in props.system_fonts {
-            let label = item.label();
-            if !fq.is_empty()
-                && !matches_title(&label, fq)
-                && !matches_title(&item.display, fq)
-                && !matches_title(&item.family, fq)
-            {
+        for &idx in props.filtered_font_indices {
+            let Some(item) = props.system_fonts.get(idx) else {
                 continue;
-            }
+            };
+            let label = item.label();
             let selected = props
                 .font_family
                 .is_some_and(|cur| cur.eq_ignore_ascii_case(&item.family));

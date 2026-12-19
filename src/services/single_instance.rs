@@ -165,70 +165,228 @@ fn forward_to_primary(files: &[String]) {
     }
 }
 
-/// 后台线程循环监听命名管道，接收来自新启动实例的唤起/打开文件请求
+/// 后台线程循环监听命名管道，接收来自新启动实例的唤起/打开文件请求。
+/// 安全加固：限制当前用户 SID 的 DACL、`PIPE_REJECT_REMOTE_CLIENTS`、`FILE_FLAG_FIRST_PIPE_INSTANCE`、
+/// 复用单句柄消除竞态窗口、限制负载 <= 64 KiB 并通过 overlapped I/O 施加 2s 读取超时。
 #[cfg(target_os = "windows")]
 fn spawn_pipe_server(tx: mpsc::UnboundedSender<Vec<String>>) {
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED};
-    use windows::Win32::Storage::FileSystem::{ReadFile, PIPE_ACCESS_INBOUND};
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, WAIT_OBJECT_0,
+    };
+    use windows::Win32::Security::{
+        AddAccessAllowedAce, GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor,
+        SetSecurityDescriptorDacl, TokenUser, ACL, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+        SECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        ReadFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_INBOUND,
+    };
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-        PIPE_TYPE_BYTE, PIPE_WAIT,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
+    use windows::Win32::System::Threading::{
+        CreateEventW, GetCurrentProcess, OpenProcessToken, ResetEvent, WaitForSingleObject,
+    };
+    use windows::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
+
+    const MAX_IPC_BYTES: usize = 64 * 1024;
+    const IPC_READ_TIMEOUT_MS: u32 = 2000;
+    const GENERIC_ALL_ACCESS: u32 = 0x1000_0000;
+    const ACL_REVISION_NUM: u32 = 2;
+    const SECURITY_DESCRIPTOR_REVISION_NUM: u32 = 1;
+
+    struct PipeSecurity {
+        sd: SECURITY_DESCRIPTOR,
+        _acl_buf: Vec<u8>,
+        _token_user_buf: Vec<u8>,
+    }
+
+    unsafe fn build_current_user_security() -> Option<PipeSecurity> {
+        let mut token = windows::Win32::Foundation::HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        if needed == 0 {
+            let _ = CloseHandle(token);
+            return None;
+        }
+        let mut token_user_buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(token_user_buf.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        );
+        let _ = CloseHandle(token);
+        if ok.is_err() {
+            return None;
+        }
+        let user_sid = (*(token_user_buf.as_ptr() as *const TOKEN_USER)).User.Sid;
+        let acl_size = 256usize;
+        let mut acl_buf = vec![0u8; acl_size];
+        let acl_ptr = acl_buf.as_mut_ptr() as *mut ACL;
+        let acl_rev = windows::Win32::Security::ACE_REVISION(ACL_REVISION_NUM);
+        if InitializeAcl(acl_ptr, acl_size as u32, acl_rev).is_err() {
+            return None;
+        }
+        if AddAccessAllowedAce(acl_ptr, acl_rev, GENERIC_ALL_ACCESS, user_sid).is_err() {
+            return None;
+        }
+        let mut sd = SECURITY_DESCRIPTOR::default();
+        let psd = PSECURITY_DESCRIPTOR((&mut sd as *mut SECURITY_DESCRIPTOR).cast());
+        if InitializeSecurityDescriptor(psd, SECURITY_DESCRIPTOR_REVISION_NUM).is_err() {
+            return None;
+        }
+        if SetSecurityDescriptorDacl(psd, true, Some(acl_ptr), false).is_err() {
+            return None;
+        }
+        Some(PipeSecurity {
+            sd,
+            _acl_buf: acl_buf,
+            _token_user_buf: token_user_buf,
+        })
+    }
 
     std::thread::spawn(move || {
         let wide_pipe: Vec<u16> = PIPE_NAME.encode_utf16().chain(std::iter::once(0)).collect();
-        loop {
-            let pipe = unsafe {
-                CreateNamedPipeW(
-                    PCWSTR(wide_pipe.as_ptr()),
-                    PIPE_ACCESS_INBOUND,
-                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                    4,
-                    4096,
-                    4096,
-                    0,
-                    None,
-                )
-            };
-            if pipe.is_invalid() {
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                continue;
-            }
+        let mut sec = unsafe { build_current_user_security() };
+        let sa = sec.as_mut().map(|s| SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: (&mut s.sd as *mut SECURITY_DESCRIPTOR).cast(),
+            bInheritHandle: false.into(),
+        });
+        let sa_ptr = sa.as_ref().map(|s| s as *const SECURITY_ATTRIBUTES);
 
+        let pipe = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(wide_pipe.as_ptr()),
+                PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                4096,
+                4096,
+                0,
+                sa_ptr,
+            )
+        };
+        if pipe.is_invalid() {
+            return;
+        }
+        let Ok(event) = (unsafe { CreateEventW(None, true, false, PCWSTR::null()) }) else {
+            unsafe {
+                let _ = CloseHandle(pipe);
+            }
+            return;
+        };
+
+        loop {
+            unsafe {
+                let _ = ResetEvent(event);
+            }
+            let mut ov = OVERLAPPED {
+                hEvent: event,
+                ..Default::default()
+            };
             let connected = unsafe {
-                match ConnectNamedPipe(pipe, None) {
+                match ConnectNamedPipe(pipe, Some(&mut ov)) {
                     Ok(()) => true,
-                    Err(e) => e.code() == ERROR_PIPE_CONNECTED.into(),
+                    Err(e) if e.code() == ERROR_PIPE_CONNECTED.into() => true,
+                    Err(e) if e.code() == ERROR_IO_PENDING.into() => {
+                        let wait = WaitForSingleObject(event, u32::MAX);
+                        if wait == WAIT_OBJECT_0 {
+                            let mut transferred = 0u32;
+                            GetOverlappedResult(pipe, &ov, &mut transferred, false).is_ok()
+                        } else {
+                            let _ = CancelIo(pipe);
+                            false
+                        }
+                    }
+                    Err(_) => false,
                 }
             };
 
             if connected {
                 let mut raw = Vec::new();
                 let mut buf = [0u8; 4096];
+                let deadline = std::time::Instant::now()
+                    + std::time::Duration::from_millis(IPC_READ_TIMEOUT_MS as u64);
                 loop {
-                    let mut read_bytes = 0u32;
-                    let ok = unsafe { ReadFile(pipe, Some(&mut buf), Some(&mut read_bytes), None) };
-                    if ok.is_err() || read_bytes == 0 {
+                    let now = std::time::Instant::now();
+                    if now >= deadline || raw.len() >= MAX_IPC_BYTES {
                         break;
                     }
-                    raw.extend_from_slice(&buf[..read_bytes as usize]);
-                }
-                let files = serde_json::from_slice::<Vec<String>>(&raw).unwrap_or_default();
-                if tx.send(files).is_err() {
+                    let remain_ms = deadline
+                        .duration_since(now)
+                        .as_millis()
+                        .min(IPC_READ_TIMEOUT_MS as u128)
+                        as u32;
+                    let max_chunk = (MAX_IPC_BYTES - raw.len()).min(buf.len());
                     unsafe {
-                        let _ = DisconnectNamedPipe(pipe);
-                        let _ = CloseHandle(pipe);
+                        let _ = ResetEvent(event);
                     }
-                    break;
+                    let mut read_ov = OVERLAPPED {
+                        hEvent: event,
+                        ..Default::default()
+                    };
+                    let mut read_bytes = 0u32;
+                    let ok = unsafe {
+                        ReadFile(
+                            pipe,
+                            Some(&mut buf[..max_chunk]),
+                            Some(&mut read_bytes),
+                            Some(&mut read_ov),
+                        )
+                    };
+                    let got = match ok {
+                        Ok(()) => read_bytes,
+                        Err(_) if unsafe { GetLastError() } == ERROR_IO_PENDING => {
+                            let wait = unsafe { WaitForSingleObject(event, remain_ms) };
+                            if wait == WAIT_OBJECT_0 {
+                                let mut tr = 0u32;
+                                if unsafe { GetOverlappedResult(pipe, &read_ov, &mut tr, false) }
+                                    .is_ok()
+                                {
+                                    tr
+                                } else {
+                                    0
+                                }
+                            } else {
+                                unsafe {
+                                    let _ = CancelIo(pipe);
+                                }
+                                0
+                            }
+                        }
+                        Err(_) => 0,
+                    };
+                    if got == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..got as usize]);
+                }
+                if raw.len() <= MAX_IPC_BYTES {
+                    let files = serde_json::from_slice::<Vec<String>>(&raw).unwrap_or_default();
+                    let send_ok = tx.send(files).is_ok();
+                    if send_ok {
+                        crate::win::notify_background_wake();
+                    } else {
+                        unsafe {
+                            let _ = DisconnectNamedPipe(pipe);
+                        }
+                        break;
+                    }
                 }
                 unsafe {
                     let _ = DisconnectNamedPipe(pipe);
                 }
             }
-            unsafe {
-                let _ = CloseHandle(pipe);
-            }
+        }
+        unsafe {
+            let _ = CloseHandle(event);
+            let _ = CloseHandle(pipe);
         }
     });
 }

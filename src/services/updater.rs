@@ -110,15 +110,103 @@ pub fn is_newer_version(latest: &str, current: &str) -> bool {
     !l_pre && c_pre
 }
 
-/// 校验并清理安装包文件名，严防路径穿越
+/// 允许访问与下载的 GitHub 官方主机白名单（严防 SSRF 与任意域跳转）
+const ALLOWED_GITHUB_HOSTS: &[&str] = &[
+    "api.github.com",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+];
+/// 最大允许下载的插件包体积（64 MB）
+const MAX_PLUGIN_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+/// 手动跟随 HTTPS 重定向最大跳数
+const MAX_REDIRECT_HOPS: usize = 5;
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "COM0"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT0"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn is_safe_asset_name(trimmed: &str, ext: &str) -> bool {
+    const INVALID: [char; 9] = ['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
+    !trimmed.is_empty()
+        && !trimmed.contains("..")
+        && !trimmed.ends_with('.')
+        && !trimmed.ends_with(' ')
+        && !trimmed
+            .chars()
+            .any(|c| INVALID.contains(&c) || c.is_control())
+        && !is_windows_reserved_name(trimmed)
+        && trimmed.to_ascii_lowercase().ends_with(ext)
+}
+
+fn is_valid_release_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= 64
+        && !tag.contains("..")
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+}
+
+fn private_updates_dir() -> PathBuf {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        let dir = PathBuf::from(local)
+            .join("xyz.byqy.flashmusic")
+            .join("updates");
+        if fs::create_dir_all(&dir).is_ok() {
+            return dir;
+        }
+    }
+    std::env::temp_dir()
+}
+
+fn unique_download_path(file_name: &str) -> (PathBuf, PathBuf) {
+    let dir = private_updates_dir();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let prefix = format!("{}-{nanos}-", std::process::id());
+    let final_path = dir.join(format!("{prefix}{file_name}"));
+    let part_path = dir.join(format!("{prefix}{file_name}.part"));
+    (final_path, part_path)
+}
+
+/// 校验并清理安装包文件名，严防路径穿越、ADS 与保留设备名
 fn sanitize_installer_filename(name: &str) -> Option<String> {
     let trimmed = name.trim();
-    if trimmed.is_empty()
-        || trimmed.contains("..")
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || !trimmed.to_ascii_lowercase().ends_with(".exe")
-    {
+    if !is_safe_asset_name(trimmed, ".exe") {
         return None;
     }
     let base = Path::new(trimmed).file_name()?.to_str()?;
@@ -164,10 +252,10 @@ pub fn parse_release_response(
         None => (None, None, None),
     };
 
-    let html_url = if dto.html_url.trim().is_empty() {
-        RELEASES_PAGE_URL.to_string()
-    } else {
+    let html_url = if !dto.html_url.trim().is_empty() && parse_http_url(&dto.html_url).is_ok() {
         dto.html_url
+    } else {
+        RELEASES_PAGE_URL.to_string()
     };
 
     Ok(UpdateCheckOutcome::UpdateAvailable(ReleaseInfo {
@@ -189,18 +277,19 @@ pub fn parse_release_redirect_location(
     current_version: &str,
 ) -> Result<UpdateCheckOutcome, String> {
     let trimmed = location.trim();
-    let tag_part = trimmed
-        .split("/releases/tag/")
-        .nth(1)
-        .map(|s| {
-            s.split(['?', '#', '/'])
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_string()
-        })
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("无法从重定向地址解析版本号: {trimmed}"))?;
+    let expected_prefix = "https://github.com/byqy/FlashMusic/releases/tag/";
+    let rest = trimmed
+        .strip_prefix(expected_prefix)
+        .ok_or_else(|| format!("重定向地址不在预期仓库路径: {trimmed}"))?;
+    let tag_part = rest
+        .split(['?', '#', '/'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if !is_valid_release_tag(&tag_part) {
+        return Err(format!("无法从重定向地址解析合法版本号: {trimmed}"));
+    }
 
     let normalized = tag_part.trim_start_matches(['v', 'V']).to_string();
     if !is_newer_version(&normalized, current_version) {
@@ -253,10 +342,16 @@ pub fn download_installer_streaming(
     let file_name = asset_name
         .and_then(sanitize_installer_filename)
         .unwrap_or_else(|| "FlashMusic_update_x64-setup.exe".to_string());
-    let final_path = std::env::temp_dir().join(&file_name);
-    let part_path = std::env::temp_dir().join(format!("{file_name}.part"));
+    let (final_path, part_path) = unique_download_path(&file_name);
 
-    match winhttp_download_to_file(url, &part_path, expected_size, b"MZ", tx) {
+    match winhttp_download_to_file(
+        url,
+        &part_path,
+        expected_size,
+        MAX_INSTALLER_BYTES,
+        b"MZ",
+        tx,
+    ) {
         Ok(()) => {
             if let Err(e) = fs::rename(&part_path, &final_path) {
                 // 若目标旧文件存在，尝试先删除再重命名
@@ -276,15 +371,10 @@ pub fn download_installer_streaming(
     }
 }
 
-/// 校验并清理 `.fmplugin` 插件包文件名，严防路径穿越
+/// 校验并清理 `.fmplugin` 插件包文件名，严防路径穿越、ADS 与保留设备名
 fn sanitize_plugin_filename(name: &str) -> Option<String> {
     let trimmed = name.trim();
-    if trimmed.is_empty()
-        || trimmed.contains("..")
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || !trimmed.to_ascii_lowercase().ends_with(".fmplugin")
-    {
+    if !is_safe_asset_name(trimmed, ".fmplugin") {
         return None;
     }
     let base = Path::new(trimmed).file_name()?.to_str()?;
@@ -328,10 +418,10 @@ pub fn parse_plugin_release_response(
         None => return Err("最新 Release 中未找到 .fmplugin 插件包".to_string()),
     };
 
-    let html_url = if dto.html_url.trim().is_empty() {
-        format!("https://github.com/{owner}/{repo}/releases/latest")
-    } else {
+    let html_url = if !dto.html_url.trim().is_empty() && parse_http_url(&dto.html_url).is_ok() {
         dto.html_url
+    } else {
+        format!("https://github.com/{owner}/{repo}/releases/latest")
     };
 
     Ok(UpdateCheckOutcome::UpdateAvailable(ReleaseInfo {
@@ -354,19 +444,19 @@ pub fn parse_plugin_redirect_location(
     current_version: Option<&str>,
 ) -> Result<UpdateCheckOutcome, String> {
     let trimmed = location.trim();
-    let tag_part = trimmed
-        .rsplit("/releases/tag/")
+    let expected_prefix = format!("https://github.com/{owner}/{repo}/releases/tag/");
+    let rest = trimmed
+        .strip_prefix(&expected_prefix)
+        .ok_or_else(|| format!("插件重定向地址不在预期仓库路径: {trimmed}"))?;
+    let tag_part = rest
+        .split(['?', '#', '/'])
         .next()
-        .filter(|s| *s != trimmed)
-        .map(|s| {
-            s.split(['?', '#', '/'])
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_string()
-        })
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("无法从重定向地址解析插件版本号: {trimmed}"))?;
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if !is_valid_release_tag(&tag_part) {
+        return Err(format!("无法从重定向地址解析合法插件版本号: {trimmed}"));
+    }
 
     let normalized = tag_part.trim_start_matches(['v', 'V']).to_string();
     if let Some(cur) = current_version {
@@ -425,10 +515,16 @@ pub fn download_plugin_archive_streaming(
     let file_name = asset_name
         .and_then(sanitize_plugin_filename)
         .unwrap_or_else(|| "flashmusic_preset_plugin.fmplugin".to_string());
-    let final_path = std::env::temp_dir().join(&file_name);
-    let part_path = std::env::temp_dir().join(format!("{file_name}.part"));
+    let (final_path, part_path) = unique_download_path(&file_name);
 
-    match winhttp_download_to_file(url, &part_path, expected_size, b"PK", tx) {
+    match winhttp_download_to_file(
+        url,
+        &part_path,
+        expected_size,
+        MAX_PLUGIN_ARCHIVE_BYTES,
+        b"PK",
+        tx,
+    ) {
         Ok(()) => {
             if let Err(e) = fs::rename(&part_path, &final_path) {
                 let _ = fs::remove_file(&final_path);
@@ -447,15 +543,19 @@ pub fn download_plugin_archive_streaming(
     }
 }
 
-/// 使用系统默认浏览器打开 URL
+/// 使用系统默认浏览器打开经过白名单与 HTTPS 校验的 URL
 pub fn open_url_in_browser(url: &str) {
+    let trimmed = url.trim();
+    if trimmed.contains('"') || parse_http_url(trimmed).is_err() {
+        return;
+    }
     #[cfg(target_os = "windows")]
     {
-        let _ = shell_open_target(url);
+        let _ = shell_open_target(trimmed);
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = url;
+        let _ = trimmed;
     }
 }
 
@@ -519,42 +619,47 @@ impl Drop for WinHttpHandle {
     }
 }
 
-#[cfg(target_os = "windows")]
 struct ParsedUrl {
     host: String,
     port: u16,
     path_and_query: String,
-    is_https: bool,
 }
 
-#[cfg(target_os = "windows")]
+/// 严格校验 HTTPS 更新链接并限定在 GitHub 官方域名白名单内（拒绝 `http://`、`@`、`#` 与控制字符）
 fn parse_http_url(url: &str) -> Result<ParsedUrl, String> {
-    let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = url.strip_prefix("http://") {
-        (false, r)
-    } else {
-        return Err("不支持的更新链接协议".to_string());
-    };
+    let trimmed = url.trim();
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '#')
+    {
+        return Err("更新链接包含非法字符".to_string());
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .ok_or_else(|| "仅允许使用 HTTPS 协议的更新链接".to_string())?;
     let (authority, path_and_query) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
-    if authority.is_empty() {
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
         return Err("无效的更新服务器地址".to_string());
     }
     let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => match p.parse::<u16>() {
-            Ok(port) => (h.to_string(), port),
-            Err(_) => (authority.to_string(), if is_https { 443 } else { 80 }),
-        },
-        None => (authority.to_string(), if is_https { 443 } else { 80 }),
+        Some((h, p)) => {
+            let port = p
+                .parse::<u16>()
+                .map_err(|_| "无效的更新服务器端口".to_string())?;
+            (h.to_ascii_lowercase(), port)
+        }
+        None => (authority.to_ascii_lowercase(), 443),
     };
+    if !ALLOWED_GITHUB_HOSTS.contains(&host.as_str()) {
+        return Err(format!("安全拦截：不允许的更新服务器域名 ({host})"));
+    }
     Ok(ParsedUrl {
         host,
         port,
         path_and_query: path_and_query.to_string(),
-        is_https,
     })
 }
 
@@ -566,12 +671,15 @@ fn open_winhttp_request(
     use windows::core::PCWSTR;
     use windows::Win32::Networking::WinHttp::{
         WinHttpAddRequestHeaders, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
-        WinHttpQueryHeaders, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_FLAG_SECURE,
-        WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+        WinHttpQueryHeaders, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
+        WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
+        WINHTTP_DISABLE_REDIRECTS, WINHTTP_ENABLE_SSL_REVOCATION, WINHTTP_FLAG_SECURE,
+        WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_OPTION_ENABLE_FEATURE,
+        WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
+        WINHTTP_QUERY_STATUS_CODE,
     };
 
-    let parsed = parse_http_url(url)?;
+    let mut current_url = url.to_string();
     let ua_w = to_wide_null(USER_AGENT);
     let session = unsafe {
         WinHttpOpen(
@@ -590,91 +698,131 @@ fn open_winhttp_request(
         let _ = WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 30_000);
     }
 
-    let host_w = to_wide_null(&parsed.host);
-    let connect = unsafe { WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), parsed.port, 0) };
-    if connect.is_null() {
-        return Err("连接更新服务器失败".to_string());
-    }
-    let connect = WinHttpHandle(connect);
+    for _hop in 0..=MAX_REDIRECT_HOPS {
+        let parsed = parse_http_url(&current_url)?;
+        let host_w = to_wide_null(&parsed.host);
+        let connect = unsafe { WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), parsed.port, 0) };
+        if connect.is_null() {
+            return Err("连接更新服务器失败".to_string());
+        }
+        let connect = WinHttpHandle(connect);
 
-    let method_w = to_wide_null("GET");
-    let path_w = to_wide_null(&parsed.path_and_query);
-    let flags = if parsed.is_https {
-        WINHTTP_FLAG_SECURE
-    } else {
-        windows::Win32::Networking::WinHttp::WINHTTP_OPEN_REQUEST_FLAGS(0)
-    };
-    let request = unsafe {
-        WinHttpOpenRequest(
-            connect.0,
-            PCWSTR(method_w.as_ptr()),
-            PCWSTR(path_w.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            std::ptr::null(),
-            flags,
-        )
-    };
-    if request.is_null() {
-        return Err("创建更新请求失败".to_string());
-    }
-    let request = WinHttpHandle(request);
-
-    if accept_github_json {
-        let hdr_w = to_wide_null("Accept: application/vnd.github+json\r\n");
-        let _ = unsafe {
-            WinHttpAddRequestHeaders(
-                request.0,
-                &hdr_w[..hdr_w.len() - 1],
-                WINHTTP_ADDREQ_FLAG_ADD,
+        let method_w = to_wide_null("GET");
+        let path_w = to_wide_null(&parsed.path_and_query);
+        let request = unsafe {
+            WinHttpOpenRequest(
+                connect.0,
+                PCWSTR(method_w.as_ptr()),
+                PCWSTR(path_w.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                std::ptr::null(),
+                WINHTTP_FLAG_SECURE,
             )
         };
-    }
+        if request.is_null() {
+            return Err("创建更新请求失败".to_string());
+        }
+        let request = WinHttpHandle(request);
 
-    unsafe {
-        WinHttpSendRequest(request.0, None, None, 0, 0, 0)
-            .map_err(|e| format!("发送网络请求失败: {e}"))?;
-        WinHttpReceiveResponse(request.0, std::ptr::null_mut())
-            .map_err(|e| format!("接收服务器响应失败: {e}"))?;
-    }
+        // 禁用自动重定向并开启证书吊销检查，每一跳均强制经过 HTTPS 与域名白名单校验
+        let disable_bytes = WINHTTP_DISABLE_REDIRECTS.to_ne_bytes();
+        let enable_bytes = WINHTTP_ENABLE_SSL_REVOCATION.to_ne_bytes();
+        unsafe {
+            let _ = WinHttpSetOption(
+                Some(request.0),
+                WINHTTP_OPTION_DISABLE_FEATURE,
+                Some(&disable_bytes),
+            );
+            let _ = WinHttpSetOption(
+                Some(request.0),
+                WINHTTP_OPTION_ENABLE_FEATURE,
+                Some(&enable_bytes),
+            );
+        }
 
-    let mut status_code: u32 = 0;
-    let mut status_len = std::mem::size_of::<u32>() as u32;
-    unsafe {
-        WinHttpQueryHeaders(
-            request.0,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            PCWSTR::null(),
-            Some((&mut status_code as *mut u32).cast()),
-            &mut status_len,
-            std::ptr::null_mut(),
-        )
-        .map_err(|e| format!("读取 HTTP 状态码失败: {e}"))?;
-    }
-    if status_code != 200 {
-        return Err(format!("更新服务器返回异常状态码 HTTP {status_code}"));
-    }
+        if accept_github_json {
+            let hdr_w = to_wide_null("Accept: application/vnd.github+json\r\n");
+            let _ = unsafe {
+                WinHttpAddRequestHeaders(
+                    request.0,
+                    &hdr_w[..hdr_w.len() - 1],
+                    WINHTTP_ADDREQ_FLAG_ADD,
+                )
+            };
+        }
 
-    let mut content_len_str_buf = [0u16; 32];
-    let mut byte_len = (content_len_str_buf.len() * 2) as u32;
-    let content_length = unsafe {
-        WinHttpQueryHeaders(
-            request.0,
-            WINHTTP_QUERY_CONTENT_LENGTH,
-            PCWSTR::null(),
-            Some(content_len_str_buf.as_mut_ptr().cast()),
-            &mut byte_len,
-            std::ptr::null_mut(),
-        )
-        .ok()
-        .and_then(|_| {
+        unsafe {
+            WinHttpSendRequest(request.0, None, None, 0, 0, 0)
+                .map_err(|e| format!("发送网络请求失败: {e}"))?;
+            WinHttpReceiveResponse(request.0, std::ptr::null_mut())
+                .map_err(|e| format!("接收服务器响应失败: {e}"))?;
+        }
+
+        let mut status_code: u32 = 0;
+        let mut status_len = std::mem::size_of::<u32>() as u32;
+        unsafe {
+            WinHttpQueryHeaders(
+                request.0,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some((&mut status_code as *mut u32).cast()),
+                &mut status_len,
+                std::ptr::null_mut(),
+            )
+            .map_err(|e| format!("读取 HTTP 状态码失败: {e}"))?;
+        }
+
+        if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+            let mut loc_buf = [0u16; 2048];
+            let mut byte_len = (loc_buf.len() * 2) as u32;
+            unsafe {
+                WinHttpQueryHeaders(
+                    request.0,
+                    WINHTTP_QUERY_LOCATION,
+                    PCWSTR::null(),
+                    Some(loc_buf.as_mut_ptr().cast()),
+                    &mut byte_len,
+                    std::ptr::null_mut(),
+                )
+                .map_err(|e| format!("读取重定向 Location 失败: {e}"))?;
+            }
             let chars = (byte_len as usize) / 2;
-            let s = String::from_utf16_lossy(&content_len_str_buf[..chars]);
-            s.trim().trim_end_matches('\0').parse::<u64>().ok()
-        })
-    };
+            let next_loc = String::from_utf16_lossy(&loc_buf[..chars])
+                .trim()
+                .trim_end_matches('\0')
+                .to_string();
+            current_url = next_loc;
+            continue;
+        }
 
-    Ok((session, connect, request, content_length))
+        if status_code != 200 {
+            return Err(format!("更新服务器返回异常状态码 HTTP {status_code}"));
+        }
+
+        let mut content_len_str_buf = [0u16; 32];
+        let mut byte_len = (content_len_str_buf.len() * 2) as u32;
+        let content_length = unsafe {
+            WinHttpQueryHeaders(
+                request.0,
+                WINHTTP_QUERY_CONTENT_LENGTH,
+                PCWSTR::null(),
+                Some(content_len_str_buf.as_mut_ptr().cast()),
+                &mut byte_len,
+                std::ptr::null_mut(),
+            )
+            .ok()
+            .and_then(|_| {
+                let chars = (byte_len as usize) / 2;
+                let s = String::from_utf16_lossy(&content_len_str_buf[..chars]);
+                s.trim().trim_end_matches('\0').parse::<u64>().ok()
+            })
+        };
+
+        return Ok((session, connect, request, content_length));
+    }
+
+    Err("更新请求重定向次数过多".to_string())
 }
 
 #[cfg(target_os = "windows")]
@@ -716,11 +864,6 @@ fn winhttp_head_redirect_location(url: &str) -> Result<String, String> {
 
     let method_w = to_wide_null("HEAD");
     let path_w = to_wide_null(&parsed.path_and_query);
-    let flags = if parsed.is_https {
-        WINHTTP_FLAG_SECURE
-    } else {
-        windows::Win32::Networking::WinHttp::WINHTTP_OPEN_REQUEST_FLAGS(0)
-    };
     let request = unsafe {
         WinHttpOpenRequest(
             connect.0,
@@ -729,7 +872,7 @@ fn winhttp_head_redirect_location(url: &str) -> Result<String, String> {
             PCWSTR::null(),
             PCWSTR::null(),
             std::ptr::null(),
-            flags,
+            WINHTTP_FLAG_SECURE,
         )
     };
     if request.is_null() {
@@ -825,6 +968,7 @@ fn winhttp_download_to_file(
     url: &str,
     dest_path: &Path,
     expected_size: Option<u64>,
+    max_bytes: u64,
     expected_magic: &[u8; 2],
     tx: &Sender<DownloadEvent>,
 ) -> Result<(), String> {
@@ -833,8 +977,8 @@ fn winhttp_download_to_file(
     let (_session, _connect, request, header_len) = open_winhttp_request(url, false)?;
     let total = header_len.or(expected_size);
     if let Some(t) = total {
-        if t > MAX_INSTALLER_BYTES {
-            return Err("安装包体积超出安全上限".to_string());
+        if t > max_bytes {
+            return Err("下载文件体积超出安全上限".to_string());
         }
     }
 
@@ -874,8 +1018,8 @@ fn winhttp_download_to_file(
             magic_len += take;
         }
         downloaded += read as u64;
-        if downloaded > MAX_INSTALLER_BYTES {
-            return Err("安装包体积超出安全上限".to_string());
+        if downloaded > max_bytes {
+            return Err("下载文件体积超出安全上限".to_string());
         }
         file.write_all(slice)
             .map_err(|e| format!("写入临时安装包失败: {e}"))?;
@@ -886,6 +1030,11 @@ fn winhttp_download_to_file(
         }
     }
 
+    if let Some(exp) = header_len {
+        if downloaded != exp {
+            return Err("下载文件不完整，长度校验失败".to_string());
+        }
+    }
     if downloaded < 64 || &magic != expected_magic {
         return Err("下载的文件格式无效或已损坏".to_string());
     }
@@ -911,6 +1060,7 @@ fn winhttp_download_to_file(
     _url: &str,
     _dest_path: &Path,
     _expected_size: Option<u64>,
+    _max_bytes: u64,
     _expected_magic: &[u8; 2],
     _tx: &Sender<DownloadEvent>,
 ) -> Result<(), String> {
@@ -1106,5 +1256,20 @@ mod tests {
         );
         assert_eq!(sanitize_plugin_filename("evil.exe"), None);
         assert_eq!(sanitize_plugin_filename("../a.fmplugin"), None);
+        assert_eq!(sanitize_plugin_filename("NUL.fmplugin"), None);
+        assert_eq!(sanitize_plugin_filename("a:b.fmplugin"), None);
+        assert_eq!(sanitize_installer_filename("CON.exe"), None);
+        assert_eq!(sanitize_installer_filename("a:b.exe"), None);
+    }
+
+    #[test]
+    fn parse_http_url_enforces_https_and_github_allowlist() {
+        assert!(parse_http_url("https://github.com/byqy/FlashMusic/releases/latest").is_ok());
+        assert!(parse_http_url("https://objects.githubusercontent.com/some/asset.exe").is_ok());
+        assert!(parse_http_url("http://github.com/byqy/FlashMusic").is_err());
+        assert!(parse_http_url("https://evil.example.com/setup.exe").is_err());
+        assert!(parse_http_url("https://user@github.com/byqy/FlashMusic").is_err());
+        assert!(parse_http_url("https://github.com/byqy/FlashMusic#frag").is_err());
+        assert!(parse_http_url("https://github.com/byqy/FlashMusic\r\nEvil").is_err());
     }
 }

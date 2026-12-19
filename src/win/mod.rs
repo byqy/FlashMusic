@@ -4,27 +4,36 @@ pub mod desktop_lyrics;
 pub mod taskbar;
 pub mod tray;
 
-use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use tokio::sync::Notify;
 
-/// 加载 Windows 内置系统字体字节（零体积膨胀，完整覆盖中/英/俄与播放模式符号）
-pub fn load_windows_system_fonts() -> Vec<Vec<u8>> {
-    let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
-    let fonts_dir = PathBuf::from(windir).join("Fonts");
-    let candidates = [
-        "segoeui.ttf",
-        "segoeuib.ttf",
-        "msyh.ttc",
-        "msyhbd.ttc",
-        "seguisym.ttf",
-    ];
-    let mut loaded = Vec::new();
-    for name in candidates {
-        let path = fonts_dir.join(name);
-        if let Ok(bytes) = std::fs::read(&path) {
-            loaded.push(bytes);
-        }
+static BG_WAKE_NOTIFY: OnceLock<Arc<Notify>> = OnceLock::new();
+static SYSTEM_THEME_CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// 获取后台事件唤醒通知器（用于替代无条件 160ms 空转轮询，实现空闲 0% CPU）
+pub fn background_wake_notifier() -> Arc<Notify> {
+    BG_WAKE_NOTIFY
+        .get_or_init(|| Arc::new(Notify::new()))
+        .clone()
+}
+
+/// 唤醒 UI 订阅处理托盘/任务栏/桌面歌词/IPC/系统主题等异步事件
+pub fn notify_background_wake() {
+    if let Some(n) = BG_WAKE_NOTIFY.get() {
+        n.notify_one();
     }
-    loaded
+}
+
+/// 标记系统深浅色主题或系统设置已变更并唤醒 UI
+pub fn mark_system_theme_changed() {
+    SYSTEM_THEME_CHANGED.store(true, Ordering::Release);
+    notify_background_wake();
+}
+
+/// 消费一次系统主题变更标记
+pub fn take_system_theme_changed() -> bool {
+    SYSTEM_THEME_CHANGED.swap(false, Ordering::AcqRel)
 }
 
 /// 在主线程初始化 COM STA（供 ITaskbarList3 与 rfd 使用，全生命周期保持初始化）
@@ -118,14 +127,16 @@ mod ime_hook {
         ImmSetCandidateWindow, ImmSetCompositionWindow, CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_POINT,
         COMPOSITIONFORM, GCS_RESULTSTR, HIMC, IACE_DEFAULT,
     };
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, GetWindowLongPtrW, GetWindowRect, SetWindowLongPtrW, GWLP_WNDPROC,
-        HTCAPTION, WM_CHAR, WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
-        WM_IME_STARTCOMPOSITION, WM_NCHITTEST, WM_NCLBUTTONDOWN, WNDPROC,
+        GetWindowRect, HTCAPTION, WM_CHAR, WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+        WM_IME_STARTCOMPOSITION, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SETTINGCHANGE,
     };
 
+    const IME_SUBCLASS_ID: usize = 0x464D_494D;
+    const MAX_IME_RESULT_BYTES: i32 = 64 * 1024;
+
     static HOOKED_HWND: AtomicIsize = AtomicIsize::new(0);
-    static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
     static IME_COMPOSING: AtomicBool = AtomicBool::new(false);
     static LAST_GCS_MS: AtomicU64 = AtomicU64::new(0);
     static LAST_IME_END_MS: AtomicU64 = AtomicU64::new(0);
@@ -215,118 +226,129 @@ mod ime_hook {
         }
     }
 
-    pub fn install(hwnd_raw: isize) {
+    pub fn install(hwnd_raw: isize, is_main: bool) {
         if hwnd_raw == 0 {
             return;
         }
         unsafe {
             let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
             let _ = ImmAssociateContextEx(hwnd, HIMC::default(), IACE_DEFAULT);
-
-            if HOOKED_HWND.load(Ordering::SeqCst) == hwnd_raw {
-                return;
-            }
-            let prev = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
-            if prev != 0 && prev != ime_wndproc as *const () as isize {
-                ORIG_WNDPROC.store(prev, Ordering::SeqCst);
+            if is_main {
                 HOOKED_HWND.store(hwnd_raw, Ordering::SeqCst);
-                SetWindowLongPtrW(hwnd, GWLP_WNDPROC, ime_wndproc as *const () as isize);
             }
+            let _ = SetWindowSubclass(
+                hwnd,
+                Some(ime_subclass_proc),
+                IME_SUBCLASS_ID,
+                if is_main { 1 } else { 0 },
+            );
         }
     }
 
-    unsafe extern "system" fn ime_wndproc(
+    unsafe extern "system" fn ime_subclass_proc(
         hwnd: HWND,
         msg: u32,
         wparam: WPARAM,
         lparam: LPARAM,
+        _uid: usize,
+        ref_data: usize,
     ) -> LRESULT {
-        if msg == WM_NCHITTEST && !TITLEBAR_MODAL_OPEN.load(Ordering::Relaxed) {
-            let mut rect = RECT::default();
-            if GetWindowRect(hwnd, &mut rect).is_ok() {
-                let dpi = GetDpiForWindow(hwnd);
-                let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
-                let sx = (lparam.0 & 0xFFFF) as i16 as i32;
-                let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                let lx = (sx - rect.left) as f32 / scale;
-                let ly = (sy - rect.top) as f32 / scale;
-                let win_w = (rect.right - rect.left) as f32 / scale;
-                // 标题栏空白区（避开顶部 4px 边缘缩放、右侧 168px 按钮区与居中搜索框）返回 HTCAPTION：
-                // 由 Windows DWM 原生接管鼠标/触摸拖动、双击最大化/还原与 Win11 贴靠
-                if (4.0..=40.0).contains(&ly) && lx >= 4.0 && lx < (win_w - 168.0).max(0.0) {
-                    let search_vis = TITLEBAR_SEARCH_VISIBLE.load(Ordering::Relaxed);
-                    let half_w = TITLEBAR_SEARCH_HALF_W.load(Ordering::Relaxed) as f32 + 8.0;
-                    let in_search = search_vis && (lx - win_w * 0.5).abs() <= half_w;
-                    if !in_search {
-                        return LRESULT(HTCAPTION as isize);
+        let is_main = ref_data != 0;
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if is_main && msg == WM_NCHITTEST && !TITLEBAR_MODAL_OPEN.load(Ordering::Relaxed) {
+                let mut rect = RECT::default();
+                if GetWindowRect(hwnd, &mut rect).is_ok() {
+                    let dpi = GetDpiForWindow(hwnd);
+                    let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
+                    let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let lx = (sx - rect.left) as f32 / scale;
+                    let ly = (sy - rect.top) as f32 / scale;
+                    let win_w = (rect.right - rect.left) as f32 / scale;
+                    // 标题栏空白区（避开顶部 4px 边缘缩放、右侧 168px 按钮区与居中搜索框）返回 HTCAPTION：
+                    // 由 Windows DWM 原生接管鼠标/触摸拖动、双击最大化/还原与 Win11 贴靠
+                    if (4.0..=40.0).contains(&ly) && lx >= 4.0 && lx < (win_w - 168.0).max(0.0) {
+                        let search_vis = TITLEBAR_SEARCH_VISIBLE.load(Ordering::Relaxed);
+                        let half_w = TITLEBAR_SEARCH_HALF_W.load(Ordering::Relaxed) as f32 + 8.0;
+                        let in_search = search_vis && (lx - win_w * 0.5).abs() <= half_w;
+                        if !in_search {
+                            return Some(LRESULT(HTCAPTION as isize));
+                        }
                     }
                 }
-            }
-        } else if msg == WM_NCLBUTTONDOWN && wparam.0 == HTCAPTION as usize {
-            TITLEBAR_PRESSED.store(true, Ordering::Release);
-        } else if msg == WM_IME_STARTCOMPOSITION {
-            IME_COMPOSING.store(true, Ordering::SeqCst);
-            apply_ime_window_pos(hwnd);
-        } else if msg == WM_IME_COMPOSITION {
-            apply_ime_window_pos(hwnd);
-            if (lparam.0 as u32 & GCS_RESULTSTR.0) != 0 {
-                let himc = ImmGetContext(hwnd);
-                if !himc.is_invalid() {
-                    let byte_len = ImmGetCompositionStringW(himc, GCS_RESULTSTR, None, 0);
-                    if byte_len > 0 {
-                        let u16_len = (byte_len as usize) / 2;
-                        let mut buf = vec![0u16; u16_len];
-                        let copied = ImmGetCompositionStringW(
-                            himc,
-                            GCS_RESULTSTR,
-                            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
-                            byte_len as u32,
-                        );
-                        if copied > 0 {
-                            let actual_u16 = (copied as usize / 2).min(buf.len());
-                            let text = String::from_utf16_lossy(&buf[..actual_u16]);
-                            if !text.is_empty() {
-                                LAST_GCS_MS.store(now_ms(), Ordering::SeqCst);
-                                send_committed(text);
+            } else if is_main && msg == WM_NCLBUTTONDOWN && wparam.0 == HTCAPTION as usize {
+                TITLEBAR_PRESSED.store(true, Ordering::Release);
+                super::notify_background_wake();
+            } else if is_main && msg == WM_SETTINGCHANGE {
+                super::mark_system_theme_changed();
+            } else if msg == WM_IME_STARTCOMPOSITION {
+                IME_COMPOSING.store(true, Ordering::SeqCst);
+                apply_ime_window_pos(hwnd);
+            } else if msg == WM_IME_COMPOSITION {
+                apply_ime_window_pos(hwnd);
+                if (lparam.0 as u32 & GCS_RESULTSTR.0) != 0 {
+                    let himc = ImmGetContext(hwnd);
+                    if !himc.is_invalid() {
+                        let byte_len = ImmGetCompositionStringW(himc, GCS_RESULTSTR, None, 0);
+                        if byte_len > 0 && byte_len <= MAX_IME_RESULT_BYTES {
+                            // 向上取整分配 u16 容量，防止奇数 byte_len 造成 1 字节堆越界写
+                            let u16_len = (byte_len as usize).div_ceil(2);
+                            let mut buf = vec![0u16; u16_len];
+                            let buf_bytes = (buf.len() * std::mem::size_of::<u16>()) as u32;
+                            let copied = ImmGetCompositionStringW(
+                                himc,
+                                GCS_RESULTSTR,
+                                Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                                buf_bytes,
+                            );
+                            if copied > 0 {
+                                let actual_u16 = (copied as usize / 2).min(buf.len());
+                                let text = String::from_utf16_lossy(&buf[..actual_u16]);
+                                if !text.is_empty() {
+                                    LAST_GCS_MS.store(now_ms(), Ordering::SeqCst);
+                                    send_committed(text);
+                                }
+                            }
+                        }
+                        let _ = ImmReleaseContext(hwnd, himc);
+                    }
+                }
+            } else if msg == WM_IME_ENDCOMPOSITION {
+                IME_COMPOSING.store(false, Ordering::SeqCst);
+                LAST_IME_END_MS.store(now_ms(), Ordering::SeqCst);
+            } else if msg == WM_IME_CHAR || msg == WM_CHAR {
+                // 微软拼音等 TSF 输入法按回车直接上屏英文串时，会在组合态中或紧随
+                // WM_IME_ENDCOMPOSITION 注入无配对 WM_CHAR/WM_IME_CHAR；winit 会丢弃此类字符，此处补捕获
+                let scan_code = ((lparam.0 as u32) >> 16) & 0xFF;
+                let now = now_ms();
+                let composing = IME_COMPOSING.load(Ordering::SeqCst);
+                let near_ime_end =
+                    now.saturating_sub(LAST_IME_END_MS.load(Ordering::SeqCst)) <= 100;
+                let is_ime_injected =
+                    msg == WM_IME_CHAR || composing || scan_code == 0 || near_ime_end;
+                if is_ime_injected {
+                    let just_gcs = now.saturating_sub(LAST_GCS_MS.load(Ordering::SeqCst)) <= 30;
+                    if !just_gcs {
+                        if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                            if !ch.is_control() {
+                                send_committed(ch.to_string());
+                                return Some(LRESULT(0));
                             }
                         }
                     }
-                    let _ = ImmReleaseContext(hwnd, himc);
                 }
-            }
-        } else if msg == WM_IME_ENDCOMPOSITION {
-            IME_COMPOSING.store(false, Ordering::SeqCst);
-            LAST_IME_END_MS.store(now_ms(), Ordering::SeqCst);
-        } else if msg == WM_IME_CHAR || msg == WM_CHAR {
-            // 微软拼音等 TSF 输入法按回车直接上屏英文串时，会在组合态中或紧随
-            // WM_IME_ENDCOMPOSITION 注入无配对 WM_CHAR/WM_IME_CHAR；winit 会丢弃此类字符，此处补捕获
-            let scan_code = ((lparam.0 as u32) >> 16) & 0xFF;
-            let now = now_ms();
-            let composing = IME_COMPOSING.load(Ordering::SeqCst);
-            let near_ime_end = now.saturating_sub(LAST_IME_END_MS.load(Ordering::SeqCst)) <= 100;
-            let is_ime_injected = msg == WM_IME_CHAR || composing || scan_code == 0 || near_ime_end;
-            if is_ime_injected {
-                let just_gcs = now.saturating_sub(LAST_GCS_MS.load(Ordering::SeqCst)) <= 30;
-                if !just_gcs {
-                    if let Some(ch) = char::from_u32(wparam.0 as u32) {
-                        if !ch.is_control() {
-                            send_committed(ch.to_string());
-                            return LRESULT(0);
-                        }
-                    }
+            } else if msg == WM_NCDESTROY {
+                if is_main {
+                    HOOKED_HWND.store(0, Ordering::SeqCst);
                 }
+                let _ = RemoveWindowSubclass(hwnd, Some(ime_subclass_proc), IME_SUBCLASS_ID);
             }
+            None
+        }));
+        if let Ok(Some(ret)) = res {
+            return ret;
         }
-        let orig = ORIG_WNDPROC.load(Ordering::SeqCst);
-        if orig != 0 {
-            let proc_fn: WNDPROC = Some(std::mem::transmute::<
-                isize,
-                unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
-            >(orig));
-            CallWindowProcW(proc_fn, hwnd, msg, wparam, lparam)
-        } else {
-            LRESULT(0)
-        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
     }
 }
 
@@ -366,10 +388,18 @@ pub fn register_ime_sender(tx: tokio::sync::mpsc::UnboundedSender<String>) {
     let _ = tx;
 }
 
-/// 为主窗口恢复 Windows 默认输入法上下文并挂接 WM_IME_COMPOSITION 上屏捕获
+/// 为主窗口恢复 Windows 默认输入法上下文并挂接 WM_IME_COMPOSITION / WM_NCHITTEST / WM_SETTINGCHANGE 子类化
 pub fn enable_window_ime(hwnd_raw: isize) {
     #[cfg(target_os = "windows")]
-    ime_hook::install(hwnd_raw);
+    ime_hook::install(hwnd_raw, true);
+    #[cfg(not(target_os = "windows"))]
+    let _ = hwnd_raw;
+}
+
+/// 为迷你小窗挂接 IME 上屏捕获（不启用主窗口标题栏 HTCAPTION 命中测试）
+pub fn enable_mini_window_ime(hwnd_raw: isize) {
+    #[cfg(target_os = "windows")]
+    ime_hook::install(hwnd_raw, false);
     #[cfg(not(target_os = "windows"))]
     let _ = hwnd_raw;
 }
@@ -705,55 +735,6 @@ pub fn begin_window_resize(hwnd_raw: isize, dir: ResizeDirection) {
     {
         let _ = (hwnd_raw, dir);
     }
-}
-
-/// 弹出 Windows 原生颜色选择对话框（ChooseColorW），成功返回 `#rrggbb`
-pub fn pick_color_dialog(initial_hex: &str, owner_hwnd: Option<isize>) -> Option<String> {
-    #[cfg(target_os = "windows")]
-    unsafe {
-        use windows::Win32::Foundation::{COLORREF, HWND};
-        use windows::Win32::UI::Controls::Dialogs::{
-            ChooseColorW, CC_ANYCOLOR, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW,
-        };
-
-        let (r, g, b) = parse_hex_rgb(initial_hex).unwrap_or((139, 92, 246));
-        let init_ref = COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16));
-        let mut custom_colors = [COLORREF(0x00FFFFFF); 16];
-        let mut cc = CHOOSECOLORW {
-            lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
-            hwndOwner: owner_hwnd
-                .map(|h| HWND(h as *mut core::ffi::c_void))
-                .unwrap_or_default(),
-            rgbResult: init_ref,
-            lpCustColors: custom_colors.as_mut_ptr(),
-            Flags: CC_FULLOPEN | CC_RGBINIT | CC_ANYCOLOR,
-            ..Default::default()
-        };
-        if ChooseColorW(&mut cc).as_bool() {
-            let v = cc.rgbResult.0;
-            let nr = (v & 0xFF) as u8;
-            let ng = ((v >> 8) & 0xFF) as u8;
-            let nb = ((v >> 16) & 0xFF) as u8;
-            return Some(format!("#{nr:02x}{ng:02x}{nb:02x}"));
-        }
-        None
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (initial_hex, owner_hwnd);
-        None
-    }
-}
-
-fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
-    let s = hex.strip_prefix('#')?;
-    if s.len() != 6 {
-        return None;
-    }
-    let r = u8::from_str_radix(&s[0..2], 16).ok()?;
-    let g = u8::from_str_radix(&s[2..4], 16).ok()?;
-    let b = u8::from_str_radix(&s[4..6], 16).ok()?;
-    Some((r, g, b))
 }
 
 #[cfg(all(test, target_os = "windows"))]

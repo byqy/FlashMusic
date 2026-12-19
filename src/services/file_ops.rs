@@ -39,13 +39,37 @@ pub fn validate_file_name(raw: &str) -> Result<&str, RenameError> {
     if name.ends_with('.') || name.ends_with(' ') {
         return Err(RenameError::InvalidChars);
     }
-    let stem = name.split('.').next().unwrap_or(name);
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
     let upper = stem.to_ascii_uppercase();
-    let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || matches!(
-            upper.as_bytes(),
-            [b'C' | b'L', b'O' | b'P', b'M' | b'T', b'1'..=b'9']
-        );
+    let reserved = matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "COM0"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT0"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
     if reserved {
         return Err(RenameError::InvalidChars);
     }
@@ -89,10 +113,45 @@ pub fn rename_track_file_on_disk(path: &str, new_name: &str) -> Result<RenameRes
         });
     }
 
-    if new_path.exists() {
-        return Err(RenameError::TargetExists);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+        use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+
+        let old_w: Vec<u16> = old
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let new_w: Vec<u16> = new_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let res = unsafe {
+            MoveFileExW(
+                PCWSTR(old_w.as_ptr()),
+                PCWSTR(new_w.as_ptr()),
+                MOVE_FILE_FLAGS(0),
+            )
+        };
+        if res.is_err() {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS {
+                return Err(RenameError::TargetExists);
+            }
+            return Err(RenameError::RenameFailed);
+        }
     }
-    fs::rename(&old, &new_path).map_err(|_| RenameError::RenameFailed)?;
+    #[cfg(not(target_os = "windows"))]
+    {
+        if new_path.exists() {
+            return Err(RenameError::TargetExists);
+        }
+        fs::rename(&old, &new_path).map_err(|_| RenameError::RenameFailed)?;
+    }
 
     let path_str = new_path.to_string_lossy().to_string();
     let title = new_path
@@ -107,19 +166,57 @@ pub fn rename_track_file_on_disk(path: &str, new_name: &str) -> Result<RenameRes
     })
 }
 
-/// 在 Windows 资源管理器中打开文件所在目录并选中该文件
+/// 在 Windows 资源管理器中打开文件所在目录并选中该文件（使用 Shell API，避免命令解析与逗号注入）
 pub fn reveal_in_folder(path: &str) -> Result<(), String> {
     if !Path::new(path).exists() {
         return Err("文件不存在".to_string());
     }
     #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("explorer")
-            .args(["/select,", path])
-            .spawn()
-            .map_err(|e| e.to_string())?;
+    unsafe {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+
+        let wide: Vec<u16> = OsStr::new(path)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
+        if pidl.is_null() {
+            return Err("无法解析文件路径".to_string());
+        }
+        let res = SHOpenFolderAndSelectItems(pidl, None, 0);
+        ILFree(Some(pidl));
+        res.map_err(|e| format!("打开所在目录失败: {e}"))?;
     }
     Ok(())
+}
+
+/// 使用 Windows 原生 `MultiByteToWideChar(CP_936)` 进行 GBK 解码，避免引入 `encoding_rs` 全量 CJK 码表
+fn decode_gbk_bytes(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::Globalization::{MultiByteToWideChar, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
+        const CP_GBK: u32 = 936;
+        let len = MultiByteToWideChar(CP_GBK, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, None);
+        if len > 0 {
+            let mut wide = vec![0u16; len as usize];
+            let written = MultiByteToWideChar(
+                CP_GBK,
+                MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0),
+                bytes,
+                Some(&mut wide),
+            );
+            if written > 0 {
+                return String::from_utf16_lossy(&wide[..written as usize]);
+            }
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 /// 歌词文件多编码解码：UTF-16 LE BOM -> UTF-16 BE BOM -> UTF-8 (去 BOM) -> GBK 回退
@@ -144,16 +241,29 @@ pub fn decode_lyric_bytes(bytes: &[u8]) -> String {
     }
     match std::str::from_utf8(bytes) {
         Ok(s) => s.trim_start_matches('\u{feff}').to_string(),
-        Err(_) => {
-            let (cow, _, _) = encoding_rs::GBK.decode(bytes);
-            cow.into_owned()
-        }
+        Err(_) => decode_gbk_bytes(bytes),
     }
 }
 
+/// 歌词文件最大读取体积（2 MB，防异常超大文件导致 OOM）
+const MAX_LYRIC_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
 /// 读取并解码 .lrc 歌词文件
 pub fn read_lyric_file_sync(path: &Path) -> Result<String, String> {
-    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    use std::io::Read;
+    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    if let Ok(meta) = file.metadata() {
+        if meta.len() > MAX_LYRIC_FILE_BYTES {
+            return Err("歌词文件超过 2 MB 安全上限".to_string());
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_LYRIC_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_LYRIC_FILE_BYTES {
+        return Err("歌词文件超过 2 MB 安全上限".to_string());
+    }
     Ok(decode_lyric_bytes(&bytes))
 }
 
@@ -180,12 +290,15 @@ mod tests {
         assert_eq!(validate_file_name("  夜曲  "), Ok("夜曲"));
         assert_eq!(validate_file_name("   "), Err(RenameError::EmptyName));
         for bad in [
-            "a/b", "a\\b", "a:b", "CON", "con.txt", "COM1", "lpt9.mp3", "song.", "song. ",
+            "a/b", "a\\b", "a:b", "CON", "con.txt", "CON .txt", "CONIN$", "CONOUT$", "COM0",
+            "COM1", "LPT0", "lpt9.mp3", "song.", "song. ",
         ] {
             assert_eq!(validate_file_name(bad), Err(RenameError::InvalidChars));
         }
         assert_eq!(validate_file_name("CONSOLE"), Ok("CONSOLE"));
         assert_eq!(validate_file_name("COM10"), Ok("COM10"));
+        assert_eq!(validate_file_name("CPM1"), Ok("CPM1"));
+        assert_eq!(validate_file_name("LOT1"), Ok("LOT1"));
     }
 
     #[test]
@@ -215,7 +328,20 @@ mod tests {
         }
         assert_eq!(decode_lyric_bytes(&le), text);
 
-        let (gbk_bytes, _, _) = encoding_rs::GBK.encode(text);
+        #[cfg(target_os = "windows")]
+        let gbk_bytes = unsafe {
+            use windows::Win32::Globalization::WideCharToMultiByte;
+            const CP_GBK: u32 = 936;
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            let len = WideCharToMultiByte(CP_GBK, 0, &wide, None, None, None);
+            assert!(len > 0);
+            let mut out = vec![0u8; len as usize];
+            let written = WideCharToMultiByte(CP_GBK, 0, &wide, Some(&mut out), None, None);
+            assert!(written > 0);
+            out.truncate(written as usize);
+            out
+        };
+        #[cfg(target_os = "windows")]
         assert_eq!(decode_lyric_bytes(&gbk_bytes), text);
     }
 }

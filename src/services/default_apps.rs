@@ -177,7 +177,11 @@ fn find_registered_app_name() -> Option<String> {
                 Some(&mut data_len),
             )
         };
-        if err.is_err() {
+        if err == windows::Win32::Foundation::ERROR_MORE_DATA {
+            idx += 1;
+            continue;
+        }
+        if err != windows::Win32::Foundation::ERROR_SUCCESS {
             break;
         }
         if val_type == REG_SZ.0 {

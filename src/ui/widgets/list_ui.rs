@@ -184,6 +184,16 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TouchScroll<'_, Message
         if !self.enabled {
             state.finger = None;
             state.dragging = false;
+            let should_sync_cursor = matches!(
+                event,
+                Event::Keyboard(_)
+                    | Event::Mouse(
+                        mouse::Event::ButtonPressed(_) | mouse::Event::ButtonReleased(_)
+                    )
+                    | Event::Touch(
+                        touch::Event::FingerPressed { .. } | touch::Event::FingerLifted { .. }
+                    )
+            );
             let status = self.content.as_widget_mut().on_event(
                 &mut tree.children[0],
                 event,
@@ -194,7 +204,9 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TouchScroll<'_, Message
                 shell,
                 viewport,
             );
-            sync_focused_text_input_cursor(&tree.children[0]);
+            if should_sync_cursor {
+                sync_focused_text_input_cursor(&tree.children[0]);
+            }
             return status;
         }
 

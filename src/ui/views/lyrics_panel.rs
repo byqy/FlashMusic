@@ -238,7 +238,19 @@ impl<M: Clone> canvas::Program<M> for LyricsCanvas<'_, M> {
             }
         };
 
-        for (i, line) in self.lyrics.iter().enumerate() {
+        let start_idx = ((self.scroll_y - h * 0.5) / LYRIC_LINE_HEIGHT)
+            .floor()
+            .max(0.0) as usize;
+        let end_idx =
+            (((self.scroll_y + h * 0.5) / LYRIC_LINE_HEIGHT).ceil() as isize + 1).max(0) as usize;
+        let end_idx = end_idx.min(self.lyrics.len());
+        let start_idx = start_idx.min(end_idx);
+
+        for (i, line) in self.lyrics[start_idx..end_idx]
+            .iter()
+            .enumerate()
+            .map(|(off, l)| (start_idx + off, l))
+        {
             let cy = h * 0.5 + (i as f32 * LYRIC_LINE_HEIGHT - self.scroll_y);
             if cy < 0.0 || cy > h {
                 continue;

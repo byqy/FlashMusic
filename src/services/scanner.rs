@@ -1,7 +1,6 @@
 use crate::models::{LyricFile, ScanResult, Track};
 use crate::services::single_instance::is_audio_file;
 use lofty::file::AudioFile;
-use lofty::read_from_path;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -26,9 +25,13 @@ fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
-/// 仅用 lofty 读取音频流属性中的时长（秒），禁止解析任何 ID3 文本标签
+/// 仅用 lofty 读取音频流属性中的时长（秒），显式关闭标签与内嵌封面解析
 pub fn read_duration(path: &Path) -> u64 {
-    match read_from_path(path) {
+    let Ok(probe) = lofty::probe::Probe::open(path) else {
+        return 0;
+    };
+    let opts = lofty::config::ParseOptions::new().read_tags(false);
+    match probe.options(opts).read() {
         Ok(file) => file.properties().duration().as_secs(),
         Err(_) => 0,
     }
@@ -60,10 +63,13 @@ fn scan_recursive(dir: &Path, depth: usize, out: &mut Vec<Track>) {
         Err(_) => return,
     };
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
-        if path.is_dir() {
+        if ft.is_dir() {
             scan_recursive(&path, depth + 1, out);
-        } else if path.is_file() && is_audio_file(&path) {
+        } else if ft.is_file() && is_audio_file(&path) {
             out.push(track_from_path(&path));
         }
     }
@@ -94,6 +100,29 @@ pub async fn scan_folders_async(folders: Vec<String>) -> ScanResult {
         })
 }
 
+/// 异步扫描文件夹并同时在后台线程池校验已有曲目磁盘存在性
+pub async fn scan_folders_with_missing_check_async(
+    folders: Vec<String>,
+    existing_paths: Vec<String>,
+) -> (ScanResult, Vec<bool>) {
+    let fallback_len = existing_paths.len();
+    tokio::task::spawn_blocking(move || {
+        let scan = scan_folders_sync(&folders);
+        let exists = check_paths_exist(&existing_paths);
+        (scan, exists)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        (
+            ScanResult {
+                tracks: Vec::new(),
+                scanned: 0,
+            },
+            vec![true; fallback_len],
+        )
+    })
+}
+
 /// 扫描「打开方式」传入的精确音频文件路径（不递归）
 pub fn scan_files_sync(paths: &[String]) -> Vec<Track> {
     paths
@@ -120,10 +149,13 @@ fn scan_lyric_recursive(dir: &Path, depth: usize, out: &mut Vec<LyricFile>) {
         Err(_) => return,
     };
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
-        if path.is_dir() {
+        if ft.is_dir() {
             scan_lyric_recursive(&path, depth + 1, out);
-        } else if path.is_file() && is_lyric_file(&path) {
+        } else if ft.is_file() && is_lyric_file(&path) {
             let name = path
                 .file_stem()
                 .and_then(|s| s.to_str())

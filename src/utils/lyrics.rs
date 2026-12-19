@@ -103,17 +103,10 @@ fn parse_single_time(inside: &str) -> Option<f64> {
     Some(mm * 60.0 + ss + frac)
 }
 
-/// 返回当前时间对应的歌词行下标（最后一行 time <= time + 1e-3）
+/// 返回当前时间对应的歌词行下标（最后一行 time <= time + 1e-3，二分查找 O(log L)）
 pub fn find_active_line_index(lines: &[LyricLine], time: f64) -> Option<usize> {
-    let mut idx = None;
-    for (i, line) in lines.iter().enumerate() {
-        if line.time <= time + 1e-3 {
-            idx = Some(i);
-        } else {
-            break;
-        }
-    }
-    idx
+    let pos = lines.partition_point(|line| line.time <= time + 1e-3);
+    pos.checked_sub(1)
 }
 
 /// 当前行的双色扫描进度（0.0 ~ 1.0）；末行无下一句时按 5 秒窗口推进
@@ -178,5 +171,33 @@ mod tests {
     fn path_helpers_handle_windows_and_unix_slashes() {
         assert_eq!(to_lrc_path(r"D:\Music\夜曲.mp3"), r"D:\Music\夜曲.lrc");
         assert_eq!(lyric_base_name(r"D:\Music\Song.FLAC"), "song");
+    }
+
+    #[test]
+    fn find_active_line_index_binary_search_edges() {
+        let empty: Vec<LyricLine> = Vec::new();
+        assert_eq!(find_active_line_index(&empty, 0.0), None);
+        assert_eq!(find_active_line_index(&empty, 10.0), None);
+
+        let lines = vec![
+            LyricLine {
+                time: 5.0,
+                text: "a".into(),
+            },
+            LyricLine {
+                time: 10.0,
+                text: "b".into(),
+            },
+            LyricLine {
+                time: 20.0,
+                text: "c".into(),
+            },
+        ];
+        assert_eq!(find_active_line_index(&lines, 0.0), None);
+        assert_eq!(find_active_line_index(&lines, 4.99), None);
+        assert_eq!(find_active_line_index(&lines, 5.0), Some(0));
+        assert_eq!(find_active_line_index(&lines, 15.0), Some(1));
+        assert_eq!(find_active_line_index(&lines, 20.0), Some(2));
+        assert_eq!(find_active_line_index(&lines, 99.0), Some(2));
     }
 }

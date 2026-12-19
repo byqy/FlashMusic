@@ -234,36 +234,27 @@ pub fn apply_tool_window_style(hwnd_raw: isize) {
     }
 }
 
-/// 编译期内嵌的默认紫 32×32 PNG 托盘图标（固定使用默认紫，绝不随主题色变化）
-const TRAY_ICON_PNG: &[u8] = include_bytes!("../../assets/icons/32x32.png");
-
+/// 从可执行文件内嵌资源（`assets/icons/icon.ico`，资源 ID 1）加载 32×32 默认紫托盘图标
 fn decode_tray_icon() -> Result<tray_icon::Icon, String> {
-    let decoder = png::Decoder::new(std::io::Cursor::new(TRAY_ICON_PNG));
-    let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
-    let mut buf = vec![0; reader.output_buffer_size().unwrap_or(32 * 32 * 4)];
-    let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
-    let bytes = &buf[..info.buffer_size()];
-    let rgba = match info.color_type {
-        png::ColorType::Rgba => bytes.to_vec(),
-        png::ColorType::Rgb => {
-            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
-            for chunk in bytes.as_chunks::<3>().0 {
-                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
-            }
-            out
-        }
-        _ => return Err("不支持的托盘图标 PNG 色彩格式".to_string()),
-    };
-    tray_icon::Icon::from_rgba(rgba, info.width, info.height).map_err(|e| e.to_string())
+    tray_icon::Icon::from_resource(1, Some((32, 32))).map_err(|e| e.to_string())
 }
 
 /// 系统托盘管理器（持有 TrayIcon 与三语勾选菜单项）
 pub struct SystemTray {
+    alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
     _tray: tray_icon::TrayIcon,
     _menu: tray_icon::menu::Menu,
     item_lyrics: tray_icon::menu::CheckMenuItem,
     item_adjust: tray_icon::menu::CheckMenuItem,
     item_quit: tray_icon::menu::MenuItem,
+}
+
+impl Drop for SystemTray {
+    fn drop(&mut self) {
+        // 先置位失效标记并摘除全局回调，防止 _tray/_menu 析构后仍访问悬垂 HWND/HMENU
+        self.alive.store(false, Ordering::Release);
+        tray_icon::TrayIconEvent::set_event_handler::<fn(tray_icon::TrayIconEvent)>(None);
+    }
 }
 
 impl SystemTray {
@@ -309,113 +300,125 @@ impl SystemTray {
         let last_hover_arm = Arc::new(Mutex::new(Option::<Instant>::None));
         let last_click = Arc::new(Mutex::new(Option::<Instant>::None));
 
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let alive_cb = alive.clone();
         let tx_ev = tx;
-        TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| match event {
-            // tray-icon 0.25 在 Windows 上存在 entered 状态不复位导致后续悬浮只发 Move 不发 Enter 的已知问题，
-            // 因此同时监听 Enter 与 Move，并用真实 GetCursorPos 复核悬停状态，确保每次悬浮都稳定弹出。
-            TrayIconEvent::Enter { position, rect, .. }
-            | TrayIconEvent::Move { position, rect, .. } => {
-                let within_click = last_click
-                    .lock()
-                    .ok()
-                    .and_then(|g| *g)
-                    .map(|t0| t0.elapsed() < Duration::from_millis(450))
-                    .unwrap_or(false);
-                if within_click {
-                    return;
-                }
-                if let Ok(mut guard) = last_hover_arm.lock() {
-                    if guard.is_some_and(|t0| t0.elapsed() < Duration::from_millis(90)) {
-                        return;
-                    }
-                    *guard = Some(Instant::now());
-                }
-                let gen_id = hover_gen.fetch_add(1, Ordering::SeqCst) + 1;
-                let gen_c = hover_gen.clone();
-                let last_click_c = last_click.clone();
-                let tx_c = tx_ev.clone();
-
-                let rl = rect.position.x.round() as i32;
-                let rt = rect.position.y.round() as i32;
-                let rw = rect.size.width as i32;
-                let rh = rect.size.height as i32;
-                let (px, py, icon_rect) = if rw > 0 && rh > 0 {
-                    (rl + rw / 2, rt + rh / 2, (rl, rt, rl + rw, rt + rh))
-                } else {
-                    let x = position.x.round() as i32;
-                    let y = position.y.round() as i32;
-                    (x, y, (x - 16, y - 16, x + 16, y + 16))
-                };
-
-                std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(90));
-                    if gen_c.load(Ordering::SeqCst) != gen_id {
-                        return;
-                    }
-                    let clicked_recently = last_click_c
+        TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+            if !alive_cb.load(Ordering::Acquire) {
+                return;
+            }
+            match event {
+                // tray-icon 0.25 在 Windows 上存在 entered 状态不复位导致后续悬浮只发 Move 不发 Enter 的已知问题，
+                // 因此同时监听 Enter 与 Move，并用真实 GetCursorPos 复核悬停状态，确保每次悬浮都稳定弹出。
+                TrayIconEvent::Enter { position, rect, .. }
+                | TrayIconEvent::Move { position, rect, .. } => {
+                    let within_click = last_click
                         .lock()
                         .ok()
                         .and_then(|g| *g)
                         .map(|t0| t0.elapsed() < Duration::from_millis(450))
                         .unwrap_or(false);
-                    if !clicked_recently && is_cursor_near_mini_or_tray(None, Some(icon_rect)) {
-                        let _ = tx_c.send(TrayAppEvent::HoverShow {
-                            x: px,
-                            y: py,
-                            rect: icon_rect,
-                        });
+                    if within_click {
+                        return;
                     }
-                });
-            }
-            TrayIconEvent::Leave { .. } => {
-                let _ = tx_ev.send(TrayAppEvent::HoverLeave);
-            }
-            TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            }
-            | TrayIconEvent::DoubleClick {
-                button: MouseButton::Left,
-                ..
-            } => {
-                hover_gen.fetch_add(1, Ordering::SeqCst);
-                if let Ok(mut g) = last_click.lock() {
-                    *g = Some(Instant::now());
+                    if let Ok(mut guard) = last_hover_arm.lock() {
+                        if guard.is_some_and(|t0| t0.elapsed() < Duration::from_millis(90)) {
+                            return;
+                        }
+                        *guard = Some(Instant::now());
+                    }
+                    let gen_id = hover_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    let gen_c = hover_gen.clone();
+                    let last_click_c = last_click.clone();
+                    let tx_c = tx_ev.clone();
+
+                    let rl = rect.position.x.round() as i32;
+                    let rt = rect.position.y.round() as i32;
+                    let rw = rect.size.width as i32;
+                    let rh = rect.size.height as i32;
+                    let (px, py, icon_rect) = if rw > 0 && rh > 0 {
+                        (rl + rw / 2, rt + rh / 2, (rl, rt, rl + rw, rt + rh))
+                    } else {
+                        let x = position.x.round() as i32;
+                        let y = position.y.round() as i32;
+                        (x, y, (x - 16, y - 16, x + 16, y + 16))
+                    };
+
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(90));
+                        if gen_c.load(Ordering::SeqCst) != gen_id {
+                            return;
+                        }
+                        let clicked_recently = last_click_c
+                            .lock()
+                            .ok()
+                            .and_then(|g| *g)
+                            .map(|t0| t0.elapsed() < Duration::from_millis(450))
+                            .unwrap_or(false);
+                        if !clicked_recently && is_cursor_near_mini_or_tray(None, Some(icon_rect)) {
+                            let _ = tx_c.send(TrayAppEvent::HoverShow {
+                                x: px,
+                                y: py,
+                                rect: icon_rect,
+                            });
+                            crate::win::notify_background_wake();
+                        }
+                    });
                 }
-                #[cfg(target_os = "windows")]
-                unsafe {
-                    use windows::Win32::System::Threading::GetCurrentProcessId;
-                    use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
-                    let _ = AllowSetForegroundWindow(GetCurrentProcessId());
+                TrayIconEvent::Leave { .. } => {
+                    let _ = tx_ev.send(TrayAppEvent::HoverLeave);
+                    crate::win::notify_background_wake();
                 }
-                let _ = tx_ev.send(TrayAppEvent::OpenMain);
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+                | TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    hover_gen.fetch_add(1, Ordering::SeqCst);
+                    if let Ok(mut g) = last_click.lock() {
+                        *g = Some(Instant::now());
+                    }
+                    #[cfg(target_os = "windows")]
+                    unsafe {
+                        use windows::Win32::System::Threading::GetCurrentProcessId;
+                        use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
+                        let _ = AllowSetForegroundWindow(GetCurrentProcessId());
+                    }
+                    let _ = tx_ev.send(TrayAppEvent::OpenMain);
+                    crate::win::notify_background_wake();
+                }
+                TrayIconEvent::Click {
+                    button: MouseButton::Right,
+                    button_state: MouseButtonState::Up,
+                    position,
+                    ..
+                } => {
+                    hover_gen.fetch_add(1, Ordering::SeqCst);
+                    if let Ok(mut g) = last_click.lock() {
+                        *g = Some(Instant::now());
+                    }
+                    let _ = tx_ev.send(TrayAppEvent::CloseMini);
+                    crate::win::notify_background_wake();
+                    #[cfg(target_os = "windows")]
+                    {
+                        // 先同步隐藏迷你小窗，确保右键菜单与小窗绝不同时出现
+                        hide_mini_window_immediately();
+                        let px = position.x.round() as i32;
+                        let py = position.y.round() as i32;
+                        show_tray_context_menu_win32(menu_hwnd_raw, hmenu_raw, px, py, &tx_ev);
+                    }
+                }
+                _ => {}
             }
-            TrayIconEvent::Click {
-                button: MouseButton::Right,
-                button_state: MouseButtonState::Up,
-                position,
-                ..
-            } => {
-                hover_gen.fetch_add(1, Ordering::SeqCst);
-                if let Ok(mut g) = last_click.lock() {
-                    *g = Some(Instant::now());
-                }
-                let _ = tx_ev.send(TrayAppEvent::CloseMini);
-                #[cfg(target_os = "windows")]
-                {
-                    // 先同步隐藏迷你小窗，确保右键菜单与小窗绝不同时出现
-                    hide_mini_window_immediately();
-                    let px = position.x.round() as i32;
-                    let py = position.y.round() as i32;
-                    show_tray_context_menu_win32(menu_hwnd_raw, hmenu_raw, px, py, &tx_ev);
-                }
-            }
-            _ => {}
         }));
 
         Ok((
             Self {
+                alive,
                 _tray: tray,
                 _menu: menu,
                 item_lyrics,
@@ -471,10 +474,13 @@ fn show_tray_context_menu_win32(
             let id2 = GetMenuItemID(hmenu, 2);
             if cmd_id == id0 {
                 let _ = tx.send(TrayAppEvent::MenuToggleLyrics);
+                crate::win::notify_background_wake();
             } else if cmd_id == id1 {
                 let _ = tx.send(TrayAppEvent::MenuToggleAdjustLyrics);
+                crate::win::notify_background_wake();
             } else if cmd_id == id2 {
                 let _ = tx.send(TrayAppEvent::MenuQuit);
+                crate::win::notify_background_wake();
             }
         }
     }

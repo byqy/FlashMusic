@@ -22,7 +22,8 @@ OutFile "..\dist\FlashMusic_${APP_VERSION}_x64-setup.exe"
 InstallDir "$LOCALAPPDATA\${APP_NAME}"
 InstallDirRegKey HKCU "${UNINSTALL_KEY}" "InstallLocation"
 RequestExecutionLevel user
-SetCompressor /SOLID lzma
+SetCompressor /SOLID /FINAL lzma
+SetCompressorDictSize 32
 
 !define MUI_ICON "..\assets\icons\icon.ico"
 !define MUI_UNICON "..\assets\icons\icon.ico"

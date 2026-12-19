@@ -319,19 +319,14 @@ impl AppearancePatch {
         let def_panel = if has_rich_bg { 0.72 } else { 1.0 };
         let def_ctrl = if has_rich_bg { 0.82 } else { 1.0 };
         let def_title = if has_rich_bg { 0.78 } else { 1.0 };
+        let clamp_finite = |val: Option<f32>, def: f32, lo: f32, hi: f32| {
+            let v = val.filter(|x| x.is_finite()).unwrap_or(def);
+            v.clamp(lo, hi)
+        };
         (
-            self.surface
-                .panel_opacity
-                .unwrap_or(def_panel)
-                .clamp(0.15, 1.0),
-            self.surface
-                .controls_opacity
-                .unwrap_or(def_ctrl)
-                .clamp(0.25, 1.0),
-            self.surface
-                .titlebar_opacity
-                .unwrap_or(def_title)
-                .clamp(0.25, 1.0),
+            clamp_finite(self.surface.panel_opacity, def_panel, 0.15, 1.0),
+            clamp_finite(self.surface.controls_opacity, def_ctrl, 0.25, 1.0),
+            clamp_finite(self.surface.titlebar_opacity, def_title, 0.25, 1.0),
         )
     }
 }
@@ -801,9 +796,10 @@ impl PluginPack {
         }
         for field in &self.manifest.settings {
             if field.field_type == "dir" {
+                // 仅采信用户显式保存的配置目录，严禁信任插件 manifest 的 default 值（防止 default="C:\\" 逃逸沙盒）
                 if let Some(val) = config.get(&field.key) {
                     let trimmed = val.trim();
-                    if !trimmed.is_empty() {
+                    if !trimmed.is_empty() && !is_dangerous_root(Path::new(trimmed)) {
                         roots.push(PathBuf::from(trimmed));
                     }
                 }
@@ -819,13 +815,72 @@ impl PluginPack {
     }
 }
 
-/// 校验插件 ID 合法性（仅允许 ASCII 字母数字与 `-`/`_`，长度 1..=64）
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "COM0"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT0"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn is_dangerous_root(path: &Path) -> bool {
+    if path.parent().is_none() {
+        return true;
+    }
+    let Ok(canon) = fs::canonicalize(path) else {
+        return false;
+    };
+    if canon.parent().is_none() {
+        return true;
+    }
+    let canon_lower = canon.to_string_lossy().to_ascii_lowercase();
+    for env_key in ["WINDIR", "PROGRAMFILES", "PROGRAMFILES(X86)"] {
+        if let Some(val) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
+            if let Ok(sys_canon) = fs::canonicalize(Path::new(&val)) {
+                let sys_lower = sys_canon.to_string_lossy().to_ascii_lowercase();
+                if canon_lower == sys_lower || canon_lower.starts_with(&format!("{sys_lower}\\")) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// 校验插件 ID 合法性（仅允许小写 ASCII 字母数字与 `-`/`_`，长度 1..=64，拒绝保留设备名，防大小写碰撞覆盖）
 pub fn is_valid_plugin_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
+        && !is_windows_reserved_name(id)
         && id
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
 }
 
 /// 获取插件根目录（%APPDATA%\xyz.byqy.flashmusic\plugins）
@@ -991,18 +1046,23 @@ pub fn resolve_safe_plugin_image(plugin_dir: &Path, rel: &str) -> Option<PathBuf
         }
     }
     let full = plugin_dir.join(rel_path);
-    let meta = fs::metadata(&full).ok()?;
+    let canon_dir = fs::canonicalize(plugin_dir).ok()?;
+    let canon_full = fs::canonicalize(&full).ok()?;
+    if !canon_full.starts_with(&canon_dir) {
+        return None;
+    }
+    let meta = fs::metadata(&canon_full).ok()?;
     if !meta.is_file() || meta.len() > MAX_BG_IMAGE_BYTES {
         return None;
     }
-    let ext = full
+    let ext = canon_full
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())?;
     if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp") {
         return None;
     }
-    Some(full)
+    Some(canon_full)
 }
 
 /// 校验插件请求导入的音频文件路径必须位于任一授权目录内，且为受支持的音频格式
@@ -1169,17 +1229,59 @@ async fn run_plugin_process(
         .split_first()
         .ok_or_else(|| "该插件为纯声明式插件，未配置可执行命令".to_string())?;
 
-    // 优先将相对路径解析到插件目录内，找不到时交由 PATH 查找
+    // 严禁 UNC 网络路径（防 SMB NTLM 泄漏与远程执行）和越界相对路径
+    if program.starts_with(r"\\") || program.starts_with("//") {
+        return Err("安全拦截：禁止从网络路径启动插件".to_string());
+    }
+    let has_sep = program.contains('/') || program.contains('\\');
+    if has_sep
+        && Path::new(program)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err("安全拦截：插件启动路径禁止包含 ..".to_string());
+    }
+
+    // 优先将相对路径解析到插件目录内，若含路径分隔符则必须位于插件目录内
     let resolved_program = {
         let candidate = plugin.dir.join(program);
         if candidate.is_file() {
-            candidate.to_string_lossy().to_string()
+            if has_sep {
+                let canon_dir =
+                    fs::canonicalize(&plugin.dir).map_err(|e| format!("无法解析插件目录: {e}"))?;
+                let canon_cand =
+                    fs::canonicalize(&candidate).map_err(|e| format!("无法解析插件程序: {e}"))?;
+                if !canon_cand.starts_with(&canon_dir) {
+                    return Err("安全拦截：插件可执行文件越出插件目录".to_string());
+                }
+                canon_cand.to_string_lossy().to_string()
+            } else {
+                candidate.to_string_lossy().to_string()
+            }
+        } else if has_sep {
+            return Err(format!("安全拦截：插件可执行文件不存在 ({program})"));
         } else {
             program.clone()
         }
     };
 
     let mut cmd = Command::new(&resolved_program);
+    cmd.env_clear();
+    for var in [
+        "SYSTEMROOT",
+        "PATH",
+        "TEMP",
+        "TMP",
+        "PATHEXT",
+        "COMSPEC",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+    ] {
+        if let Some(val) = std::env::var_os(var) {
+            cmd.env(var, val);
+        }
+    }
     cmd.args(args)
         .current_dir(&plugin.dir)
         .stdin(Stdio::piped())
@@ -1196,20 +1298,22 @@ async fn run_plugin_process(
     let req_line =
         serde_json::to_string(request).map_err(|e| format!("序列化插件请求失败: {e}"))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(req_line.as_bytes()).await;
-        let _ = stdin.write_all(b"\n").await;
-        let _ = stdin.shutdown().await;
-    }
-
+    let stdin_opt = child.stdin.take();
     let stdout = child
         .stdout
         .take()
         .ok_or_else(|| "无法读取插件 stdout".to_string())?;
 
     let plugin_id = plugin.id.clone();
-    let read_fut = async move {
-        let mut lines = BufReader::new(stdout).lines();
+    let io_fut = async move {
+        if let Some(mut stdin) = stdin_opt {
+            let _ = stdin.write_all(req_line.as_bytes()).await;
+            let _ = stdin.write_all(b"\n").await;
+            let _ = stdin.shutdown().await;
+        }
+        // 使用 AsyncReadExt::take 限制原始 stdout 总字节数，彻底防止无换行符单行绕过 OOM 护栏
+        let bounded = tokio::io::AsyncReadExt::take(stdout, (MAX_STDOUT_BYTES + 1) as u64);
+        let mut lines = BufReader::new(bounded).lines();
         let mut total_bytes: usize = 0;
         let mut last_final: Option<Result<Vec<HostEffect>, String>> = None;
 
@@ -1228,6 +1332,7 @@ async fn run_plugin_process(
                             progress,
                             message,
                         });
+                        crate::win::notify_background_wake();
                     }
                 }
                 NdjsonLine::Final(res) => {
@@ -1241,7 +1346,7 @@ async fn run_plugin_process(
     };
 
     let clamped_timeout = timeout_ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS);
-    let effects = tokio::time::timeout(Duration::from_millis(clamped_timeout), read_fut)
+    let effects = tokio::time::timeout(Duration::from_millis(clamped_timeout), io_fut)
         .await
         .map_err(|_| format!("插件响应超时（>{}s）", clamped_timeout / 1000))??;
 
@@ -1273,6 +1378,7 @@ pub async fn invoke_plugin_streaming(
         plugin_id,
         result,
     });
+    crate::win::notify_background_wake();
 }
 
 /// 后台钩子调用（`on_startup` / `on_enable` / `on_disable` / 播放事件）：超时收紧至 <= 5 秒
@@ -1300,6 +1406,7 @@ pub async fn invoke_plugin_hook_streaming(
         hook,
         result,
     });
+    crate::win::notify_background_wake();
 }
 
 // ============================================================================
@@ -1314,8 +1421,9 @@ pub struct PluginInstallResult {
     pub upgraded: bool,
 }
 
-/// 校验并安全归一化压缩包条目相对路径（严防 `..` 路径穿越与绝对路径）
+/// 校验并安全归一化压缩包条目相对路径（严防 `..` 路径穿越、绝对路径、NTFS ADS 与保留设备名）
 fn sanitize_archive_rel_path(raw: &str) -> Result<PathBuf, String> {
+    const INVALID_SEG_CHARS: [char; 7] = [':', '*', '?', '"', '<', '>', '|'];
     let normalized = raw.replace('\\', "/");
     let path = Path::new(&normalized);
     if path.is_absolute() {
@@ -1324,7 +1432,23 @@ fn sanitize_archive_rel_path(raw: &str) -> Result<PathBuf, String> {
     let mut clean = PathBuf::new();
     for comp in path.components() {
         match comp {
-            Component::Normal(seg) => clean.push(seg),
+            Component::Normal(seg) => {
+                let s = seg
+                    .to_str()
+                    .ok_or_else(|| format!("安全拦截：压缩包包含非法编码路径 ({raw})"))?;
+                if s.is_empty()
+                    || s.ends_with('.')
+                    || s.ends_with(' ')
+                    || s.chars()
+                        .any(|c| INVALID_SEG_CHARS.contains(&c) || c.is_control())
+                    || is_windows_reserved_name(s)
+                {
+                    return Err(format!(
+                        "安全拦截：压缩包包含非法文件名或保留设备名 ({raw})"
+                    ));
+                }
+                clean.push(seg);
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(format!("安全拦截：压缩包包含非法越界路径 ({raw})"));
@@ -1342,6 +1466,15 @@ fn sanitize_archive_rel_path(raw: &str) -> Result<PathBuf, String> {
 pub fn install_plugin_archive(
     zip_path: &Path,
     plugins_root: &Path,
+) -> Result<PluginInstallResult, String> {
+    install_plugin_archive_with_expected_id(zip_path, plugins_root, None)
+}
+
+/// 同 `install_plugin_archive`，可选校验解压后的 `plugin_id` 必须与 `expected_id` 一致
+pub fn install_plugin_archive_with_expected_id(
+    zip_path: &Path,
+    plugins_root: &Path,
+    expected_id: Option<&str>,
 ) -> Result<PluginInstallResult, String> {
     let is_fmplugin = zip_path
         .extension()
@@ -1401,17 +1534,20 @@ pub fn install_plugin_archive(
             return Err("压缩包包含多个插件清单，请每次仅导入单个插件包".to_string());
         };
 
-    // 2. 读取并严格校验 plugin.json
+    // 2. 读取并严格校验 plugin.json（使用 take 限制实际解压字节数，防止伪造 header.size 的 Zip Bomb）
     let mut manifest: PluginManifest = {
-        let mut entry = archive
+        let entry = archive
             .by_index(manifest_idx)
             .map_err(|e| format!("读取 plugin.json 失败: {e}"))?;
-        if entry.size() > 1024 * 1024 {
+        let mut bytes = Vec::new();
+        entry
+            .take(1024 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("读取 plugin.json 失败: {e}"))?;
+        if bytes.len() > 1024 * 1024 {
             return Err("plugin.json 体积超过 1 MB 上限".to_string());
         }
-        let mut raw = String::new();
-        entry
-            .read_to_string(&mut raw)
+        let raw = String::from_utf8(bytes)
             .map_err(|e| format!("plugin.json 不是有效的 UTF-8 文本: {e}"))?;
         let clean = raw.trim_start_matches('\u{feff}');
         serde_json::from_str::<PluginManifest>(clean)
@@ -1446,8 +1582,15 @@ pub fn install_plugin_archive(
         manifest.id = fb.clone();
         fb
     } else {
-        return Err("plugin.json 缺少合法的 id（仅允许 ASCII 字母数字与 - / _）".to_string());
+        return Err("plugin.json 缺少合法的 id（仅允许小写 ASCII 字母数字与 - / _）".to_string());
     };
+    if let Some(exp) = expected_id {
+        if plugin_id != exp {
+            return Err(format!(
+                "安全拦截：插件包 ID ({plugin_id}) 与预期预制插件 ({exp}) 不一致"
+            ));
+        }
+    }
 
     // 3. 安全解压至临时 staging 目录（实时累计解压字节数，严防 Zip Bomb）
     fs::create_dir_all(plugins_root).map_err(|e| format!("创建插件根目录失败: {e}"))?;
@@ -1543,8 +1686,16 @@ pub fn install_plugin_archive(
 
 /// 安装 `.fmplugin` 插件包到默认 `%APPDATA%\xyz.byqy.flashmusic\plugins\` 目录
 pub fn install_plugin_from_zip(zip_path: &Path) -> Result<PluginInstallResult, String> {
+    install_plugin_from_zip_with_expected_id(zip_path, None)
+}
+
+/// 同 `install_plugin_from_zip`，可选校验插件 ID 必须匹配 `expected_id`
+pub fn install_plugin_from_zip_with_expected_id(
+    zip_path: &Path,
+    expected_id: Option<&str>,
+) -> Result<PluginInstallResult, String> {
     let root = ensure_plugins_dir()?;
-    install_plugin_archive(zip_path, &root)
+    install_plugin_archive_with_expected_id(zip_path, &root, expected_id)
 }
 
 /// 从指定插件根目录卸载插件
@@ -1650,7 +1801,10 @@ mod tests {
     #[test]
     fn valid_plugin_id_checks() {
         assert!(is_valid_plugin_id("aurora-night"));
-        assert!(is_valid_plugin_id("my_Plugin_01"));
+        assert!(is_valid_plugin_id("my_plugin_01"));
+        assert!(!is_valid_plugin_id("my_Plugin_01"));
+        assert!(!is_valid_plugin_id("con"));
+        assert!(!is_valid_plugin_id("nul"));
         assert!(!is_valid_plugin_id(""));
         assert!(!is_valid_plugin_id("../escape"));
         assert!(!is_valid_plugin_id("bad space"));
@@ -1895,11 +2049,21 @@ mod tests {
         fs::write(&bad_exe, [0u8; 16]).unwrap();
         fs::write(&escape_mp3, [0u8; 16]).unwrap();
 
-        assert!(validate_import_audio_path(good_mp3.to_str().unwrap(), &[allowed.clone()]).is_ok());
-        assert!(validate_import_audio_path(bad_exe.to_str().unwrap(), &[allowed.clone()]).is_err());
-        assert!(
-            validate_import_audio_path(escape_mp3.to_str().unwrap(), &[allowed.clone()]).is_err()
-        );
+        assert!(validate_import_audio_path(
+            good_mp3.to_str().unwrap(),
+            std::slice::from_ref(&allowed)
+        )
+        .is_ok());
+        assert!(validate_import_audio_path(
+            bad_exe.to_str().unwrap(),
+            std::slice::from_ref(&allowed)
+        )
+        .is_err());
+        assert!(validate_import_audio_path(
+            escape_mp3.to_str().unwrap(),
+            std::slice::from_ref(&allowed)
+        )
+        .is_err());
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -2114,6 +2278,29 @@ mod tests {
         write_test_zip(&empty_pkg, &[("hello.txt", b"world")]);
         assert!(install_plugin_archive(&empty_pkg, &plugins_root).is_err());
 
+        // ADS / Windows 保留设备名路径必须被拦截
+        assert!(sanitize_archive_rel_path("foo:bar").is_err());
+        assert!(sanitize_archive_rel_path("CON.txt").is_err());
+        assert!(sanitize_archive_rel_path("sub/NUL").is_err());
+        assert!(sanitize_archive_rel_path("sub/ok.txt").is_ok());
+
+        // 预期插件 ID 不匹配必须被拦截
+        let mismatch_pkg = root.join("mismatch.fmplugin");
+        write_test_zip(
+            &mismatch_pkg,
+            &[(
+                "plugin.json",
+                br#"{"api_version":1,"id":"actual-id","name":"Mismatch","permissions":["appearance"],"appearance":{"base":"dark"}}"#,
+            )],
+        );
+        assert!(install_plugin_archive_with_expected_id(
+            &mismatch_pkg,
+            &plugins_root,
+            Some("expected-id")
+        )
+        .is_err());
+        assert!(!plugins_root.join("actual-id").exists());
+
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -2171,7 +2358,7 @@ mod tests {
             f.option_labels.get("lossless").unwrap().resolve("en"),
             "Lossless"
         );
-        assert!(f.option_labels.get("high").is_none());
+        assert!(!f.option_labels.contains_key("high"));
     }
 
     fn manifest_from_json(json: &str) -> PluginManifest {

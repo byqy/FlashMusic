@@ -52,6 +52,7 @@ use crate::utils::lyrics::{
     find_active_line_index, lyric_base_name, lyric_fill_progress, parse_lrc, to_lrc_path,
 };
 use crate::utils::playlist::{is_playlist_name_taken, normalize_playlist_name};
+use crate::utils::search::TitleMatcher;
 use crate::win;
 use crate::win::desktop_lyrics::{DesktopLyricsEvent, DesktopLyricsHandle, DesktopLyricsSnapshot};
 #[cfg(target_os = "windows")]
@@ -301,8 +302,8 @@ pub enum Message {
     SettingsAddMusicFolder,
     /// 设置页：文件夹多选返回并开始扫描
     SettingsMusicFoldersPicked(Vec<String>),
-    /// 设置页：扫描曲库完成
-    SettingsMusicScanFinished(crate::models::ScanResult),
+    /// 设置页：扫描曲库完成（携带并发校验的已有曲目存在性掩码）
+    SettingsMusicScanFinished(crate::models::ScanResult, Vec<bool>),
     /// 设置页：移除音乐监控文件夹
     SettingsRemoveMusicFolder(String),
     /// 设置页：重新扫描音乐文件夹
@@ -433,8 +434,14 @@ pub enum Message {
     ImeCommit(String),
     /// 动画帧心跳（仅在播放中或面板/搜索框动画期运行）
     AnimationTick(Instant),
-    /// 系统主题/状态低频同步心跳
-    SystemPollTick(Instant),
+    /// 启动阶段异步磁盘存在性校验完成
+    StartupMissingFilesChecked(Vec<bool>),
+    /// 异步枚举系统字体列表完成
+    SystemFontsLoaded(Vec<SystemFontItem>),
+    /// 异步构建歌词索引完成
+    LyricIndexBuilt(HashMap<String, String>),
+    /// 外部双击 `.fmplugin` 文件经用户确认后执行安装
+    ExternalPluginsConfirmed(Vec<PathBuf>),
     /// 占位消息
     Noop,
 }
@@ -473,6 +480,10 @@ pub struct App {
     pub settings_tab: SettingsTab,
     /// 已枚举的系统已安装字体列表
     pub system_fonts: Vec<SystemFontItem>,
+    pub system_fonts_loaded: bool,
+    pub system_fonts_loading: bool,
+    pub cached_filtered_fonts: Vec<usize>,
+    pub cached_default_font_matches: bool,
     /// 字体选择弹窗是否打开
     pub font_picker_open: bool,
     /// 设置页字体搜索关键词
@@ -517,7 +528,9 @@ pub struct App {
     pub song_last_scroll: Option<Instant>,
     /// 缓存当前视图过滤结果与收藏 ID 集合，避免高频滚轮/悬停/动画帧重复克隆整库与重跑拼音搜索
     pub cached_filtered_tracks: Vec<crate::models::Track>,
+    pub cached_track_index: HashMap<String, usize>,
     pub cached_fav_set: HashSet<String>,
+    pub cached_iced_theme: iced::Theme,
     /// 当前可发起正式下载的 pending 缓存曲目 ID 集合（插件未启用/未安装时自动隐藏按钮）
     pub cached_pending_ids: HashSet<String>,
     pub hovered_track: Option<(String, usize)>,
@@ -609,28 +622,21 @@ pub struct App {
 impl App {
     /// 创建应用实例并打开无边框居中主窗口（记忆上次尺寸或默认 900×600）
     pub fn new() -> (Self, Task<Message>) {
-        let persisted = storage::load_state();
+        Self::new_with_state(storage::load_state())
+    }
+
+    /// 使用已加载的持久化状态创建应用实例（避免重复读取 state.json 与阻塞启动首帧）
+    pub fn new_with_state(persisted: crate::models::PersistedState) -> (Self, Task<Message>) {
         let init_w = (persisted.window.width as f32).max(600.0);
         let init_h = (persisted.window.height as f32).max(400.0);
         let init_size = Size::new(init_w, init_h);
 
-        let mut state = PlayerState::from_persisted(persisted);
-        // 启动时按磁盘真实存在性清理已删除的失效歌曲条目（不依赖后台补扫，避免残留死链）
-        let exists: Vec<bool> = state
-            .tracks
-            .iter()
-            .map(|t| std::path::Path::new(&t.path).exists())
-            .collect();
-        let (pruned_missing, _) = state.apply_missing_files_mask(&exists, false);
-        if pruned_missing > 0 {
-            let _ = storage::save_state(&state.to_persisted());
-        }
+        let state = PlayerState::from_persisted(persisted);
         let audio = AudioEngine::new(state.eq.enabled, &state.eq.gains);
         let preview_audio = AudioEngine::new(state.eq.enabled, &state.eq.gains);
 
         let system_dark = win::system_uses_dark_theme();
         let taskbar_is_dark = win::system_taskbar_is_dark();
-        let system_fonts = fonts::list_system_fonts();
         crate::ui::theme::set_active_font(state.font_family.as_deref());
         crate::ui::theme::set_active_font_scale(state.ui_font_scale);
         let plugin_packs = plugins::scan_plugins();
@@ -660,6 +666,7 @@ impl App {
             &state.accent_color,
             appearance_layers.last().map(|l| &l.patch),
         );
+        let cached_iced_theme = palette.to_iced_theme();
         let app_texts = texts(resolve_language(&state.language));
 
         let (tray, tray_rx) = match SystemTray::new(app_texts, state.desktop_lyrics_enabled, false)
@@ -684,9 +691,6 @@ impl App {
             exit_on_close_request: false,
             ..Default::default()
         });
-
-        let cached_filtered_tracks = state.filtered_tracks();
-        let cached_fav_set: HashSet<String> = state.favorite_track_ids.iter().cloned().collect();
 
         let (plugin_stream_tx, plugin_stream_rx) = tokio::sync::mpsc::unbounded_channel();
 
@@ -719,7 +723,11 @@ impl App {
             last_titlebar_press: None,
             show_settings: false,
             settings_tab: SettingsTab::General,
-            system_fonts,
+            system_fonts: Vec::new(),
+            system_fonts_loaded: false,
+            system_fonts_loading: false,
+            cached_filtered_fonts: Vec::new(),
+            cached_default_font_matches: true,
             font_picker_open: false,
             font_search: String::new(),
             color_picker_open: false,
@@ -728,7 +736,7 @@ impl App {
             color_picker_hex: "#8b5cf6".to_string(),
             color_picker_dragging_sv: false,
             color_picker_dragging_hue: false,
-            default_apps_status: default_apps::get_default_app_status(),
+            default_apps_status: Vec::new(),
             scanning_library: false,
             clear_confirm_until: None,
             eq_focused_band: None,
@@ -759,8 +767,10 @@ impl App {
             song_scroll_y: 0.0,
             song_viewport_h: 500.0,
             song_last_scroll: None,
-            cached_filtered_tracks,
-            cached_fav_set,
+            cached_filtered_tracks: Vec::new(),
+            cached_track_index: HashMap::new(),
+            cached_fav_set: HashSet::new(),
+            cached_iced_theme,
             cached_pending_ids: HashSet::new(),
             hovered_track: None,
             hovered_online_item: None,
@@ -845,6 +855,22 @@ impl App {
         app.refresh_mounted_slots();
         app.rebuild_list_cache();
         let mut init_tasks = vec![open_task.map(Message::MainWindowOpened)];
+        // 异步检查曲库磁盘存在性，避免启动首帧同步遍历数千个路径阻塞 UI
+        if !app.state.tracks.is_empty() {
+            let paths: Vec<String> = app.state.tracks.iter().map(|t| t.path.clone()).collect();
+            init_tasks.push(Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || scanner::check_paths_exist(&paths))
+                        .await
+                        .unwrap_or_default()
+                },
+                Message::StartupMissingFilesChecked,
+            ));
+        }
+        // 异步构建歌词文件夹索引（lyric_folders 优先于 watched_folders）
+        if !app.state.lyric_folders.is_empty() || !app.state.watched_folders.is_empty() {
+            init_tasks.push(app.trigger_lyric_index_rebuild());
+        }
         if !initial_external_files.is_empty() {
             init_tasks.push(app.handle_external_paths(initial_external_files));
         }
@@ -864,11 +890,15 @@ impl App {
         (app, Task::batch(init_tasks))
     }
 
-    /// 处理通过命令行或单实例 IPC 传入的外部文件路径（支持 `.fmplugin` 自动安装与音频播放）
+    /// 处理通过命令行或单实例 IPC 传入的外部文件路径（支持 `.fmplugin` 确认安装与音频播放）
     fn handle_external_paths(&mut self, paths: Vec<String>) -> Task<Message> {
         let mut plugin_paths = Vec::new();
         let mut audio_paths = Vec::new();
         for p in paths {
+            // 拒绝 UNC 网络路径，防止外部参数诱导 SMB 认证泄露或远程加载
+            if p.starts_with(r"\\") || p.starts_with("//") {
+                continue;
+            }
             let pb = PathBuf::from(&p);
             if !pb.is_file() {
                 continue;
@@ -904,7 +934,7 @@ impl App {
                 }
             }
             if added_any {
-                let _ = storage::save_state(&self.state.to_persisted());
+                storage::save_state_async(self.state.to_persisted());
             }
             if let Some(idx) = first_index {
                 self.state.playing_from_playlist_id = None;
@@ -914,20 +944,35 @@ impl App {
             }
         }
 
-        // 双击 `.fmplugin` 插件包：后台校验解压安装
+        // 双击外部 `.fmplugin` 插件包：先弹窗确认，用户点击确定后再后台校验解压安装
         if !plugin_paths.is_empty() {
+            let names: Vec<String> = plugin_paths
+                .iter()
+                .map(|p| {
+                    p.file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| p.to_string_lossy().to_string())
+                })
+                .collect();
+            let desc = format!(
+                "是否确认安装以下外部插件包？插件将在本地运行，请仅安装来源可信的包：\n\n{}",
+                names.join("\n")
+            );
             return Task::perform(
                 async move {
-                    tokio::task::spawn_blocking(move || {
+                    let res = rfd::AsyncMessageDialog::new()
+                        .set_title("安装插件确认")
+                        .set_description(&desc)
+                        .set_buttons(rfd::MessageButtons::OkCancel)
+                        .show()
+                        .await;
+                    if res == rfd::MessageDialogResult::Ok {
                         plugin_paths
-                            .into_iter()
-                            .map(|path| plugins::install_plugin_from_zip(&path))
-                            .collect::<Vec<_>>()
-                    })
-                    .await
-                    .unwrap_or_else(|e| vec![Err(format!("安装任务异常中断: {e}"))])
+                    } else {
+                        Vec::new()
+                    }
                 },
-                Message::ExternalPluginsInstallFinished,
+                Message::ExternalPluginsConfirmed,
             );
         }
 
@@ -968,7 +1013,7 @@ impl App {
         self.push_desktop_lyrics_snapshot();
     }
 
-    /// 构造并推送桌面歌词最新渲染快照（仅当内容/进度变化时推送，零多余重绘）
+    /// 构造并推送桌面歌词最新渲染快照（先借用比较，无变化时零堆分配）
     pub fn push_desktop_lyrics_snapshot(&mut self) {
         if !self.state.desktop_lyrics_enabled {
             return;
@@ -976,8 +1021,8 @@ impl App {
         let (track_id, track_title) = self
             .state
             .current_track()
-            .map(|t| (t.id.clone(), t.title.clone()))
-            .unwrap_or_default();
+            .map(|t| (t.id.as_str(), t.title.as_str()))
+            .unwrap_or(("", ""));
         let has_lyrics = !self.state.current_lyrics.is_empty();
         let cur_pos = if self.seeking {
             self.seek_preview
@@ -996,75 +1041,80 @@ impl App {
                 let fill_q = (fill * 200.0).round() / 200.0;
                 (
                     (cur.time * 1000.0).round() as i64,
-                    cur.text.clone(),
-                    next_line.map(|n| n.text.clone()).unwrap_or_default(),
+                    cur.text.as_str(),
+                    next_line.map(|n| n.text.as_str()).unwrap_or(""),
                     fill_q,
                     (dur_sec * 1000.0).round() as u32,
                 )
             } else {
                 // 前奏期间（尚未到达第一句歌词时间戳）：首行静态展示歌曲名，次行预告第一句歌词，避免首句重复出现两次
                 let intro_title = if track_title.is_empty() {
-                    "FlashMusic".to_string()
+                    "FlashMusic"
                 } else {
-                    track_title.clone()
+                    track_title
                 };
-                let first = self.state.current_lyrics[0].text.clone();
+                let first = self.state.current_lyrics[0].text.as_str();
                 (-1, intro_title, first, 0.0, 0)
             }
         } else {
-            (0, String::new(), String::new(), 0.0, 5000)
+            (0, "", "", 0.0, 5000)
         };
 
         let cf = self.palette.brand_from;
         let c = self.palette.brand_to;
         let is_playing_now = self.state.is_playing && !self.seeking;
+        let font_family = crate::ui::theme::active_font_name();
+        let font_size = self.state.desktop_lyrics_font_size;
+        let is_dark = self.palette.is_dark;
+        let brand_from_rgb = (
+            (cf.r * 255.0).round() as u8,
+            (cf.g * 255.0).round() as u8,
+            (cf.b * 255.0).round() as u8,
+        );
+        let brand_to_rgb = (
+            (c.r * 255.0).round() as u8,
+            (c.g * 255.0).round() as u8,
+            (c.b * 255.0).round() as u8,
+        );
+
+        // 播放期间同句内由桌面歌词线程本地 20fps 推演扫词，仅在切行/切歌/起停/字号/配色变化或拖动进度时分配并推送
+        if let Some(prev) = self.last_desktop_lyrics_snapshot.as_ref() {
+            let core_same = prev.is_playing == is_playing_now
+                && prev.track_id == track_id
+                && prev.track_title == track_title
+                && prev.has_lyrics == has_lyrics
+                && prev.cur_time_ms == cur_time_ms
+                && prev.cur_text == cur_text
+                && prev.next_text == next_text
+                && prev.line_duration_ms == line_duration_ms
+                && prev.font_size == font_size
+                && prev.font_family == font_family
+                && prev.is_dark == is_dark
+                && prev.brand_from_rgb == brand_from_rgb
+                && prev.brand_to_rgb == brand_to_rgb;
+            if core_same && (is_playing_now || prev.fill_progress == fill_progress) {
+                return;
+            }
+        }
+
         let snap = DesktopLyricsSnapshot {
-            track_id,
-            track_title,
+            track_id: track_id.to_string(),
+            track_title: track_title.to_string(),
             has_lyrics,
             cur_time_ms,
-            cur_text,
-            next_text,
+            cur_text: cur_text.to_string(),
+            next_text: next_text.to_string(),
             fill_progress,
             line_duration_ms,
             is_playing: is_playing_now,
-            font_size: self.state.desktop_lyrics_font_size,
-            font_family: crate::ui::theme::active_font_name().to_string(),
-            is_dark: self.palette.is_dark,
-            brand_from_rgb: (
-                (cf.r * 255.0).round() as u8,
-                (cf.g * 255.0).round() as u8,
-                (cf.b * 255.0).round() as u8,
-            ),
-            brand_to_rgb: (
-                (c.r * 255.0).round() as u8,
-                (c.g * 255.0).round() as u8,
-                (c.b * 255.0).round() as u8,
-            ),
+            font_size,
+            font_family: font_family.to_string(),
+            is_dark,
+            brand_from_rgb,
+            brand_to_rgb,
         };
-        // 播放期间同句内由桌面歌词线程本地 20fps 推演扫词，仅在切行/切歌/起停/字号/配色变化或拖动进度时推送
-        let same_playing_line = is_playing_now
-            && self
-                .last_desktop_lyrics_snapshot
-                .as_ref()
-                .is_some_and(|prev| {
-                    prev.is_playing
-                        && prev.track_id == snap.track_id
-                        && prev.has_lyrics == snap.has_lyrics
-                        && prev.cur_time_ms == snap.cur_time_ms
-                        && prev.cur_text == snap.cur_text
-                        && prev.next_text == snap.next_text
-                        && prev.line_duration_ms == snap.line_duration_ms
-                        && prev.font_size == snap.font_size
-                        && prev.font_family == snap.font_family
-                        && prev.is_dark == snap.is_dark
-                        && prev.brand_from_rgb == snap.brand_from_rgb
-                        && prev.brand_to_rgb == snap.brand_to_rgb
-                });
-        if !same_playing_line && self.last_desktop_lyrics_snapshot.as_ref() != Some(&snap) {
-            self.desktop_lyrics.update_snapshot(snap.clone());
-            self.last_desktop_lyrics_snapshot = Some(snap);
-        }
+        self.desktop_lyrics.update_snapshot(snap.clone());
+        self.last_desktop_lyrics_snapshot = Some(snap);
     }
 
     /// 安全落盘：仅当音频已加载当前曲且非待恢复态时采样实时秒数，避免刚启动关窗把进度冲成 0
@@ -1152,7 +1202,67 @@ impl App {
             .set_target(if is_exp { expanded } else { collapsed }, animate);
     }
 
-    /// 加载指定音频路径对应的 .lrc 歌词（同目录优先，其次歌词文件夹/监控文件夹索引）
+    /// 在后台线程池异步重建歌词目录索引（lyric_folders 优先级高于 watched_folders）
+    pub(super) fn trigger_lyric_index_rebuild(&mut self) -> Task<Message> {
+        let watched = self.state.watched_folders.clone();
+        let lyric_dirs = self.state.lyric_folders.clone();
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let mut map = HashMap::new();
+                    for f in scanner::scan_lyric_folders_sync(&watched) {
+                        map.insert(f.name.to_lowercase(), f.path);
+                    }
+                    // 后写 lyric_folders 覆盖同名条目，严格保障专用歌词文件夹优先级
+                    for f in scanner::scan_lyric_folders_sync(&lyric_dirs) {
+                        map.insert(f.name.to_lowercase(), f.path);
+                    }
+                    map
+                })
+                .await
+                .unwrap_or_default()
+            },
+            Message::LyricIndexBuilt,
+        )
+    }
+
+    /// 懒加载系统字体列表（仅在首次打开设置页或字体选择器时触发）
+    pub(super) fn maybe_load_system_fonts(&mut self) -> Task<Message> {
+        if self.system_fonts_loaded || self.system_fonts_loading {
+            return Task::none();
+        }
+        self.system_fonts_loading = true;
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(fonts::list_system_fonts)
+                    .await
+                    .unwrap_or_default()
+            },
+            Message::SystemFontsLoaded,
+        )
+    }
+
+    /// 使用预编译 TitleMatcher 重建字体搜索过滤缓存
+    fn rebuild_filtered_fonts_cache(&mut self) {
+        let matcher = TitleMatcher::new(self.font_search.trim());
+        self.cached_default_font_matches = matcher.is_empty()
+            || matcher.matches(self.texts.font_default)
+            || matcher.matches("微软雅黑 Microsoft YaHei");
+        self.cached_filtered_fonts = self
+            .system_fonts
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                matcher.is_empty()
+                    || matcher.matches(&item.label())
+                    || matcher.matches(&item.display)
+                    || matcher.matches(&item.family)
+            })
+            .map(|(i, _)| i)
+            .collect();
+    }
+
+    /// 加载指定音频路径对应的 .lrc 歌词（同目录优先，其次 O(1) 歌词索引）
     pub fn load_lyrics_for_path(&mut self, audio_path: &str) {
         self.state.current_lyrics.clear();
         self.lyric_active_index = -1;
@@ -1167,22 +1277,7 @@ impl App {
             Some(sibling)
         } else {
             let key = lyric_base_name(audio_path);
-            let mut found = None;
-            for f in scanner::scan_lyric_folders_sync(&self.state.lyric_folders) {
-                if f.name.to_lowercase() == key {
-                    found = Some(f.path);
-                    break;
-                }
-            }
-            if found.is_none() {
-                for f in scanner::scan_lyric_folders_sync(&self.state.watched_folders) {
-                    if f.name.to_lowercase() == key {
-                        found = Some(f.path);
-                        break;
-                    }
-                }
-            }
-            found
+            self.state.lyric_index.get(&key).cloned()
         };
 
         if let Some(p) = lrc_path {
@@ -1236,7 +1331,7 @@ impl App {
         self.sync_tray_and_taskbar(false);
         self.pending_track_hook_at = Some(Instant::now() + Duration::from_millis(300));
         self.pending_play_state_hook_at = Some(Instant::now() + Duration::from_millis(300));
-        let _ = storage::save_state(&self.state.to_persisted());
+        storage::save_state_async(self.state.to_persisted());
     }
 
     /// 统一主播放器暂停入口：暂停底层音频、更新播放态并触发状态钩子防抖。
@@ -1358,7 +1453,11 @@ impl App {
             return false;
         }
         if let Some((ref tid, _)) = self.hovered_track {
-            if let Some(tr) = self.state.tracks.iter().find(|t| &t.id == tid) {
+            if let Some(tr) = self
+                .cached_track_index
+                .get(tid)
+                .and_then(|&i| self.state.tracks.get(i))
+            {
                 let est = crate::ui::widgets::marquee_text::estimate_text_width_px(&tr.title, 12.0);
                 let is_compact =
                     self.state.main_is_lyrics && self.state.side_content == SideContent::Songs;
@@ -1413,6 +1512,24 @@ impl App {
             || (self.state.is_playing && self.main_window.is_some())
     }
 
+    /// 仅在确实存在周期性后台任务/倒计时/活跃流时开启 160ms 轮询，空闲时完全由事件唤醒（0% CPU）
+    pub(super) fn needs_background_poll(&self) -> bool {
+        self.preview_plugin_id.is_some()
+            || (self.main_window.is_none() && self.state.is_playing)
+            || self.mini_window.is_some()
+            || self.uninstall_confirm.is_some()
+            || self.clear_confirm_until.is_some()
+            || self.state.deleted_playlist_undo.is_some()
+            || self.plugin_toast.is_some()
+            || self.pending_track_hook_at.is_some()
+            || self.pending_play_state_hook_at.is_some()
+            || self.update_download_rx.is_some()
+            || !self.preset_download_rxs.is_empty()
+            || self.active_plugin_request_id.is_some()
+            || !self.running_hooks.is_empty()
+            || !self.startup_hooks_dispatched
+    }
+
     fn clear_compact_float(&mut self) {
         self.hovered_track = None;
         self.compact_float_hovered = false;
@@ -1422,6 +1539,13 @@ impl App {
 
     fn rebuild_list_cache(&mut self) {
         self.cached_filtered_tracks = self.state.filtered_tracks();
+        self.cached_track_index = self
+            .state
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.id.clone(), i))
+            .collect();
         self.cached_fav_set = self.state.favorite_track_ids.iter().cloned().collect();
         self.cached_pending_ids = self
             .state
@@ -1430,7 +1554,7 @@ impl App {
             .filter(|(tid, pending)| {
                 !pending.download_action_id.trim().is_empty()
                     && !pending.item_id.trim().is_empty()
-                    && self.state.tracks.iter().any(|t| &t.id == *tid)
+                    && self.cached_track_index.contains_key(*tid)
                     && self.runnable_plugin_pack(&pending.plugin_id).is_some()
             })
             .map(|(tid, _)| tid.clone())
@@ -1450,7 +1574,6 @@ impl App {
             message,
             Message::AnimationTick(_)
                 | Message::BackgroundEventsTick(_)
-                | Message::SystemPollTick(_)
                 | Message::SongListScrolled(_, _)
                 | Message::SongRowEntered(_, _)
                 | Message::SongRowExited(_)
@@ -1473,6 +1596,32 @@ impl App {
                 | Message::VolumeHovered(_)
                 | Message::GlobalCursorMoved(_)
                 | Message::GlobalMousePressed(_)
+                | Message::GlobalMouseReleased
+                | Message::GlobalTouchPressed(_, _, _)
+                | Message::GlobalTouchMoved(_, _)
+                | Message::GlobalTouchEnded(_, _)
+                | Message::SeekStart(_)
+                | Message::SeekMove(_)
+                | Message::SeekCommit(_)
+                | Message::VolumeChanged(..)
+                | Message::SettingsEqBandChanged(_, _, _)
+                | Message::SettingsColorSvChanged(..)
+                | Message::SettingsColorHueChanged(..)
+                | Message::SettingsUiFontScaleChanged(_)
+                | Message::SettingsDesktopLyricsFontChanged(_)
+                | Message::LyricsWheelScrolled(_)
+                | Message::TogglePlay
+                | Message::ToggleMainSidebar
+                | Message::CollapseSidebar
+                | Message::EnterLyrics
+                | Message::ToggleSettings
+                | Message::FocusSearch
+                | Message::BodyBackgroundPressed
+                | Message::KeyPressed(_, _)
+                | Message::SettingsFontSearchInput(_)
+                | Message::SettingsOpenFontPicker
+                | Message::SystemFontsLoaded(_)
+                | Message::LyricIndexBuilt(_)
                 | Message::SettingsScrolled
                 | Message::WindowResized(_, _)
                 | Message::Noop
@@ -1532,7 +1681,7 @@ impl App {
                         let hwnd = win32.hwnd.get();
                         tray::apply_tool_window_style(hwnd);
                         win::apply_win11_rounded_corners(hwnd);
-                        win::enable_window_ime(hwnd);
+                        win::enable_mini_window_ime(hwnd);
                         Some(hwnd)
                     } else {
                         None
@@ -1562,7 +1711,7 @@ impl App {
             Message::MiniToggleFavorite => {
                 if let Some(tid) = self.state.current_track().map(|t| t.id.clone()) {
                     self.state.toggle_favorite(&tid);
-                    let _ = storage::save_state(&self.state.to_persisted());
+                    storage::save_state_async(self.state.to_persisted());
                 }
                 Task::none()
             }
@@ -1682,6 +1831,7 @@ impl App {
                     }
                 } else {
                     self.settings_tab = SettingsTab::General;
+                    return self.maybe_load_system_fonts();
                 }
                 Task::none()
             }
@@ -1973,7 +2123,7 @@ impl App {
                     self.editing_playlist_id = None;
                     self.editing_playlist_name.clear();
                     self.editing_playlist_error = None;
-                    let _ = storage::save_state(&self.state.to_persisted());
+                    storage::save_state_async(self.state.to_persisted());
                 }
                 Task::none()
             }
@@ -1992,13 +2142,13 @@ impl App {
                     self.hovered_playlist_id = None;
                 }
                 if self.state.delete_playlist_with_undo(&id) {
-                    let _ = storage::save_state(&self.state.to_persisted());
+                    storage::save_state_async(self.state.to_persisted());
                 }
                 Task::none()
             }
             Message::SidebarUndoDelete => {
                 if self.state.undo_delete_playlist() {
-                    let _ = storage::save_state(&self.state.to_persisted());
+                    storage::save_state_async(self.state.to_persisted());
                 }
                 Task::none()
             }
@@ -2033,7 +2183,7 @@ impl App {
                     self.creating_playlist = false;
                     self.creating_playlist_name.clear();
                     self.creating_playlist_error = None;
-                    let _ = storage::save_state(&self.state.to_persisted());
+                    storage::save_state_async(self.state.to_persisted());
                 }
                 Task::none()
             }
@@ -2205,7 +2355,7 @@ impl App {
                     self.drop_playlist_slot.take(),
                 ) {
                     if self.state.move_playlist_to_index(&from_id, slot) {
-                        let _ = storage::save_state(&self.state.to_persisted());
+                        storage::save_state_async(self.state.to_persisted());
                     }
                     return Task::none();
                 } else {
@@ -2233,7 +2383,7 @@ impl App {
                         };
                         if let Some(to_id) = target_id {
                             if from_id != to_id && self.state.move_track_to_id(&from_id, &to_id) {
-                                let _ = storage::save_state(&self.state.to_persisted());
+                                storage::save_state_async(self.state.to_persisted());
                             }
                         }
                     }
@@ -2398,7 +2548,7 @@ impl App {
             }
             Message::SongToggleFavorite(track_id) => {
                 self.state.toggle_favorite(&track_id);
-                let _ = storage::save_state(&self.state.to_persisted());
+                storage::save_state_async(self.state.to_persisted());
                 Task::none()
             }
             Message::SongOpenPlaylistMenu(track_id, row_idx) => {
@@ -2443,7 +2593,7 @@ impl App {
             Message::PlaylistMenuToggle(pl_id, track_id) => {
                 self.state.toggle_playlist_track(&pl_id, &track_id);
                 self.playlist_menu = None;
-                let _ = storage::save_state(&self.state.to_persisted());
+                storage::save_state_async(self.state.to_persisted());
                 Task::none()
             }
             Message::PlaylistMenuStartCreate => {
@@ -2476,7 +2626,7 @@ impl App {
                     self.menu_creating = false;
                     self.menu_create_name.clear();
                     self.menu_create_error = None;
-                    let _ = storage::save_state(&self.state.to_persisted());
+                    storage::save_state_async(self.state.to_persisted());
                 }
                 Task::none()
             }
@@ -2544,7 +2694,7 @@ impl App {
                         self.renaming_track_id = None;
                         self.renaming_track_text.clear();
                         self.renaming_track_error = None;
-                        let _ = storage::save_state(&self.state.to_persisted());
+                        storage::save_state_async(self.state.to_persisted());
                     }
                     Err(err) => {
                         self.renaming_track_error = Some(match err {
@@ -2583,7 +2733,7 @@ impl App {
                         }
                     }
                 }
-                let _ = storage::save_state(&self.state.to_persisted());
+                storage::save_state_async(self.state.to_persisted());
                 Task::none()
             }
             Message::OpenLibrarySettings => {
@@ -2607,7 +2757,7 @@ impl App {
                 self.seeking = false;
                 self.state.position = target;
                 self.audio.seek(target);
-                let _ = storage::save_state(&self.state.to_persisted());
+                storage::save_state_async(self.state.to_persisted());
                 Task::none()
             }
             Message::ToggleFullLyrics => {
@@ -2676,14 +2826,14 @@ impl App {
             }
             Message::CyclePlayMode => {
                 self.state.mode = self.state.mode.next_mode();
-                let _ = storage::save_state(&self.state.to_persisted());
+                storage::save_state_async(self.state.to_persisted());
                 Task::none()
             }
             Message::ToggleMute => {
                 self.state.volume = if self.state.volume <= 0.001 { 0.7 } else { 0.0 };
                 self.audio.set_volume(self.state.volume);
                 self.preview_audio.set_volume(self.state.volume);
-                let _ = storage::save_state(&self.state.to_persisted());
+                storage::save_state_async(self.state.to_persisted());
                 Task::none()
             }
             Message::VolumeChanged(v, dragging) => {
@@ -2692,7 +2842,7 @@ impl App {
                 self.audio.set_volume(self.state.volume);
                 self.preview_audio.set_volume(self.state.volume);
                 if !dragging {
-                    let _ = storage::save_state(&self.state.to_persisted());
+                    storage::save_state_async(self.state.to_persisted());
                 }
                 Task::none()
             }
@@ -2723,6 +2873,8 @@ impl App {
                 }
                 if tab == SettingsTab::DefaultApps {
                     self.default_apps_status = default_apps::get_default_app_status();
+                } else if tab == SettingsTab::General {
+                    return self.maybe_load_system_fonts();
                 }
                 Task::none()
             }
@@ -2739,7 +2891,7 @@ impl App {
             Message::SettingsSetTheme(mode) => {
                 self.state.theme = mode.to_string();
                 self.refresh_visuals();
-                let _ = storage::save_state(&self.state.to_persisted());
+                storage::save_state_async(self.state.to_persisted());
                 Task::none()
             }
             Message::SettingsSelectFont(family) => {
@@ -2749,7 +2901,7 @@ impl App {
                 self.state.font_family = normalized;
                 crate::ui::theme::set_active_font(self.state.font_family.as_deref());
                 self.push_desktop_lyrics_snapshot();
-                let _ = storage::save_state(&self.state.to_persisted());
+                storage::save_state_async(self.state.to_persisted());
                 Task::none()
             }
             Message::SettingsUiFontScaleChanged(pct) => {
@@ -2759,20 +2911,24 @@ impl App {
                 Task::none()
             }
             Message::SettingsUiFontScaleReleased => {
-                let _ = storage::save_state(&self.state.to_persisted());
+                storage::save_state_async(self.state.to_persisted());
                 Task::none()
             }
             Message::SettingsUiFontScaleReset => {
                 self.state.ui_font_scale = crate::models::DEFAULT_UI_FONT_SCALE;
                 crate::ui::theme::set_active_font_scale(self.state.ui_font_scale);
-                let _ = storage::save_state(&self.state.to_persisted());
+                storage::save_state_async(self.state.to_persisted());
                 Task::none()
             }
             Message::SettingsOpenFontPicker => {
                 self.color_picker_open = false;
                 self.font_picker_open = true;
                 self.font_search.clear();
-                text_input::focus(font_search_input_id())
+                self.rebuild_filtered_fonts_cache();
+                Task::batch([
+                    self.maybe_load_system_fonts(),
+                    text_input::focus(font_search_input_id()),
+                ])
             }
             Message::SettingsCloseFontPicker => {
                 self.font_picker_open = false;
@@ -2780,6 +2936,7 @@ impl App {
             }
             Message::SettingsFontSearchInput(q) => {
                 self.font_search = q;
+                self.rebuild_filtered_fonts_cache();
                 Task::none()
             }
             Message::SettingsSetAccent(hex) => {
@@ -2789,7 +2946,7 @@ impl App {
                 self.color_picker_dragging_hue = false;
                 self.state.accent_color = crate::utils::accent::normalize_accent(&hex);
                 self.refresh_visuals();
-                let _ = storage::save_state(&self.state.to_persisted());
+                storage::save_state_async(self.state.to_persisted());
                 Task::none()
             }
             Message::SettingsPickCustomAccent => {
@@ -2871,7 +3028,7 @@ impl App {
                 self.color_picker_dragging_sv = false;
                 self.color_picker_dragging_hue = false;
                 self.refresh_visuals();
-                let _ = storage::save_state(&self.state.to_persisted());
+                storage::save_state_async(self.state.to_persisted());
                 Task::none()
             }
             Message::SettingsColorPickerCancel => {
@@ -2890,7 +3047,7 @@ impl App {
                 } else {
                     "exit".to_string()
                 };
-                let _ = storage::save_state(&self.state.to_persisted());
+                storage::save_state_async(self.state.to_persisted());
                 Task::none()
             }
             Message::SettingsToggleDesktopLyrics => {
@@ -2905,7 +3062,7 @@ impl App {
                 self.desktop_lyrics
                     .set_visible(self.state.desktop_lyrics_enabled);
                 self.sync_tray_and_taskbar(false);
-                let _ = storage::save_state(&self.state.to_persisted());
+                storage::save_state_async(self.state.to_persisted());
                 Task::none()
             }
             Message::SettingsDesktopLyricsFontChanged(sz) => {
@@ -2915,7 +3072,7 @@ impl App {
                 Task::none()
             }
             Message::SettingsDesktopLyricsFontReleased => {
-                let _ = storage::save_state(&self.state.to_persisted());
+                storage::save_state_async(self.state.to_persisted());
                 Task::none()
             }
             Message::SettingsRequestSetDefault => {
@@ -2993,25 +3150,48 @@ impl App {
                         self.state.watched_folders.push(f);
                     }
                 }
-                let _ = storage::save_state(&self.state.to_persisted());
-                self.start_library_rescan()
+                storage::save_state_async(self.state.to_persisted());
+                let rescan_task = self.start_library_rescan();
+                let lyric_task = self.trigger_lyric_index_rebuild();
+                Task::batch([rescan_task, lyric_task])
             }
             Message::SettingsRescanMusic => {
                 if self.scanning_library {
                     return Task::none();
                 }
-                self.start_library_rescan()
+                let rescan_task = self.start_library_rescan();
+                let lyric_task = self.trigger_lyric_index_rebuild();
+                Task::batch([rescan_task, lyric_task])
             }
-            Message::SettingsMusicScanFinished(scan_res) => {
+            Message::SettingsMusicScanFinished(scan_res, exists_mask) => {
                 self.scanning_library = false;
+                let mut exists_by_path: HashMap<String, bool> = self
+                    .state
+                    .tracks
+                    .iter()
+                    .zip(exists_mask)
+                    .map(|(t, ok)| (t.path.to_lowercase(), ok))
+                    .collect();
+                for tr in &scan_res.tracks {
+                    exists_by_path.insert(tr.path.to_lowercase(), true);
+                }
                 let newly_added = self.state.merge_imported_tracks(&[], scan_res.tracks);
-                let paths: Vec<String> = self.state.tracks.iter().map(|t| t.path.clone()).collect();
-                let exists = scanner::check_paths_exist(&paths);
-                let (_, fallback) = self.state.apply_missing_files_mask(&exists, true);
+                let aligned_exists: Vec<bool> = self
+                    .state
+                    .tracks
+                    .iter()
+                    .map(|t| {
+                        exists_by_path
+                            .get(&t.path.to_lowercase())
+                            .copied()
+                            .unwrap_or(true)
+                    })
+                    .collect();
+                let (_, fallback) = self.state.apply_missing_files_mask(&aligned_exists, true);
                 if let Some(next_idx) = fallback {
                     self.play_track_at(next_idx, false, true);
                 }
-                let _ = storage::save_state(&self.state.to_persisted());
+                storage::save_state_async(self.state.to_persisted());
 
                 let title = self.texts.library.to_string();
                 let msg = if newly_added > 0 {
@@ -3034,8 +3214,8 @@ impl App {
                 self.state
                     .watched_folders
                     .retain(|f| !f.eq_ignore_ascii_case(&folder));
-                let _ = storage::save_state(&self.state.to_persisted());
-                Task::none()
+                storage::save_state_async(self.state.to_persisted());
+                self.trigger_lyric_index_rebuild()
             }
             Message::SettingsAddLyricFolder => Task::perform(
                 async move {
@@ -3063,25 +3243,17 @@ impl App {
                         self.state.lyric_folders.push(f);
                     }
                 }
-                let _ = storage::save_state(&self.state.to_persisted());
-                if let Some(p) = self.state.current_track().map(|t| t.path.clone()) {
-                    self.load_lyrics_for_path(&p);
-                }
-                Task::none()
+                storage::save_state_async(self.state.to_persisted());
+                self.trigger_lyric_index_rebuild()
             }
             Message::SettingsRemoveLyricFolder(folder) => {
                 self.state
                     .lyric_folders
                     .retain(|f| !f.eq_ignore_ascii_case(&folder));
-                let _ = storage::save_state(&self.state.to_persisted());
-                Task::none()
+                storage::save_state_async(self.state.to_persisted());
+                self.trigger_lyric_index_rebuild()
             }
-            Message::SettingsRescanLyrics => {
-                if let Some(p) = self.state.current_track().map(|t| t.path.clone()) {
-                    self.load_lyrics_for_path(&p);
-                }
-                Task::none()
-            }
+            Message::SettingsRescanLyrics => self.trigger_lyric_index_rebuild(),
             Message::SettingsClearListClick => {
                 let now = Instant::now();
                 if self
@@ -3092,7 +3264,7 @@ impl App {
                     self.clear_confirm_until = None;
                     self.audio.stop();
                     self.state.clear_tracks();
-                    let _ = storage::save_state(&self.state.to_persisted());
+                    storage::save_state_async(self.state.to_persisted());
                 } else {
                     self.clear_confirm_until = Some(now + Duration::from_secs(3));
                 }
@@ -3104,7 +3276,7 @@ impl App {
                     .update_eq(self.state.eq.enabled, &self.state.eq.gains);
                 self.preview_audio
                     .update_eq(self.state.eq.enabled, &self.state.eq.gains);
-                let _ = storage::save_state(&self.state.to_persisted());
+                storage::save_state_async(self.state.to_persisted());
                 Task::none()
             }
             Message::SettingsApplyEqPreset(id) => {
@@ -3113,13 +3285,13 @@ impl App {
                         .update_eq(self.state.eq.enabled, &self.state.eq.gains);
                     self.preview_audio
                         .update_eq(self.state.eq.enabled, &self.state.eq.gains);
-                    let _ = storage::save_state(&self.state.to_persisted());
+                    storage::save_state_async(self.state.to_persisted());
                 }
                 Task::none()
             }
             Message::SettingsDeleteEqPreset(id) => {
                 self.state.delete_eq_preset(&id);
-                let _ = storage::save_state(&self.state.to_persisted());
+                storage::save_state_async(self.state.to_persisted());
                 Task::none()
             }
             Message::SettingsStartSaveEqPreset => {
@@ -3157,7 +3329,7 @@ impl App {
                     self.eq_saving_preset = false;
                     self.eq_preset_name.clear();
                     self.eq_preset_error = None;
-                    let _ = storage::save_state(&self.state.to_persisted());
+                    storage::save_state_async(self.state.to_persisted());
                 }
                 Task::none()
             }
@@ -3176,7 +3348,7 @@ impl App {
                 self.preview_audio
                     .update_eq(self.state.eq.enabled, &self.state.eq.gains);
                 if !dragging {
-                    let _ = storage::save_state(&self.state.to_persisted());
+                    storage::save_state_async(self.state.to_persisted());
                 }
                 Task::none()
             }
@@ -3186,13 +3358,13 @@ impl App {
                     .update_eq(self.state.eq.enabled, &self.state.eq.gains);
                 self.preview_audio
                     .update_eq(self.state.eq.enabled, &self.state.eq.gains);
-                let _ = storage::save_state(&self.state.to_persisted());
+                storage::save_state_async(self.state.to_persisted());
                 Task::none()
             }
             Message::SettingsSetLanguage(lang) => {
                 self.state.language = lang.to_string();
                 self.refresh_visuals();
-                let _ = storage::save_state(&self.state.to_persisted());
+                storage::save_state_async(self.state.to_persisted());
                 Task::none()
             }
             Message::SettingsTogglePlugin(plugin_id) => {
@@ -3247,7 +3419,7 @@ impl App {
                 self.sync_appearance_layers();
                 self.refresh_visuals();
                 self.push_desktop_lyrics_snapshot();
-                let _ = storage::save_state(&self.state.to_persisted());
+                storage::save_state_async(self.state.to_persisted());
                 Task::none()
             }
             Message::SettingsPluginConfigChanged(plugin_id, key, value) => {
@@ -3257,7 +3429,7 @@ impl App {
                     .entry(plugin_id)
                     .or_default()
                     .insert(key, value);
-                let _ = storage::save_state(&self.state.to_persisted());
+                storage::save_state_async(self.state.to_persisted());
                 Task::none()
             }
             Message::SettingsPickPluginDir(plugin_id, key) => Task::perform(
@@ -3277,7 +3449,7 @@ impl App {
                     .entry(plugin_id)
                     .or_default()
                     .insert(key, dir);
-                let _ = storage::save_state(&self.state.to_persisted());
+                storage::save_state_async(self.state.to_persisted());
                 Task::none()
             }
             Message::SettingsPluginDirPicked(_, _, None) => Task::none(),
@@ -3401,7 +3573,7 @@ impl App {
                         self.sync_appearance_layers();
                         self.refresh_visuals();
                         self.push_desktop_lyrics_snapshot();
-                        let _ = storage::save_state(&self.state.to_persisted());
+                        storage::save_state_async(self.state.to_persisted());
                         self.show_toast(self.texts.plugin_uninstalled(&display_name), "info");
                     }
                     Err(err) => {
@@ -3541,7 +3713,7 @@ impl App {
                                 .any(|id| id == &info.plugin_id)
                         {
                             self.state.plugins.enabled_ids.push(info.plugin_id.clone());
-                            let _ = storage::save_state(&self.state.to_persisted());
+                            storage::save_state_async(self.state.to_persisted());
                             self.dispatch_plugin_hook(&info.plugin_id, PluginHook::OnEnable);
                         }
                         self.sync_appearance_layers();
@@ -3583,7 +3755,7 @@ impl App {
             }
             Message::SettingsToggleAutoCheckUpdates => {
                 self.state.auto_check_updates = !self.state.auto_check_updates;
-                let _ = storage::save_state(&self.state.to_persisted());
+                storage::save_state_async(self.state.to_persisted());
                 Task::none()
             }
             Message::SettingsCheckUpdates { silent } => {
@@ -4287,13 +4459,13 @@ impl App {
                         DesktopLyricsEvent::PositionChanged { x, y } => {
                             self.state.desktop_lyrics_position =
                                 Some(crate::models::LyricPosition { x, y });
-                            let _ = storage::save_state(&self.state.to_persisted());
+                            storage::save_state_async(self.state.to_persisted());
                         }
                         DesktopLyricsEvent::ClosedByUser => {
                             self.state.desktop_lyrics_enabled = false;
                             self.state.desktop_lyrics_unlocked = false;
                             self.sync_tray_and_taskbar(false);
-                            let _ = storage::save_state(&self.state.to_persisted());
+                            storage::save_state_async(self.state.to_persisted());
                         }
                     }
                 }
@@ -4444,11 +4616,15 @@ impl App {
                             DownloadEvent::Finished(archive_path) => {
                                 self.preset_download_rxs.remove(&pid);
                                 let pid_for_task = pid.clone();
+                                let pid_for_check = pid.clone();
                                 tasks.push(Task::perform(
                                     async move {
                                         tokio::task::spawn_blocking(move || {
                                             let res =
-                                                plugins::install_plugin_from_zip(&archive_path);
+                                                plugins::install_plugin_from_zip_with_expected_id(
+                                                    &archive_path,
+                                                    Some(&pid_for_check),
+                                                );
                                             let _ = std::fs::remove_file(&archive_path);
                                             res
                                         })
@@ -4626,19 +4802,15 @@ impl App {
                         self.plugin_toast = None;
                     }
                 }
-                if tasks.is_empty() {
-                    Task::none()
-                } else {
-                    Task::batch(tasks)
-                }
-            }
-            Message::SystemPollTick(now) => {
-                let dark = win::system_uses_dark_theme();
-                let tb_dark = win::system_taskbar_is_dark();
-                if dark != self.system_dark || tb_dark != self.taskbar_is_dark {
-                    self.system_dark = dark;
-                    self.taskbar_is_dark = tb_dark;
-                    self.refresh_visuals();
+                // 系统主题/任务栏变更检测（由 WM_SETTINGCHANGE 置位并唤醒，无空闲注册表轮询）
+                if win::take_system_theme_changed() {
+                    let dark = win::system_uses_dark_theme();
+                    let tb_dark = win::system_taskbar_is_dark();
+                    if dark != self.system_dark || tb_dark != self.taskbar_is_dark {
+                        self.system_dark = dark;
+                        self.taskbar_is_dark = tb_dark;
+                        self.refresh_visuals();
+                    }
                 }
                 // 6 秒删除歌单撤销条自动到期清理
                 if let Some(ref undo) = self.state.deleted_playlist_undo {
@@ -4652,7 +4824,54 @@ impl App {
                         self.clear_confirm_until = None;
                     }
                 }
+                if tasks.is_empty() {
+                    Task::none()
+                } else {
+                    Task::batch(tasks)
+                }
+            }
+            Message::StartupMissingFilesChecked(exists) => {
+                if exists.len() == self.state.tracks.len() {
+                    let (pruned, _) = self.state.apply_missing_files_mask(&exists, false);
+                    if pruned > 0 {
+                        storage::save_state_async(self.state.to_persisted());
+                    }
+                }
                 Task::none()
+            }
+            Message::SystemFontsLoaded(list) => {
+                self.system_fonts = list;
+                self.system_fonts_loaded = true;
+                self.system_fonts_loading = false;
+                self.rebuild_filtered_fonts_cache();
+                Task::none()
+            }
+            Message::LyricIndexBuilt(index) => {
+                self.state.lyric_index = index;
+                self.state.lyric_index_dirty = false;
+                self.state.lyric_index_version = self.state.lyric_index_version.wrapping_add(1);
+                if let Some(path) = self.state.current_path.clone() {
+                    self.load_lyrics_for_path(&path);
+                }
+                Task::none()
+            }
+            Message::ExternalPluginsConfirmed(plugin_paths) => {
+                if plugin_paths.is_empty() {
+                    return Task::none();
+                }
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            plugin_paths
+                                .into_iter()
+                                .map(|path| plugins::install_plugin_from_zip(&path))
+                                .collect::<Vec<_>>()
+                        })
+                        .await
+                        .unwrap_or_else(|e| vec![Err(format!("安装任务异常中断: {e}"))])
+                    },
+                    Message::ExternalPluginsInstallFinished,
+                )
             }
             Message::Noop => Task::none(),
         }

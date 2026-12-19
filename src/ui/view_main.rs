@@ -33,7 +33,7 @@ impl App {
         if Some(window_id) == self.mini_window {
             let cur = self.state.current_track();
             let is_fav = cur
-                .map(|tr| self.state.is_favorite(&tr.id))
+                .map(|tr| self.cached_fav_set.contains(&tr.id))
                 .unwrap_or(false);
             return mini_player::view(
                 mini_player::MiniPlayerProps {
@@ -215,8 +215,12 @@ impl App {
             && self.renaming_track_id.is_none()
         {
             if let Some((ref tid, row_idx)) = self.hovered_track {
-                if let Some(tr) = self.state.tracks.iter().find(|t| &t.id == tid) {
-                    let is_fav = self.state.is_favorite(&tr.id);
+                if let Some(tr) = self
+                    .cached_track_index
+                    .get(tid)
+                    .and_then(|&i| self.state.tracks.get(i))
+                {
+                    let is_fav = self.cached_fav_set.contains(&tr.id);
                     let bar_w = 30.0_f32;
                     let bar_h = if self.state.is_favorites_view() {
                         136.0_f32
@@ -275,10 +279,9 @@ impl App {
                 .iter()
                 .enumerate()
                 .filter_map(|(i, item)| {
-                    self.state
-                        .tracks
-                        .iter()
-                        .find(|tr| tr.id == item.track_id)
+                    self.cached_track_index
+                        .get(&item.track_id)
+                        .and_then(|&idx| self.state.tracks.get(idx))
                         .map(|tr| (i, tr.title.clone()))
                 })
                 .collect();
@@ -729,6 +732,8 @@ impl App {
                 ui_font_scale: self.state.ui_font_scale,
                 font_picker_open: self.font_picker_open,
                 font_search: &self.font_search,
+                filtered_font_indices: &self.cached_filtered_fonts,
+                default_font_matches: self.cached_default_font_matches,
                 accent_color: &self.state.accent_color,
                 color_picker_open: self.color_picker_open,
                 color_picker_hsv: self.color_picker_hsv,
@@ -823,13 +828,15 @@ impl App {
     pub(super) fn start_library_rescan(&mut self) -> Task<Message> {
         self.scanning_library = true;
         let folders = self.state.watched_folders.clone();
+        let existing_paths: Vec<String> =
+            self.state.tracks.iter().map(|t| t.path.clone()).collect();
         Task::perform(
-            async move { scanner::scan_folders_async(folders).await },
-            Message::SettingsMusicScanFinished,
+            async move { scanner::scan_folders_with_missing_check_async(folders, existing_paths).await },
+            |(scan, exists)| Message::SettingsMusicScanFinished(scan, exists),
         )
     }
 
-    /// Iced 订阅（按需驱动动画与窗口/键盘事件，空闲低占用）
+    /// Iced 订阅（事件驱动唤醒 + 按需动画与拖拽监听，完全空闲时零 CPU 轮询）
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![
             window::close_requests().map(Message::CloseRequested),
@@ -838,9 +845,6 @@ impl App {
             event::listen_with(|ev, _status, id| match ev {
                 iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                     Some(Message::GlobalMousePressed(id))
-                }
-                iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                    Some(Message::GlobalMouseReleased)
                 }
                 iced::Event::Touch(touch::Event::FingerPressed {
                     id: finger,
@@ -860,15 +864,22 @@ impl App {
                 iced::Event::Window(window::Event::Focused) => Some(Message::WindowFocused(id)),
                 _ => None,
             }),
-            iced::time::every(Duration::from_millis(160)).map(Message::BackgroundEventsTick),
-            iced::time::every(Duration::from_secs(2)).map(Message::SystemPollTick),
+            Subscription::run(background_wake_stream),
             Subscription::run(ime_commit_stream),
         ];
-        // 仅在拖拽歌曲或歌单排序时订阅全局鼠标移动，避免平时每像素移动触发全树重绘！
+        if self.needs_background_poll() {
+            subs.push(
+                iced::time::every(Duration::from_millis(160)).map(Message::BackgroundEventsTick),
+            );
+        }
+        // 仅在拖拽歌曲或歌单排序时订阅全局鼠标移动与释放，避免平时每次鼠标点击/移动触发全树更新
         if self.dragging_track_id.is_some() || self.dragging_playlist_id.is_some() {
             subs.push(event::listen_with(|ev, _status, _id| match ev {
                 iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
                     Some(Message::GlobalCursorMoved(position))
+                }
+                iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                    Some(Message::GlobalMouseReleased)
                 }
                 _ => None,
             }));
@@ -910,8 +921,22 @@ impl App {
 
     /// Iced 主题函数
     pub fn theme(&self, _window_id: window::Id) -> Theme {
-        self.palette.to_iced_theme()
+        self.cached_iced_theme.clone()
     }
+}
+
+fn background_wake_stream() -> impl iced::futures::Stream<Item = Message> {
+    iced::stream::channel(16, |mut output| async move {
+        let notifier = win::background_wake_notifier();
+        loop {
+            notifier.notified().await;
+            let _ = iced::futures::SinkExt::send(
+                &mut output,
+                Message::BackgroundEventsTick(Instant::now()),
+            )
+            .await;
+        }
+    })
 }
 
 fn ime_commit_stream() -> impl iced::futures::Stream<Item = Message> {

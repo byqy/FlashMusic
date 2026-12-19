@@ -2,7 +2,7 @@ use crate::models::{PersistedState, APP_IDENTIFIER};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// 备份节流间隔：高频保存每 5 分钟最多备份一次 .bak
@@ -79,13 +79,29 @@ pub fn load_state() -> PersistedState {
     }
 }
 
-/// 原子写入状态文件：先写同目录 .tmp -> flush + sync_all -> rename 覆盖目标。
-/// 覆盖前按 5 分钟节流备份一份 .bak。
-pub fn save_state_to(path: &Path, state: &PersistedState) -> Result<(), String> {
+/// 写入互斥锁（防止并发保存竞争同一临时文件；锁序恒为 SAVE_LOCK -> PENDING_ASYNC_SAVE）
+static SAVE_LOCK: Mutex<()> = Mutex::new(());
+
+struct PendingAsyncSave {
+    gen: u64,
+    last_sync_gen: u64,
+    state: Option<PersistedState>,
+}
+
+/// 异步待写入快照槽（UI 线程只覆盖最新快照，绝不阻塞磁盘 I/O 或丢失较新状态）
+static PENDING_ASYNC_SAVE: Mutex<PendingAsyncSave> = Mutex::new(PendingAsyncSave {
+    gen: 0,
+    last_sync_gen: 0,
+    state: None,
+});
+static ASYNC_SAVE_CV: Condvar = Condvar::new();
+static ASYNC_SAVE_THREAD: OnceLock<()> = OnceLock::new();
+
+/// 内部原子写入实现（调用方已持有 SAVE_LOCK）
+fn save_state_to_locked(path: &Path, state: &PersistedState) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let content = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
 
     if path.exists() {
         let mut guard = LAST_BACKUP.lock().unwrap_or_else(|e| e.into_inner());
@@ -95,27 +111,85 @@ pub fn save_state_to(path: &Path, state: &PersistedState) -> Result<(), String> 
             .unwrap_or(true);
         if due {
             let backup = sibling_path(path, ".bak");
-            match fs::copy(path, &backup) {
+            let backup_tmp = sibling_path(path, ".bak.tmp");
+            match fs::copy(path, &backup_tmp).and_then(|_| fs::rename(&backup_tmp, &backup)) {
                 Ok(_) => *guard = Some(now),
-                Err(e) => eprintln!("备份状态文件失败: {backup:?} | {e}"),
+                Err(e) => {
+                    let _ = fs::remove_file(&backup_tmp);
+                    eprintln!("备份状态文件失败: {backup:?} | {e}");
+                }
             }
         }
     }
 
     let tmp = sibling_path(path, ".tmp");
-    let mut file = fs::File::create(&tmp).map_err(|e| e.to_string())?;
-    file.write_all(content.as_bytes())
-        .map_err(|e| e.to_string())?;
-    file.flush().map_err(|e| e.to_string())?;
-    let _ = file.sync_all();
+    let file = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+    let mut writer = std::io::BufWriter::new(file);
+    serde_json::to_writer(&mut writer, state).map_err(|e| e.to_string())?;
+    writer.flush().map_err(|e| e.to_string())?;
+    let file = writer.into_inner().map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())?;
     drop(file);
     fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
-/// 保存到默认路径（同步）
+/// 原子写入状态文件：先写同目录 .tmp -> flush + sync_all -> rename 覆盖目标。
+/// 使用 compact JSON + BufWriter 提升速度并减小体积；覆盖前按 5 分钟节流原子备份一份 .bak。
+pub fn save_state_to(path: &Path, state: &PersistedState) -> Result<(), String> {
+    let _save_guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    save_state_to_locked(path, state)
+}
+
+/// 保存到默认路径（同步，供退出/更新前 flush_persist 使用，同时作废更早的待写入异步快照）
 pub fn save_state(state: &PersistedState) -> Result<(), String> {
     let path = state_file_path()?;
-    save_state_to(&path, state)
+    let _save_guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let mut pending = PENDING_ASYNC_SAVE.lock().unwrap_or_else(|e| e.into_inner());
+        pending.last_sync_gen = pending.gen;
+        pending.state = None;
+    }
+    save_state_to_locked(&path, state)
+}
+
+/// 提交异步合并保存（始终保留最新快照，后台线程 300ms 节流落盘，绝不阻塞 UI 主线程）
+pub fn save_state_async(state: PersistedState) {
+    ASYNC_SAVE_THREAD.get_or_init(|| {
+        std::thread::spawn(|| loop {
+            {
+                let mut guard = PENDING_ASYNC_SAVE.lock().unwrap_or_else(|e| e.into_inner());
+                while guard.state.is_none() {
+                    guard = ASYNC_SAVE_CV.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            let _save_guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let pending = {
+                let mut guard = PENDING_ASYNC_SAVE.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.gen > guard.last_sync_gen {
+                    guard.state.take()
+                } else {
+                    guard.state = None;
+                    None
+                }
+            };
+            if let Some(snapshot) = pending {
+                match state_file_path() {
+                    Ok(path) => {
+                        if let Err(e) = save_state_to_locked(&path, &snapshot) {
+                            eprintln!("异步保存状态失败: {e}");
+                        }
+                    }
+                    Err(e) => eprintln!("异步保存状态失败: {e}"),
+                }
+            }
+        });
+    });
+
+    let mut guard = PENDING_ASYNC_SAVE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.gen = guard.gen.saturating_add(1);
+    guard.state = Some(state);
+    ASYNC_SAVE_CV.notify_one();
 }
 
 #[cfg(test)]
@@ -144,15 +218,17 @@ mod tests {
         let path = dir.join("state.json");
         reset_backup_throttle();
 
-        let mut state = PersistedState::default();
-        state.volume = 0.42;
-        state.tracks.push(Track {
-            id: "0123456789abcdef".into(),
-            path: "D:\\Music\\夜曲.mp3".into(),
-            title: "夜曲".into(),
-            duration: 226,
-            added_at: 1000,
-        });
+        let state = PersistedState {
+            volume: 0.42,
+            tracks: vec![Track {
+                id: "0123456789abcdef".into(),
+                path: "D:\\Music\\夜曲.mp3".into(),
+                title: "夜曲".into(),
+                duration: 226,
+                added_at: 1000,
+            }],
+            ..Default::default()
+        };
         save_state_to(&path, &state).unwrap();
 
         let loaded = load_state_from(&path);
@@ -162,8 +238,10 @@ mod tests {
         assert!(!sibling_path(&path, ".tmp").exists());
 
         // 第二次覆盖写入应生成 .bak 备份
-        let mut state2 = PersistedState::default();
-        state2.volume = 0.88;
+        let state2 = PersistedState {
+            volume: 0.88,
+            ..Default::default()
+        };
         save_state_to(&path, &state2).unwrap();
         assert_eq!(load_state_from(&path).volume, 0.88);
         assert!(sibling_path(&path, ".bak").exists());

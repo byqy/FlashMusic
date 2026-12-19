@@ -304,6 +304,12 @@ mod imp {
             }
         }
         let hbm_mask = unsafe { CreateBitmap(SIZE, SIZE, 1, 1, None) };
+        if hbm_mask.is_invalid() {
+            unsafe {
+                let _ = DeleteObject(hbm_color.into());
+            }
+            return None;
+        }
         let icon_info = ICONINFO {
             fIcon: true.into(),
             xHotspot: 0,
@@ -497,6 +503,7 @@ mod imp {
                     };
                     if let Some(a) = act {
                         let _ = tx.send(a);
+                        crate::win::notify_background_wake();
                     }
                 }
             }
@@ -606,31 +613,38 @@ mod imp {
             pause_tip: &str,
             next_tip: &str,
         ) {
-            if rebuild_icons {
-                for ic in self.icons.iter_mut() {
-                    if let Some(h) = ic.take() {
-                        unsafe {
-                            let _ = DestroyIcon(h);
-                        }
-                    }
-                }
+            let old_icons = if rebuild_icons {
                 let (r, g, b) = taskbar_accent_color(accent_color, taskbar_is_dark);
-                self.icons = [
+                let new_icons = [
                     create_glyph_hicon(Glyph::Prev, r, g, b),
                     create_glyph_hicon(Glyph::Play, r, g, b),
                     create_glyph_hicon(Glyph::Pause, r, g, b),
                     create_glyph_hicon(Glyph::Next, r, g, b),
                 ];
-            }
+                Some(std::mem::replace(&mut self.icons, new_icons))
+            } else {
+                None
+            };
             let btns = self.build_buttons(is_playing, prev_tip, play_tip, pause_tip, next_tip);
             unsafe {
                 let _ = self.list.ThumbBarUpdateButtons(self.hwnd, &btns);
+            }
+            // 先完成按钮图标替换后再销毁旧 HICON，消除 UAF 窗口
+            if let Some(prev) = old_icons {
+                for h in prev.into_iter().flatten() {
+                    unsafe {
+                        let _ = DestroyIcon(h);
+                    }
+                }
             }
         }
     }
 
     impl Drop for TaskbarToolbar {
         fn drop(&mut self) {
+            unsafe {
+                let _ = RemoveWindowSubclass(self.hwnd, Some(subclass_proc), SUBCLASS_ID);
+            }
             for ic in self.icons.iter_mut() {
                 if let Some(h) = ic.take() {
                     unsafe {

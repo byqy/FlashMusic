@@ -269,7 +269,12 @@ impl canvas::Program<Message> for GradientBgCanvas {
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
-        let rad = (self.angle_deg - 90.0).to_radians();
+        let rad = (if self.angle_deg.is_finite() {
+            self.angle_deg
+        } else {
+            135.0
+        } - 90.0)
+            .to_radians();
         let dx = rad.cos();
         let dy = rad.sin();
         let cx = bounds.width * 0.5;
@@ -427,7 +432,11 @@ impl App {
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .content_fit(content_fit)
-                    .opacity(opacity.clamp(0.05, 1.0));
+                    .opacity(if opacity.is_finite() {
+                        opacity.clamp(0.05, 1.0)
+                    } else {
+                        1.0
+                    });
                 if let Some(scrim_hex) = scrim.as_deref() {
                     let scrim_col = to_color(scrim_hex);
                     let overlay = container(Space::new(Length::Fill, Length::Fill))
@@ -453,6 +462,7 @@ impl App {
     /// 刷新缓存色板、三语文案、插件槽位文案、托盘菜单与任务栏缩略图按钮
     pub fn refresh_visuals(&mut self) {
         self.palette = self.resolve_current_palette();
+        self.cached_iced_theme = self.palette.to_iced_theme();
         self.texts = texts(resolve_language(&self.state.language));
         self.refresh_mounted_slots();
         self.sync_tray_and_taskbar(true);
@@ -1061,11 +1071,16 @@ impl App {
                         continue;
                     };
                     let lrc_path = to_lrc_path(&audio_path);
+                    let mut saved_alt_path: Option<String> = None;
                     let write_res = std::fs::write(&lrc_path, lrc.as_bytes()).or_else(|_| {
                         if let Some(first_dir) = self.state.lyric_folders.first() {
                             let fname = format!("{}.lrc", lyric_base_name(&audio_path));
                             let alt = PathBuf::from(first_dir).join(fname);
-                            std::fs::write(alt, lrc.as_bytes())
+                            let res = std::fs::write(&alt, lrc.as_bytes());
+                            if res.is_ok() {
+                                saved_alt_path = Some(alt.to_string_lossy().to_string());
+                            }
+                            res
                         } else {
                             Err(std::io::Error::new(
                                 std::io::ErrorKind::PermissionDenied,
@@ -1075,6 +1090,11 @@ impl App {
                     });
                     match write_res {
                         Ok(()) => {
+                            if let Some(alt_str) = saved_alt_path {
+                                self.state
+                                    .lyric_index
+                                    .insert(lyric_base_name(&audio_path), alt_str);
+                            }
                             self.state.lyric_index_dirty = true;
                             if self
                                 .state
@@ -1114,9 +1134,12 @@ impl App {
                 HostEffect::PlayerPreviewFile { file_path } => {
                     // 新的试听请求到达即停止当前试听（无论新路径是否通过校验）
                     self.stop_preview_audio();
-                    let config =
-                        resolve_plugin_config(&pack, self.state.plugins.configs.get(&pack.id));
-                    let roots = pack.allowed_import_roots(&config, &self.state.watched_folders);
+                    let user_cfg = self.state.plugins.configs.get(&pack.id);
+                    let empty_cfg = HashMap::new();
+                    let roots = pack.allowed_import_roots(
+                        user_cfg.unwrap_or(&empty_cfg),
+                        &self.state.watched_folders,
+                    );
                     match validate_import_audio_path(&file_path, &roots) {
                         Ok(safe_path) => {
                             let safe_str = safe_path.to_string_lossy().to_string();
@@ -1180,7 +1203,7 @@ impl App {
                     if let Some(pending) = self.state.pending_downloads.get_mut(&tid) {
                         pending.state = panel_state;
                         pending.query = panel_query;
-                        let _ = storage::save_state(&self.state.to_persisted());
+                        storage::save_state_async(self.state.to_persisted());
                     }
                 }
             }
@@ -1224,10 +1247,13 @@ impl App {
     ) {
         // 任何导入操作都先停止当前应用内试听
         self.stop_preview_audio();
-        let config = resolve_plugin_config(pack, self.state.plugins.configs.get(&pack.id));
-        // 提前确保缓存目录存在，使 canonicalize 能将其纳入授权根目录
+        let user_cfg = self.state.plugins.configs.get(&pack.id);
+        let empty_cfg = HashMap::new();
+        // 提前确保缓存目录存在，使 canonicalize 能将其纳入授权根目录；
+        // 仅使用用户显式保存的配置目录，不采信插件 manifest 默认值
         let _ = plugins::ensure_plugin_cache_dir(&pack.id);
-        let roots = pack.allowed_import_roots(&config, &self.state.watched_folders);
+        let roots =
+            pack.allowed_import_roots(user_cfg.unwrap_or(&empty_cfg), &self.state.watched_folders);
 
         // 流程 3：已缓存曲目正式下载（插件已把缓存文件移入正式目录，宿主迁移曲目记录）
         if let Some(cache_path) = replaces_path {
@@ -1249,7 +1275,7 @@ impl App {
                             }
                             self.resume_after_pending_replace(&info, &cache_path);
                             self.state.lyric_index_dirty = true;
-                            let _ = storage::save_state(&self.state.to_persisted());
+                            storage::save_state_async(self.state.to_persisted());
                         }
                         None => {
                             // 找不到对应 pending 曲目：安全回退为普通导入（不丢歌），不自动播放
@@ -1269,7 +1295,7 @@ impl App {
                                     outcome.source_item_removed = Some(src);
                                 }
                                 self.state.lyric_index_dirty = true;
-                                let _ = storage::save_state(&self.state.to_persisted());
+                                storage::save_state_async(self.state.to_persisted());
                             }
                         }
                     }
@@ -1377,7 +1403,7 @@ impl App {
                         outcome.source_item_removed = Some(src);
                     }
                 }
-                let _ = storage::save_state(&self.state.to_persisted());
+                storage::save_state_async(self.state.to_persisted());
                 // 新列表流程的直接下载/正式转存一律不自动播放、不 reveal；缓存流程仅允许普通起播
                 let new_flow_download = action.is_some_and(|a| {
                     matches!(

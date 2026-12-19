@@ -235,7 +235,13 @@ impl AudioEngine {
         start_pos: f64,
         volume: f32,
     ) -> Result<Option<u64>, String> {
-        self.stop();
+        // 切歌时仅释放旧 Sink，复用现有 WASAPI OutputStream（仅在流失效或默认设备变更时重建），消除切歌重建延迟与爆音
+        if let Some(sink) = self.sink.take() {
+            sink.stop();
+        }
+        if self.is_output_failed() || self.default_device_changed() {
+            self.output = None;
+        }
 
         let file = File::open(path).map_err(|e| format!("打开音频文件失败: {e}"))?;
         let mut reader = BufReader::new(file);

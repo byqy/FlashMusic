@@ -120,8 +120,16 @@ pub fn view_plugin_modal<'a, M: Clone + 'a>(
         .width(Length::Fill)
         .height(Length::Fill);
 
-    let card_w = schema.width.clamp(320.0, 760.0);
-    let card_h = schema.height.clamp(220.0, 560.0);
+    let card_w = if schema.width.is_finite() {
+        schema.width.clamp(320.0, 760.0)
+    } else {
+        520.0
+    };
+    let card_h = if schema.height.is_finite() {
+        schema.height.clamp(220.0, 560.0)
+    } else {
+        420.0
+    };
 
     let mut card_col = column![header, scroll_body]
         .spacing(12)

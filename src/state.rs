@@ -320,15 +320,15 @@ impl PlayerState {
         self.tracks_for_view(self.playing_from_playlist_id.as_deref())
     }
 
-    /// 当前浏览视图经三路搜索过滤后的列表
+    /// 当前浏览视图经三路搜索过滤后的列表（单次查询只构造一次 TitleMatcher）
     pub fn filtered_tracks(&self) -> Vec<Track> {
         let view = self.view_tracks();
-        let q = self.search_query.trim();
-        if q.is_empty() {
+        let matcher = crate::utils::search::TitleMatcher::new(&self.search_query);
+        if matcher.is_empty() {
             return view;
         }
         view.into_iter()
-            .filter(|t| matches_title(&t.title, q))
+            .filter(|t| matcher.matches(&t.title))
             .collect()
     }
 
@@ -1205,12 +1205,14 @@ mod tests {
     }
 
     fn state_with_tracks() -> PlayerState {
-        let mut p = PersistedState::default();
-        p.tracks = vec![
-            mk_track("t1", r"D:\M\a.mp3", "a", 180),
-            mk_track("t2", r"D:\M\b.mp3", "b", 200),
-            mk_track("t3", r"D:\M\c.mp3", "c", 220),
-        ];
+        let p = PersistedState {
+            tracks: vec![
+                mk_track("t1", r"D:\M\a.mp3", "a", 180),
+                mk_track("t2", r"D:\M\b.mp3", "b", 200),
+                mk_track("t3", r"D:\M\c.mp3", "c", 220),
+            ],
+            ..Default::default()
+        };
         PlayerState::from_persisted(p)
     }
 

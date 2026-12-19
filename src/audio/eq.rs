@@ -54,8 +54,8 @@ impl EqShared {
     }
 
     #[inline]
-    pub fn record_frame_pulled(&self) {
-        self.frames_pulled.fetch_add(1, Ordering::Relaxed);
+    pub fn record_frames_pulled(&self, count: u64) {
+        self.frames_pulled.fetch_add(count, Ordering::Relaxed);
     }
 
     pub fn frames_pulled(&self) -> u64 {
@@ -177,6 +177,10 @@ where
     channel_cursor: usize,
     coeffs: [BiquadCoeffs; 10],
     states: Vec<[BiquadState; 10]>,
+    enabled: bool,
+    active_bands: [usize; 10],
+    active_len: usize,
+    pending_frames: u64,
 }
 
 impl<S> EqSource<S>
@@ -195,6 +199,10 @@ where
             channel_cursor: 0,
             coeffs: [BiquadCoeffs::default(); 10],
             states: vec![[BiquadState::default(); 10]; ch],
+            enabled: false,
+            active_bands: [0; 10],
+            active_len: 0,
+            pending_frames: 0,
         };
         me.sync_if_needed();
         me
@@ -204,7 +212,12 @@ where
         let sr = self.inner.sample_rate();
         let ch = self.inner.channels().max(1) as usize;
         let ver = self.shared.version();
-        if ver == self.applied_version && sr == self.sample_rate && ch == self.channels {
+        let en = self.shared.is_enabled();
+        if ver == self.applied_version
+            && sr == self.sample_rate
+            && ch == self.channels
+            && en == self.enabled
+        {
             return;
         }
         if ch != self.channels {
@@ -214,10 +227,17 @@ where
         }
         self.sample_rate = sr;
         self.applied_version = ver;
+        self.enabled = en;
         let gains = self.shared.gains_snapshot();
+        let mut active_len = 0usize;
         for (i, &freq) in BAND_FREQUENCIES.iter().enumerate() {
             self.coeffs[i] = BiquadCoeffs::design(i, freq as f64, sr as f64, gains[i]);
+            if gains[i].abs() >= 1e-4 {
+                self.active_bands[active_len] = i;
+                active_len += 1;
+            }
         }
+        self.active_len = active_len;
     }
 }
 
@@ -231,22 +251,29 @@ where
     fn next(&mut self) -> Option<Self::Item> {
         let sample = self.inner.next()?;
         let ch_idx = self.channel_cursor;
-        self.channel_cursor = (self.channel_cursor + 1) % self.channels.max(1);
+        let next_ch = ch_idx + 1;
+        self.channel_cursor = if next_ch >= self.channels { 0 } else { next_ch };
 
         if ch_idx == 0 {
-            self.shared.record_frame_pulled();
-            self.sync_if_needed();
+            if self.pending_frames == 0 {
+                self.sync_if_needed();
+            }
+            self.pending_frames += 1;
+            if self.pending_frames >= 256 {
+                self.shared.record_frames_pulled(self.pending_frames);
+                self.pending_frames = 0;
+            }
         }
 
-        // 真旁通：直接输出原始干声样本，无任何相位与算力开销
-        if !self.shared.is_enabled() {
+        // 真旁通或全 0 dB：直接输出原始干声样本，无任何相位与算力开销
+        if !self.enabled || self.active_len == 0 {
             return Some(sample);
         }
 
         let mut acc = sample as f64;
         if let Some(bands) = self.states.get_mut(ch_idx) {
-            for (band_idx, state) in bands.iter_mut().enumerate() {
-                acc = state.process(acc, &self.coeffs[band_idx]);
+            for &band_idx in &self.active_bands[..self.active_len] {
+                acc = bands[band_idx].process(acc, &self.coeffs[band_idx]);
             }
         }
         Some((acc as f32).clamp(-1.0, 1.0))
@@ -276,6 +303,7 @@ where
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
         let res = self.inner.try_seek(pos);
         self.channel_cursor = 0;
+        self.pending_frames = 0;
         for ch in &mut self.states {
             for b in ch.iter_mut() {
                 b.reset();

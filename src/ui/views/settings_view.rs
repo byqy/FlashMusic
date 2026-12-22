@@ -33,6 +33,9 @@ use crate::utils::accent::ACCENT_PRESETS;
 use crate::utils::equalizer::{
     gain_to_percent, percent_to_gain, BAND_FREQUENCIES, BUILTIN_PRESETS, MAX_CUSTOM_PRESETS,
 };
+use crate::utils::shortcuts::{
+    ShortcutAction, ShortcutScope, ShortcutSettings, ALL_SHORTCUT_ACTIONS,
+};
 
 fn format_band_label(freq: u32) -> String {
     if freq >= 1000 {
@@ -52,13 +55,14 @@ fn format_gain(gain: f64) -> String {
     }
 }
 
-/// 设置页六个分组
+/// 设置页七个分组
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     General,
     DefaultApps,
     Library,
     Sound,
+    Shortcuts,
     Language,
     Plugins,
 }
@@ -140,6 +144,9 @@ pub struct SettingsViewProps<'a> {
     pub eq_saving_preset: bool,
     pub eq_preset_name: &'a str,
     pub eq_preset_error: Option<&'a str>,
+    pub shortcuts: &'a ShortcutSettings,
+    pub recording_shortcut: Option<(ShortcutAction, ShortcutScope)>,
+    pub failed_global_hotkeys: &'a HashSet<ShortcutAction>,
     pub language: &'a str,
     pub plugin_packs: &'a [PluginPack],
     pub plugins_state: &'a PluginsState,
@@ -192,6 +199,11 @@ pub struct SettingsViewCallbacks<M> {
     pub on_eq_preset_cancel: M,
     pub on_eq_band_change: fn(usize, f64, bool) -> M,
     pub on_eq_reset_flat: M,
+    pub on_toggle_global_hotkeys: M,
+    pub on_toggle_media_keys: M,
+    pub on_start_record_shortcut: fn(ShortcutAction, ShortcutScope) -> M,
+    pub on_clear_shortcut: fn(ShortcutAction, ShortcutScope) -> M,
+    pub on_reset_shortcuts: M,
     pub on_set_language: fn(&'static str) -> M,
     pub on_toggle_plugin: fn(String) -> M,
     pub on_toggle_plugin_expanded: fn(String) -> M,
@@ -918,6 +930,7 @@ pub fn view<'a, M: Clone + 'a>(
         (SettingsTab::DefaultApps, t.default_apps),
         (SettingsTab::Library, t.library),
         (SettingsTab::Sound, t.sound),
+        (SettingsTab::Shortcuts, t.shortcuts),
         (SettingsTab::Language, t.language),
         (SettingsTab::Plugins, t.plugins),
     ];
@@ -967,6 +980,7 @@ pub fn view<'a, M: Clone + 'a>(
         SettingsTab::DefaultApps => view_default_apps(&props, &cb),
         SettingsTab::Library => view_library(&props, &cb),
         SettingsTab::Sound => view_sound(&props, &cb),
+        SettingsTab::Shortcuts => view_shortcuts(&props, &cb),
         SettingsTab::Language => view_language(&props, &cb),
         SettingsTab::Plugins => view_plugins(&props, &cb),
     };
@@ -3332,4 +3346,385 @@ fn view_plugins<'a, M: Clone + 'a>(
     }
 
     col.into()
+}
+
+fn shortcut_action_label(t: &Texts, action: ShortcutAction) -> &'static str {
+    match action {
+        ShortcutAction::PlayPause => t.shortcut_play_pause,
+        ShortcutAction::PrevTrack => t.shortcut_prev_track,
+        ShortcutAction::NextTrack => t.shortcut_next_track,
+        ShortcutAction::VolumeUp => t.shortcut_volume_up,
+        ShortcutAction::VolumeDown => t.shortcut_volume_down,
+        ShortcutAction::ToggleMute => t.shortcut_toggle_mute,
+        ShortcutAction::SeekForward => t.shortcut_seek_forward,
+        ShortcutAction::SeekBackward => t.shortcut_seek_backward,
+        ShortcutAction::ToggleFavorite => t.shortcut_toggle_favorite,
+        ShortcutAction::ToggleDesktopLyrics => t.shortcut_toggle_desktop_lyrics,
+        ShortcutAction::CyclePlayMode => t.shortcut_cycle_play_mode,
+        ShortcutAction::ShowHideWindow => t.shortcut_show_hide_window,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shortcut_capsule<'a, M: Clone + 'a>(
+    p: UiPalette,
+    t: &'a Texts,
+    value: Option<&'a str>,
+    recording: bool,
+    has_error: bool,
+    dimmed: bool,
+    col_width: f32,
+    on_record: M,
+    on_clear: M,
+) -> Element<'a, M> {
+    let label_str = if recording {
+        t.shortcuts_press_keys
+    } else {
+        value.unwrap_or(t.shortcuts_unbound)
+    };
+    let text_color = if recording {
+        p.accent
+    } else if has_error {
+        p.danger
+    } else if value.is_some() {
+        if dimmed {
+            p.text_tertiary
+        } else {
+            p.text_primary
+        }
+    } else {
+        p.text_tertiary
+    };
+    let bg_color = if recording {
+        p.accent_soft
+    } else if value.is_some() {
+        p.bg_input
+    } else {
+        Color::TRANSPARENT
+    };
+    let border_color = if recording {
+        p.accent
+    } else if has_error {
+        p.danger
+    } else {
+        p.border_strong
+    };
+
+    let pill = button(
+        container(
+            text(label_str)
+                .size(crate::ui::theme::fs(11.0))
+                .color(text_color)
+                .wrapping(Wrapping::None),
+        )
+        .width(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .height(26.0)
+    .padding([0, 8])
+    .style(move |_theme: &Theme, status: button::Status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: Some(Background::Color(if hovered && !recording {
+                p.hover
+            } else {
+                bg_color
+            })),
+            text_color,
+            border: Border {
+                color: if hovered && !recording && !has_error {
+                    p.accent
+                } else {
+                    border_color
+                },
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            shadow: Shadow::default(),
+        }
+    })
+    .on_press(on_record);
+
+    let clear_el: Element<'a, M> = if value.is_some() && !recording {
+        app_tooltip(
+            p,
+            button(
+                container(icon_svg(IconKind::Cross, 12.0, p.text_tertiary))
+                    .width(22.0)
+                    .height(22.0)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+            )
+            .padding(0)
+            .style(move |_theme: &Theme, status: button::Status| {
+                let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: if hovered {
+                        Some(Background::Color(p.hover))
+                    } else {
+                        None
+                    },
+                    text_color: if hovered {
+                        p.text_primary
+                    } else {
+                        p.text_tertiary
+                    },
+                    border: Border {
+                        radius: 4.0.into(),
+                        ..Default::default()
+                    },
+                    shadow: Shadow::default(),
+                }
+            })
+            .on_press(on_clear),
+            t.shortcuts_clear,
+            tooltip::Position::Top,
+        )
+    } else {
+        Space::with_width(22.0).into()
+    };
+
+    row![pill, clear_el]
+        .width(col_width)
+        .spacing(4)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+fn view_shortcuts<'a, M: Clone + 'a>(
+    props: &SettingsViewProps<'a>,
+    cb: &SettingsViewCallbacks<M>,
+) -> Element<'a, M> {
+    let p = props.palette;
+    let t = props.texts;
+    let local_dups = props.shortcuts.find_duplicates(ShortcutScope::Local);
+    let global_dups = props.shortcuts.find_duplicates(ShortcutScope::Global);
+
+    // 顶部总开关卡片
+    let switch_card = container(
+        column![
+            row![
+                column![
+                    text(t.shortcuts_global_enable)
+                        .size(crate::ui::theme::fs(13.0))
+                        .font(font_semibold())
+                        .color(p.text_primary),
+                    text(t.shortcuts_global_hint)
+                        .size(crate::ui::theme::fs(11.0))
+                        .color(p.text_tertiary),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                capsule_switch(
+                    p,
+                    props.shortcuts.global_enabled,
+                    cb.on_toggle_global_hotkeys.clone(),
+                ),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+            container(Space::with_height(1.0))
+                .width(Length::Fill)
+                .height(1.0)
+                .style(move |_theme: &Theme| container::Style {
+                    background: Some(Background::Color(p.border)),
+                    ..Default::default()
+                }),
+            row![
+                column![
+                    text(t.shortcuts_media_keys_enable)
+                        .size(crate::ui::theme::fs(13.0))
+                        .font(font_semibold())
+                        .color(p.text_primary),
+                    text(t.shortcuts_media_keys_hint)
+                        .size(crate::ui::theme::fs(11.0))
+                        .color(p.text_tertiary),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                capsule_switch(
+                    p,
+                    props.shortcuts.media_keys_enabled,
+                    cb.on_toggle_media_keys.clone(),
+                ),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(12),
+    )
+    .width(Length::Fill)
+    .padding([14, 16])
+    .style(move |_theme: &Theme| container::Style {
+        background: Some(Background::Color(p.bg_secondary)),
+        border: Border {
+            color: p.border,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..Default::default()
+    });
+
+    // 快捷键绑定表格卡片
+    let local_col_w = 152.0_f32;
+    let global_col_w = 180.0_f32;
+
+    let header_row = row![
+        text(t.shortcuts_col_action)
+            .size(crate::ui::theme::fs(11.0))
+            .color(p.text_tertiary)
+            .width(Length::Fill),
+        container(
+            text(t.shortcuts_col_local)
+                .size(crate::ui::theme::fs(11.0))
+                .color(p.text_tertiary),
+        )
+        .width(local_col_w)
+        .padding(Padding {
+            top: 0.0,
+            right: 26.0,
+            bottom: 0.0,
+            left: 0.0,
+        })
+        .align_x(Alignment::Center),
+        container(
+            text(t.shortcuts_col_global)
+                .size(crate::ui::theme::fs(11.0))
+                .color(p.text_tertiary),
+        )
+        .width(global_col_w)
+        .padding(Padding {
+            top: 0.0,
+            right: 26.0,
+            bottom: 0.0,
+            left: 0.0,
+        })
+        .align_x(Alignment::Center),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center)
+    .padding([0, 2]);
+
+    let mut rows_col = column![header_row].spacing(8).width(Length::Fill);
+
+    for &action in ALL_SHORTCUT_ACTIONS {
+        let local_dup = local_dups.contains(&action);
+        let global_dup = global_dups.contains(&action);
+        let global_occupied =
+            props.shortcuts.global_enabled && props.failed_global_hotkeys.contains(&action);
+
+        let mut action_col = column![text(shortcut_action_label(t, action))
+            .size(crate::ui::theme::fs(12.0))
+            .color(p.text_primary)]
+        .spacing(2)
+        .width(Length::Fill);
+
+        if global_occupied {
+            action_col = action_col.push(
+                text(t.shortcuts_occupied)
+                    .size(crate::ui::theme::fs(10.0))
+                    .color(p.danger),
+            );
+        } else if global_dup {
+            action_col = action_col.push(
+                text(t.shortcuts_conflict_global)
+                    .size(crate::ui::theme::fs(10.0))
+                    .color(p.danger),
+            );
+        } else if local_dup {
+            action_col = action_col.push(
+                text(t.shortcuts_conflict_local)
+                    .size(crate::ui::theme::fs(10.0))
+                    .color(p.danger),
+            );
+        }
+
+        let local_cell: Element<'a, M> = if action.supports_local() {
+            shortcut_capsule(
+                p,
+                t,
+                props.shortcuts.get(action, ShortcutScope::Local),
+                props.recording_shortcut == Some((action, ShortcutScope::Local)),
+                local_dup,
+                false,
+                local_col_w,
+                (cb.on_start_record_shortcut)(action, ShortcutScope::Local),
+                (cb.on_clear_shortcut)(action, ShortcutScope::Local),
+            )
+        } else {
+            container(
+                text("—")
+                    .size(crate::ui::theme::fs(12.0))
+                    .color(p.text_tertiary),
+            )
+            .width(local_col_w)
+            .height(26.0)
+            .padding(Padding {
+                top: 0.0,
+                right: 26.0,
+                bottom: 0.0,
+                left: 0.0,
+            })
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .into()
+        };
+
+        let global_cell = shortcut_capsule(
+            p,
+            t,
+            props.shortcuts.get(action, ShortcutScope::Global),
+            props.recording_shortcut == Some((action, ShortcutScope::Global)),
+            global_dup || global_occupied,
+            !props.shortcuts.global_enabled,
+            global_col_w,
+            (cb.on_start_record_shortcut)(action, ShortcutScope::Global),
+            (cb.on_clear_shortcut)(action, ShortcutScope::Global),
+        );
+
+        let divider = container(Space::with_height(1.0))
+            .width(Length::Fill)
+            .height(1.0)
+            .style(move |_theme: &Theme| container::Style {
+                background: Some(Background::Color(p.border)),
+                ..Default::default()
+            });
+
+        rows_col = rows_col.push(divider).push(
+            row![action_col, local_cell, global_cell]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .padding([2, 2]),
+        );
+    }
+
+    let table_card = container(rows_col)
+        .width(Length::Fill)
+        .padding([12, 16])
+        .style(move |_theme: &Theme| container::Style {
+            background: Some(Background::Color(p.bg_secondary)),
+            border: Border {
+                color: p.border,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..Default::default()
+        });
+
+    let footer_row = row![
+        text(t.shortcuts_fixed_note)
+            .size(crate::ui::theme::fs(11.0))
+            .color(p.text_tertiary)
+            .width(Length::Fill),
+        outlined_btn(p, t.shortcuts_reset, cb.on_reset_shortcuts.clone()),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+
+    column![switch_card, table_card, footer_row]
+        .spacing(14)
+        .width(Length::Fill)
+        .into()
 }

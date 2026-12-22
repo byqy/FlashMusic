@@ -96,12 +96,14 @@ pub struct PlayerState {
     pub desktop_lyrics_font_size: u32,
     pub desktop_lyrics_position: Option<LyricPosition>,
     pub auto_check_updates: bool,
+    pub shortcuts: crate::utils::shortcuts::ShortcutSettings,
     pub window_size: WindowState,
     pub plugins: PluginsState,
     /// 联网缓存曲目待正式下载映射：曲目 ID -> pending 元信息
     pub pending_downloads: HashMap<String, PendingDownload>,
 
     // ---- 非持久化运行时状态 ----
+    pub pre_mute_volume: f32,
     pub is_playing: bool,
     pub is_seeking: bool,
     pub is_loading: bool,
@@ -186,6 +188,10 @@ impl PlayerState {
             SideContent::Playlists
         };
 
+        let initial_volume = (p.volume as f32).clamp(0.0, 1.0);
+        let mut shortcuts = p.shortcuts;
+        shortcuts.normalize();
+
         Self {
             tracks: p.tracks,
             watched_folders: p.watched_folders,
@@ -194,7 +200,7 @@ impl PlayerState {
             current_index,
             position,
             duration,
-            volume: (p.volume as f32).clamp(0.0, 1.0),
+            volume: initial_volume,
             mode: PlayMode::from_str_code(&p.mode),
             language: if matches!(p.language.as_str(), "system" | "zh" | "en" | "ru") {
                 p.language
@@ -225,11 +231,17 @@ impl PlayerState {
                 p.desktop_lyrics_font_size,
             ),
             auto_check_updates: p.auto_check_updates,
+            shortcuts,
             desktop_lyrics_position: p.desktop_lyrics_position,
             window_size: p.window,
             plugins: p.plugins,
             pending_downloads,
 
+            pre_mute_volume: if initial_volume > 0.001 {
+                initial_volume
+            } else {
+                0.7
+            },
             is_playing: false,
             is_seeking: false,
             is_loading: false,
@@ -279,6 +291,7 @@ impl PlayerState {
                 self.desktop_lyrics_font_size,
             ),
             auto_check_updates: self.auto_check_updates,
+            shortcuts: self.shortcuts.clone(),
             desktop_lyrics_position: self.desktop_lyrics_position,
             window: self.window_size,
             plugins: self.plugins.clone(),

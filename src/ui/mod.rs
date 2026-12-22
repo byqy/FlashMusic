@@ -53,8 +53,10 @@ use crate::utils::lyrics::{
 };
 use crate::utils::playlist::{is_playlist_name_taken, normalize_playlist_name};
 use crate::utils::search::TitleMatcher;
+use crate::utils::shortcuts::{ShortcutAction, ShortcutCombo, ShortcutScope, ShortcutSettings};
 use crate::win;
 use crate::win::desktop_lyrics::{DesktopLyricsEvent, DesktopLyricsHandle, DesktopLyricsSnapshot};
+use crate::win::hotkeys::{HotkeyEvent, HotkeyManagerHandle, SmtcSnapshot};
 #[cfg(target_os = "windows")]
 use crate::win::taskbar::TaskbarToolbar;
 use crate::win::taskbar::{init_taskbar_channel, TaskbarAction};
@@ -336,6 +338,16 @@ pub enum Message {
     SettingsEqBandChanged(usize, f64, bool),
     /// 设置页：重置 EQ 为平坦
     SettingsEqResetFlat,
+    /// 设置页：开关全局快捷键
+    SettingsToggleGlobalHotkeys,
+    /// 设置页：开关键盘媒体键与系统媒体浮层（SMTC）
+    SettingsToggleMediaKeys,
+    /// 设置页：开始录制指定动作与作用域的快捷键
+    SettingsStartRecordShortcut(ShortcutAction, ShortcutScope),
+    /// 设置页：清除指定动作与作用域的快捷键绑定
+    SettingsClearShortcut(ShortcutAction, ShortcutScope),
+    /// 设置页：恢复全部默认快捷键
+    SettingsResetShortcuts,
     /// 设置页：切换语言
     SettingsSetLanguage(&'static str),
     /// 设置页：启用或禁用指定插件
@@ -472,6 +484,12 @@ pub struct App {
     pub desktop_lyrics: DesktopLyricsHandle,
     pub desktop_lyrics_rx: tokio::sync::mpsc::UnboundedReceiver<DesktopLyricsEvent>,
     pub last_desktop_lyrics_snapshot: Option<DesktopLyricsSnapshot>,
+    pub hotkeys: HotkeyManagerHandle,
+    pub hotkeys_rx: tokio::sync::mpsc::UnboundedReceiver<HotkeyEvent>,
+    pub failed_global_hotkeys: HashSet<ShortcutAction>,
+    pub smtc_available: bool,
+    pub last_smtc_snapshot: Option<SmtcSnapshot>,
+    pub recording_shortcut: Option<(ShortcutAction, ShortcutScope)>,
     pub window_size: Size,
     pub is_maximized: bool,
     pub close_btn_hovered: bool,
@@ -678,6 +696,16 @@ impl App {
         let init_dl_pos = state.desktop_lyrics_position.map(|p| (p.x, p.y));
         let (desktop_lyrics, desktop_lyrics_rx) =
             DesktopLyricsHandle::spawn(init_dl_pos, state.desktop_lyrics_enabled);
+        let init_smtc = SmtcSnapshot {
+            enabled: state.shortcuts.media_keys_enabled,
+            is_playing: false,
+            has_track: state.current_track().is_some(),
+            title: state
+                .current_track()
+                .map(|t| t.title.clone())
+                .unwrap_or_default(),
+        };
+        let (hotkeys, hotkeys_rx) = HotkeyManagerHandle::spawn(&state.shortcuts, init_smtc.clone());
 
         let init_panels = compute_panel_targets(state.main_is_lyrics, state.side_content, init_w);
         let (collapsed_search, _) = search_target_widths(init_w);
@@ -717,6 +745,12 @@ impl App {
             desktop_lyrics,
             desktop_lyrics_rx,
             last_desktop_lyrics_snapshot: None,
+            hotkeys,
+            hotkeys_rx,
+            failed_global_hotkeys: HashSet::new(),
+            smtc_available: false,
+            last_smtc_snapshot: Some(init_smtc),
+            recording_shortcut: None,
             window_size: init_size,
             is_maximized: false,
             close_btn_hovered: false,
@@ -1018,6 +1052,112 @@ impl App {
             );
         }
         self.push_desktop_lyrics_snapshot();
+        self.sync_smtc();
+    }
+
+    /// 同步当前播放状态与曲目标题到 Windows SMTC 媒体浮层（去重，无变化时零跨线程开销）
+    pub fn sync_smtc(&mut self) {
+        let title = self
+            .state
+            .current_track()
+            .map(|t| t.title.clone())
+            .unwrap_or_default();
+        let snap = SmtcSnapshot {
+            enabled: self.state.shortcuts.media_keys_enabled,
+            is_playing: self.state.is_playing,
+            has_track: self.state.current_track().is_some(),
+            title,
+        };
+        if self.last_smtc_snapshot.as_ref() == Some(&snap) {
+            return;
+        }
+        self.hotkeys.update_smtc(snap.clone());
+        self.last_smtc_snapshot = Some(snap);
+    }
+
+    /// 退出快捷键录制态并恢复全局热键监听
+    fn cancel_shortcut_recording(&mut self) {
+        if self.recording_shortcut.take().is_some() {
+            self.hotkeys.set_suspended(false);
+        }
+    }
+
+    /// 统一执行应用内或全局快捷键动作
+    fn execute_shortcut_action(&mut self, action: ShortcutAction) -> Task<Message> {
+        match action {
+            ShortcutAction::PlayPause => self.update(Message::TogglePlay),
+            ShortcutAction::PrevTrack => self.update(Message::PlayPrev),
+            ShortcutAction::NextTrack => self.update(Message::PlayNextTrack),
+            ShortcutAction::VolumeUp => {
+                let v = (self.state.volume + 0.05).clamp(0.0, 1.0);
+                self.update(Message::VolumeChanged(v, false))
+            }
+            ShortcutAction::VolumeDown => {
+                let v = (self.state.volume - 0.05).clamp(0.0, 1.0);
+                self.update(Message::VolumeChanged(v, false))
+            }
+            ShortcutAction::ToggleMute => self.update(Message::ToggleMute),
+            ShortcutAction::SeekForward => {
+                if self.state.current_track().is_some() && self.state.duration > 0.0 {
+                    let target = (self.state.position + 5.0).clamp(0.0, self.state.duration);
+                    let task = self.update(Message::LyricsSeekTo(target));
+                    self.push_desktop_lyrics_snapshot();
+                    task
+                } else {
+                    Task::none()
+                }
+            }
+            ShortcutAction::SeekBackward => {
+                if self.state.current_track().is_some() && self.state.duration > 0.0 {
+                    let target = (self.state.position - 5.0).clamp(0.0, self.state.duration);
+                    let task = self.update(Message::LyricsSeekTo(target));
+                    self.push_desktop_lyrics_snapshot();
+                    task
+                } else {
+                    Task::none()
+                }
+            }
+            ShortcutAction::ToggleFavorite => {
+                if let Some(tid) = self.state.current_track().map(|t| t.id.clone()) {
+                    self.update(Message::SongToggleFavorite(tid))
+                } else {
+                    Task::none()
+                }
+            }
+            ShortcutAction::ToggleDesktopLyrics => {
+                self.update(Message::SettingsToggleDesktopLyrics)
+            }
+            ShortcutAction::CyclePlayMode => self.update(Message::CyclePlayMode),
+            ShortcutAction::ShowHideWindow => {
+                if let Some(id) = self.main_window {
+                    let is_fg = self
+                        .main_hwnd
+                        .is_some_and(win::is_window_foreground_and_visible);
+                    if is_fg {
+                        if self.state.close_behavior != "exit" {
+                            if self.flush_persist().is_ok() {
+                                self.cancel_shortcut_recording();
+                                self.close_btn_hovered = false;
+                                self.main_window = None;
+                                self.main_hwnd = None;
+                                #[cfg(target_os = "windows")]
+                                {
+                                    self.taskbar = None;
+                                }
+                                return window::close(id);
+                            }
+                            Task::none()
+                        } else {
+                            window::minimize(id, true)
+                        }
+                    } else {
+                        self.open_or_focus_main_window()
+                    }
+                } else {
+                    self.open_or_focus_main_window()
+                }
+            }
+        }
     }
 
     /// 构造并推送桌面歌词最新渲染快照（先借用比较，无变化时零堆分配）
@@ -1302,6 +1442,7 @@ impl App {
             }
         }
         self.push_desktop_lyrics_snapshot();
+        self.sync_smtc();
     }
 
     /// 统一音频起播方法（更新状态机、调用原生音频引擎、加载歌词并落盘）
@@ -1350,6 +1491,7 @@ impl App {
         self.audio.pause();
         self.state.is_playing = false;
         self.pending_play_state_hook_at = Some(Instant::now() + Duration::from_millis(300));
+        self.sync_tray_and_taskbar(false);
     }
 
     /// 停止应用内试听并释放其独立音频输出（不触碰主播放器状态，不写入 state.json）
@@ -1436,6 +1578,7 @@ impl App {
                     }
                 }
                 self.pending_play_state_hook_at = Some(Instant::now() + Duration::from_millis(300));
+                self.sync_tray_and_taskbar(false);
                 return;
             }
         }
@@ -1821,6 +1964,7 @@ impl App {
                     // 退出应用前停止应用内试听并释放独立音频输出
                     self.close_online_search();
                     self.stop_preview_audio();
+                    self.hotkeys.shutdown();
                     self.desktop_lyrics.shutdown();
                     self.tray = None;
                     return iced::exit();
@@ -1832,6 +1976,7 @@ impl App {
                 // 只有插件本身被禁用/卸载/重载或搜索词变化时才清理。
                 self.show_settings = !self.show_settings;
                 self.font_picker_open = false;
+                self.cancel_shortcut_recording();
                 if !self.show_settings {
                     self.eq_saving_preset = false;
                     self.eq_preset_error = None;
@@ -2538,6 +2683,7 @@ impl App {
                 self.dragging_playlist_id = None;
                 self.drop_playlist_slot = None;
                 self.clear_compact_float();
+                self.cancel_shortcut_recording();
                 Task::none()
             }
             Message::WindowFocused(id) => {
@@ -2842,7 +2988,17 @@ impl App {
                 Task::none()
             }
             Message::ToggleMute => {
-                self.state.volume = if self.state.volume <= 0.001 { 0.7 } else { 0.0 };
+                if self.state.volume <= 0.001 {
+                    let restore = if self.state.pre_mute_volume > 0.001 {
+                        self.state.pre_mute_volume
+                    } else {
+                        0.7
+                    };
+                    self.state.volume = restore.clamp(0.0, 1.0);
+                } else {
+                    self.state.pre_mute_volume = self.state.volume;
+                    self.state.volume = 0.0;
+                }
                 self.audio.set_volume(self.state.volume);
                 self.preview_audio.set_volume(self.state.volume);
                 storage::save_state_async(self.state.to_persisted());
@@ -2850,7 +3006,11 @@ impl App {
             }
             Message::VolumeChanged(v, dragging) => {
                 self.volume_dragging = dragging;
-                self.state.volume = v.clamp(0.0, 1.0);
+                let clamped = v.clamp(0.0, 1.0);
+                if clamped > 0.001 {
+                    self.state.pre_mute_volume = clamped;
+                }
+                self.state.volume = clamped;
                 self.audio.set_volume(self.state.volume);
                 self.preview_audio.set_volume(self.state.volume);
                 if !dragging {
@@ -2880,6 +3040,9 @@ impl App {
             Message::SettingsSelectTab(tab) => {
                 self.settings_tab = tab;
                 self.font_picker_open = false;
+                if tab != SettingsTab::Shortcuts {
+                    self.cancel_shortcut_recording();
+                }
                 if self.color_picker_open {
                     let _ = self.handle_message(Message::SettingsColorPickerCancel);
                 }
@@ -2895,6 +3058,7 @@ impl App {
                 self.font_picker_open = false;
                 self.eq_saving_preset = false;
                 self.eq_preset_error = None;
+                self.cancel_shortcut_recording();
                 if self.color_picker_open {
                     let _ = self.handle_message(Message::SettingsColorPickerCancel);
                 }
@@ -3367,6 +3531,52 @@ impl App {
                     .update_eq(self.state.eq.enabled, &self.state.eq.gains);
                 self.preview_audio
                     .update_eq(self.state.eq.enabled, &self.state.eq.gains);
+                storage::save_state_async(self.state.to_persisted());
+                Task::none()
+            }
+            Message::SettingsToggleGlobalHotkeys => {
+                self.state.shortcuts.global_enabled = !self.state.shortcuts.global_enabled;
+                self.hotkeys.apply_settings(&self.state.shortcuts);
+                storage::save_state_async(self.state.to_persisted());
+                Task::none()
+            }
+            Message::SettingsToggleMediaKeys => {
+                self.state.shortcuts.media_keys_enabled = !self.state.shortcuts.media_keys_enabled;
+                self.hotkeys.apply_settings(&self.state.shortcuts);
+                self.sync_smtc();
+                storage::save_state_async(self.state.to_persisted());
+                Task::none()
+            }
+            Message::SettingsStartRecordShortcut(action, scope) => {
+                if scope == ShortcutScope::Local && !action.supports_local() {
+                    return Task::none();
+                }
+                if self.recording_shortcut == Some((action, scope)) {
+                    self.cancel_shortcut_recording();
+                } else {
+                    self.recording_shortcut = Some((action, scope));
+                    self.hotkeys.set_suspended(true);
+                }
+                Task::none()
+            }
+            Message::SettingsClearShortcut(action, scope) => {
+                if self.recording_shortcut == Some((action, scope)) {
+                    self.cancel_shortcut_recording();
+                }
+                self.state.shortcuts.set(action, scope, None);
+                if scope == ShortcutScope::Global {
+                    self.failed_global_hotkeys.remove(&action);
+                    self.hotkeys.apply_settings(&self.state.shortcuts);
+                }
+                storage::save_state_async(self.state.to_persisted());
+                Task::none()
+            }
+            Message::SettingsResetShortcuts => {
+                self.cancel_shortcut_recording();
+                self.state.shortcuts = ShortcutSettings::default();
+                self.failed_global_hotkeys.clear();
+                self.hotkeys.apply_settings(&self.state.shortcuts);
+                self.sync_smtc();
                 storage::save_state_async(self.state.to_persisted());
                 Task::none()
             }
@@ -4095,6 +4305,34 @@ impl App {
                 Task::none()
             }
             Message::KeyPressed(key, modifiers) => {
+                // 快捷键录入态拥有最高优先级：Esc 取消，其他组合键校验并写入绑定
+                if let Some((action, scope)) = self.recording_shortcut {
+                    if self.show_settings && self.settings_tab == SettingsTab::Shortcuts {
+                        if key == Key::Named(Named::Escape) {
+                            self.cancel_shortcut_recording();
+                            return Task::none();
+                        }
+                        let Some(combo) = ShortcutCombo::from_iced_key(&key, modifiers) else {
+                            return Task::none();
+                        };
+                        if scope == ShortcutScope::Global && !combo.is_valid_global() {
+                            self.show_toast(
+                                self.texts.shortcuts_global_need_modifier.to_string(),
+                                "error",
+                            );
+                            return Task::none();
+                        }
+                        self.state
+                            .shortcuts
+                            .set(action, scope, Some(combo.format()));
+                        self.recording_shortcut = None;
+                        self.hotkeys.set_suspended(false);
+                        self.hotkeys.apply_settings(&self.state.shortcuts);
+                        storage::save_state_async(self.state.to_persisted());
+                        return Task::none();
+                    }
+                    self.cancel_shortcut_recording();
+                }
                 // 屏蔽系统上下文菜单键与 Shift+F10
                 if key == Key::Named(Named::ContextMenu)
                     || (modifiers.shift() && key == Key::Named(Named::F10))
@@ -4181,37 +4419,23 @@ impl App {
                         }
                     }
                 }
-                // 以下全局快捷键仅在无文本输入框聚焦且非设置页时触发
+                // 以下应用内快捷键仅在无文本输入框聚焦且非设置页时触发
                 if !self.has_active_text_input() && !self.show_settings {
-                    match key {
-                        Key::Named(Named::Space) => {
-                            self.toggle_play_pause();
+                    if let Some(combo) = ShortcutCombo::from_iced_key(&key, modifiers) {
+                        if let Some(action) = self.state.shortcuts.find_local_action(&combo) {
+                            let is_list_scroll = combo.is_bare_vertical_arrow()
+                                && matches!(
+                                    action,
+                                    ShortcutAction::VolumeUp | ShortcutAction::VolumeDown
+                                )
+                                && matches!(
+                                    self.hovered_panel,
+                                    Some(PanelKind::Songs | PanelKind::Lyrics)
+                                );
+                            if !is_list_scroll {
+                                return self.execute_shortcut_action(action);
+                            }
                         }
-                        Key::Named(Named::ArrowLeft) => {
-                            return self.update(Message::PlayPrev);
-                        }
-                        Key::Named(Named::ArrowRight) => {
-                            return self.update(Message::PlayNextTrack);
-                        }
-                        Key::Named(Named::ArrowUp)
-                            if !matches!(
-                                self.hovered_panel,
-                                Some(PanelKind::Songs | PanelKind::Lyrics)
-                            ) =>
-                        {
-                            let v = (self.state.volume + 0.05).clamp(0.0, 1.0);
-                            return self.update(Message::VolumeChanged(v, false));
-                        }
-                        Key::Named(Named::ArrowDown)
-                            if !matches!(
-                                self.hovered_panel,
-                                Some(PanelKind::Songs | PanelKind::Lyrics)
-                            ) =>
-                        {
-                            let v = (self.state.volume - 0.05).clamp(0.0, 1.0);
-                            return self.update(Message::VolumeChanged(v, false));
-                        }
-                        _ => {}
                     }
                 }
                 Task::none()
@@ -4425,6 +4649,7 @@ impl App {
                                 self.close_online_search();
                                 self.stop_preview_audio();
                                 tray::mark_quit_confirmed();
+                                self.hotkeys.shutdown();
                                 self.desktop_lyrics.shutdown();
                                 self.tray = None;
                                 return iced::exit();
@@ -4456,6 +4681,44 @@ impl App {
                         TaskbarAction::Prev => tasks.push(self.update(Message::PlayPrev)),
                         TaskbarAction::TogglePlay => tasks.push(self.update(Message::TogglePlay)),
                         TaskbarAction::Next => tasks.push(self.update(Message::PlayNextTrack)),
+                    }
+                }
+                // 处理系统全局热键、硬件媒体键与 Windows SMTC 事件
+                let mut hk_events = Vec::new();
+                while let Ok(ev) = self.hotkeys_rx.try_recv() {
+                    hk_events.push(ev);
+                }
+                for ev in hk_events {
+                    match ev {
+                        HotkeyEvent::Action(action) => {
+                            tasks.push(self.execute_shortcut_action(action));
+                        }
+                        HotkeyEvent::MediaPlay => {
+                            if !self.state.is_playing {
+                                tasks.push(self.update(Message::TogglePlay));
+                            }
+                        }
+                        HotkeyEvent::MediaPause | HotkeyEvent::MediaStop => {
+                            if self.state.is_playing {
+                                self.pause_main_playback();
+                            }
+                        }
+                        HotkeyEvent::MediaPlayPause => {
+                            tasks.push(self.update(Message::TogglePlay));
+                        }
+                        HotkeyEvent::MediaNext => {
+                            tasks.push(self.update(Message::PlayNextTrack));
+                        }
+                        HotkeyEvent::MediaPrev => {
+                            tasks.push(self.update(Message::PlayPrev));
+                        }
+                        HotkeyEvent::RegistrationReport {
+                            failed_global,
+                            smtc_available,
+                        } => {
+                            self.failed_global_hotkeys = failed_global;
+                            self.smtc_available = smtc_available;
+                        }
                     }
                 }
                 // 处理桌面歌词窗口回传事件（拖动新坐标落盘 / Alt+F4 关闭同步开关）
@@ -4557,6 +4820,7 @@ impl App {
                             match updater::launch_installer(&setup_path) {
                                 Ok(()) => {
                                     tray::mark_quit_confirmed();
+                                    self.hotkeys.shutdown();
                                     self.desktop_lyrics.shutdown();
                                     self.tray = None;
                                     return iced::exit();

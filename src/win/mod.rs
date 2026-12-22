@@ -1,6 +1,7 @@
 //! Windows 平台系统集成基础模块（COM 初始化、系统字体、深浅色注册表检测、Win11 圆角、原生取色器、托盘与任务栏）
 
 pub mod desktop_lyrics;
+pub mod hotkeys;
 pub mod taskbar;
 pub mod tray;
 
@@ -34,6 +35,29 @@ pub fn mark_system_theme_changed() {
 /// 消费一次系统主题变更标记
 pub fn take_system_theme_changed() -> bool {
     SYSTEM_THEME_CHANGED.swap(false, Ordering::AcqRel)
+}
+
+/// 判断指定窗口当前是否可见、未最小化且处于系统前台
+pub fn is_window_foreground_and_visible(hwnd: isize) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, IsIconic, IsWindowVisible,
+        };
+        if hwnd == 0 {
+            return false;
+        }
+        let h = HWND(hwnd as *mut core::ffi::c_void);
+        unsafe {
+            IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() && GetForegroundWindow() == h
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd;
+        false
+    }
 }
 
 /// 在主线程初始化 COM STA（供 ITaskbarList3 与 rfd 使用，全生命周期保持初始化）

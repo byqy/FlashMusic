@@ -237,6 +237,9 @@ pub struct PersistedState {
     pub pending_downloads: HashMap<String, PendingDownload>,
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
+    /// 应用内、系统全局快捷键与媒体键/SMTC 配置
+    #[serde(default)]
+    pub shortcuts: crate::utils::shortcuts::ShortcutSettings,
 }
 
 impl Default for PersistedState {
@@ -269,6 +272,7 @@ impl Default for PersistedState {
             plugins: PluginsState::default(),
             pending_downloads: HashMap::new(),
             auto_check_updates: default_auto_check_updates(),
+            shortcuts: crate::utils::shortcuts::ShortcutSettings::default(),
         }
     }
 }

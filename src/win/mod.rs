@@ -60,6 +60,28 @@ pub fn is_window_foreground_and_visible(hwnd: isize) -> bool {
     }
 }
 
+/// 读取当前物理按下的修饰键状态 `(ctrl, alt, shift, win)`，避免窗口新建/聚焦瞬间丢失修饰键
+pub fn live_modifier_bits() -> (bool, bool, bool, bool) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+        };
+        unsafe {
+            let ctrl = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0;
+            let alt = GetAsyncKeyState(VK_MENU.0 as i32) < 0;
+            let shift = GetAsyncKeyState(VK_SHIFT.0 as i32) < 0;
+            let win =
+                GetAsyncKeyState(VK_LWIN.0 as i32) < 0 || GetAsyncKeyState(VK_RWIN.0 as i32) < 0;
+            (ctrl, alt, shift, win)
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        (false, false, false, false)
+    }
+}
+
 /// 在主线程初始化 COM STA（供 ITaskbarList3 与 rfd 使用，全生命周期保持初始化）
 pub fn init_com_sta() {
     #[cfg(target_os = "windows")]

@@ -490,6 +490,8 @@ pub struct App {
     pub smtc_available: bool,
     pub last_smtc_snapshot: Option<SmtcSnapshot>,
     pub recording_shortcut: Option<(ShortcutAction, ShortcutScope)>,
+    /// 全局热键触发后短暂抑制尾随的应用内单键误触发：(限定主键名，None 表示抑制全部，截止时间)
+    pub suppress_local_key_until: Option<(Option<String>, Instant)>,
     pub window_size: Size,
     pub is_maximized: bool,
     pub close_btn_hovered: bool,
@@ -751,6 +753,7 @@ impl App {
             smtc_available: false,
             last_smtc_snapshot: Some(init_smtc),
             recording_shortcut: None,
+            suppress_local_key_until: None,
             window_size: init_size,
             is_maximized: false,
             close_btn_hovered: false,
@@ -4339,19 +4342,20 @@ impl App {
                 {
                     return Task::none();
                 }
-                if modifiers.command() {
+                // 固定保留纯 Ctrl+F（搜索）与纯 Ctrl+,（设置），不吞掉其他含 Ctrl 的自定义应用内快捷键
+                if modifiers.command() && !modifiers.alt() && !modifiers.shift() {
                     match key.as_ref() {
                         Key::Character("f") | Key::Character("F") => {
                             if !self.show_settings && self.state.search_visible() {
                                 return self.update(Message::FocusSearch);
                             }
+                            return Task::none();
                         }
                         Key::Character(",") => {
                             return self.update(Message::ToggleSettings);
                         }
                         _ => {}
                     }
-                    return Task::none();
                 }
                 if key == Key::Named(Named::Escape) {
                     if self.lyrics_ctx_menu.is_some() {
@@ -4421,19 +4425,34 @@ impl App {
                 }
                 // 以下应用内快捷键仅在无文本输入框聚焦且非设置页时触发
                 if !self.has_active_text_input() && !self.show_settings {
-                    if let Some(combo) = ShortcutCombo::from_iced_key(&key, modifiers) {
-                        if let Some(action) = self.state.shortcuts.find_local_action(&combo) {
-                            let is_list_scroll = combo.is_bare_vertical_arrow()
-                                && matches!(
-                                    action,
-                                    ShortcutAction::VolumeUp | ShortcutAction::VolumeDown
-                                )
-                                && matches!(
-                                    self.hovered_panel,
-                                    Some(PanelKind::Songs | PanelKind::Lyrics)
-                                );
-                            if !is_list_scroll {
-                                return self.execute_shortcut_action(action);
+                    if let Some(raw_combo) = ShortcutCombo::from_iced_key(&key, modifiers) {
+                        // 融合系统实时物理修饰键，防止切窗/聚焦瞬间 winit 修饰键为空把 Ctrl+Alt+M 误判为 M
+                        let (lc, la, ls, lw) = win::live_modifier_bits();
+                        let combo = raw_combo.with_live_modifiers(lc, la, ls, lw);
+                        let now = Instant::now();
+                        let suppressed = match self.suppress_local_key_until {
+                            Some((ref sk, deadline)) if now < deadline => {
+                                sk.is_none() || sk.as_deref() == Some(combo.key.as_str())
+                            }
+                            _ => {
+                                self.suppress_local_key_until = None;
+                                false
+                            }
+                        };
+                        if !suppressed {
+                            if let Some(action) = self.state.shortcuts.find_local_action(&combo) {
+                                let is_list_scroll = combo.is_bare_vertical_arrow()
+                                    && matches!(
+                                        action,
+                                        ShortcutAction::VolumeUp | ShortcutAction::VolumeDown
+                                    )
+                                    && matches!(
+                                        self.hovered_panel,
+                                        Some(PanelKind::Songs | PanelKind::Lyrics)
+                                    );
+                                if !is_list_scroll {
+                                    return self.execute_shortcut_action(action);
+                                }
                             }
                         }
                     }
@@ -4691,6 +4710,21 @@ impl App {
                 for ev in hk_events {
                     match ev {
                         HotkeyEvent::Action(action) => {
+                            let now = Instant::now();
+                            if action == ShortcutAction::ShowHideWindow {
+                                // 切出/隐藏主窗瞬间屏蔽尾随单键误触发（如 Ctrl+Alt+M 残留的 M）
+                                self.suppress_local_key_until =
+                                    Some((None, now + Duration::from_millis(400)));
+                            } else {
+                                let key_opt = self
+                                    .state
+                                    .shortcuts
+                                    .get(action, ShortcutScope::Global)
+                                    .and_then(ShortcutCombo::parse)
+                                    .map(|c| c.key);
+                                self.suppress_local_key_until =
+                                    Some((key_opt, now + Duration::from_millis(350)));
+                            }
                             tasks.push(self.execute_shortcut_action(action));
                         }
                         HotkeyEvent::MediaPlay => {

@@ -261,6 +261,21 @@ impl ShortcutCombo {
         self.ctrl || self.alt || self.shift || self.win
     }
 
+    /// 融合系统实时物理修饰键状态，防止新建/聚焦窗口瞬间丢失修饰键而把组合键误判为单键
+    pub const fn with_live_modifiers(
+        mut self,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        win: bool,
+    ) -> Self {
+        self.ctrl |= ctrl;
+        self.alt |= alt;
+        self.shift |= shift;
+        self.win |= win;
+        self
+    }
+
     /// 是否为 F1..=F12 功能键
     pub fn is_function_key(&self) -> bool {
         key_to_function_index(&self.key).is_some()
@@ -716,5 +731,18 @@ mod tests {
         assert!(dups.contains(&ShortcutAction::ToggleMute));
         assert!(dups.contains(&ShortcutAction::ToggleFavorite));
         assert_eq!(dups.len(), 2);
+    }
+
+    #[test]
+    fn with_live_modifiers_prevents_bare_key_misdetection() {
+        let bare =
+            ShortcutCombo::from_iced_key(&Key::Character("m".into()), Modifiers::empty()).unwrap();
+        assert_eq!(bare.format(), "M");
+
+        let merged = bare.with_live_modifiers(true, true, false, false);
+        assert_eq!(merged.format(), "Ctrl+Alt+M");
+
+        let settings = ShortcutSettings::default();
+        assert_eq!(settings.find_local_action(&merged), None);
     }
 }

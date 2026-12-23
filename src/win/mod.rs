@@ -577,6 +577,70 @@ pub fn get_cursor_screen_pos() -> Option<(i32, i32)> {
     }
 }
 
+/// Win32 同步采样的主窗口尺寸与显示状态快照
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeWindowSnapshot {
+    pub is_minimized: bool,
+    pub is_maximized: bool,
+    /// 仅当窗口处于非最小化且非最大化态时，返回 GetClientRect / (GetDpiForWindow / 96.0) 的逻辑像素尺寸
+    pub normal_logical_size: Option<(u32, u32)>,
+}
+
+/// 根据客户区物理像素宽高与 DPI 计算逻辑像素尺寸（供测试与 Win32 采样复用）
+pub(crate) fn compute_logical_size(phys_w: i32, phys_h: i32, dpi: u32) -> Option<(u32, u32)> {
+    if phys_w <= 0 || phys_h <= 0 {
+        return None;
+    }
+    let scale = if dpi > 0 { dpi as f64 / 96.0 } else { 1.0 };
+    Some((
+        (phys_w as f64 / scale).round() as u32,
+        (phys_h as f64 / scale).round() as u32,
+    ))
+}
+
+/// 同步查询主窗口最小化/最大化状态与普通态客户区逻辑像素尺寸
+pub fn query_window_snapshot(hwnd_raw: isize) -> Option<NativeWindowSnapshot> {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::UI::HiDpi::GetDpiForWindow;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetClientRect, IsIconic, IsWindow, IsZoomed,
+        };
+
+        if hwnd_raw == 0 {
+            return None;
+        }
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return None;
+        }
+        let is_minimized = IsIconic(hwnd).as_bool();
+        let is_maximized = IsZoomed(hwnd).as_bool();
+        let normal_logical_size = if !is_minimized && !is_maximized {
+            let mut rect = RECT::default();
+            if GetClientRect(hwnd, &mut rect).is_ok() {
+                let dpi = GetDpiForWindow(hwnd);
+                compute_logical_size(rect.right - rect.left, rect.bottom - rect.top, dpi)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Some(NativeWindowSnapshot {
+            is_minimized,
+            is_maximized,
+            normal_logical_size,
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd_raw;
+        None
+    }
+}
+
 /// 获取窗口当前物理屏幕左上角坐标及 DPI 缩放比例（供触摸拖动标题栏使用）
 pub fn get_window_pos_and_scale(hwnd_raw: isize) -> Option<(i32, i32, f32)> {
     #[cfg(target_os = "windows")]
@@ -929,5 +993,18 @@ mod tests {
             let _ = DestroyWindow(hwnd);
             let _ = UnregisterClassW(PCWSTR(class_name.as_ptr()), Some(hinst));
         }
+    }
+
+    #[test]
+    fn test_query_window_snapshot_zero_hwnd_and_logical_size_scaling() {
+        assert!(query_window_snapshot(0).is_none());
+        assert_eq!(compute_logical_size(0, 600, 96), None);
+        assert_eq!(compute_logical_size(900, 0, 96), None);
+        assert_eq!(compute_logical_size(-10, 600, 96), None);
+        assert_eq!(compute_logical_size(900, 600, 96), Some((900, 600)));
+        assert_eq!(compute_logical_size(1125, 750, 120), Some((900, 600)));
+        assert_eq!(compute_logical_size(1350, 900, 144), Some((900, 600)));
+        assert_eq!(compute_logical_size(1800, 1200, 192), Some((900, 600)));
+        assert_eq!(compute_logical_size(900, 600, 0), Some((900, 600)));
     }
 }

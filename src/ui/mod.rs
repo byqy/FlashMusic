@@ -498,6 +498,8 @@ pub struct App {
     pub suppress_local_key_until: Option<(Option<String>, Instant)>,
     pub window_size: Size,
     pub is_maximized: bool,
+    pub pending_restore_maximize: bool,
+    pub window_state_save_deadline: Option<Instant>,
     pub close_btn_hovered: bool,
     pub last_titlebar_press: Option<Instant>,
     pub show_settings: bool,
@@ -643,6 +645,11 @@ pub struct App {
     pub preset_download_rxs: HashMap<String, std::sync::mpsc::Receiver<DownloadEvent>>,
 }
 
+fn is_valid_window_size(size: Size) -> bool {
+    size.width >= crate::models::MIN_WINDOW_WIDTH as f32
+        && size.height >= crate::models::MIN_WINDOW_HEIGHT as f32
+}
+
 impl App {
     /// 创建应用实例并打开无边框居中主窗口（记忆上次尺寸或默认 900×600）
     pub fn new() -> (Self, Task<Message>) {
@@ -651,8 +658,9 @@ impl App {
 
     /// 使用已加载的持久化状态创建应用实例（避免重复读取 state.json 与阻塞启动首帧）
     pub fn new_with_state(persisted: crate::models::PersistedState) -> (Self, Task<Message>) {
-        let init_w = (persisted.window.width as f32).max(600.0);
-        let init_h = (persisted.window.height as f32).max(400.0);
+        let init_window = persisted.window.sanitized();
+        let init_w = init_window.width as f32;
+        let init_h = init_window.height as f32;
         let init_size = Size::new(init_w, init_h);
 
         let state = PlayerState::from_persisted(persisted);
@@ -759,7 +767,9 @@ impl App {
             recording_shortcut: None,
             suppress_local_key_until: None,
             window_size: init_size,
-            is_maximized: false,
+            is_maximized: init_window.maximized,
+            pending_restore_maximize: init_window.maximized,
+            window_state_save_deadline: None,
             close_btn_hovered: false,
             last_titlebar_press: None,
             show_settings: false,
@@ -1166,6 +1176,7 @@ impl App {
                             if self.flush_persist().is_ok() {
                                 self.cancel_shortcut_recording();
                                 self.close_btn_hovered = false;
+                                self.pending_restore_maximize = false;
                                 self.main_window = None;
                                 self.main_hwnd = None;
                                 #[cfg(target_os = "windows")]
@@ -1292,8 +1303,42 @@ impl App {
         self.last_desktop_lyrics_snapshot = Some(snap);
     }
 
-    /// 安全落盘：仅当音频已加载当前曲且非待恢复态时采样实时秒数，避免刚启动关窗把进度冲成 0
+    fn schedule_window_state_save(&mut self) {
+        self.window_state_save_deadline = Some(Instant::now() + Duration::from_millis(500));
+    }
+
+    fn sync_window_state_from_native(&mut self) -> bool {
+        if self.main_window.is_none() {
+            return false;
+        }
+        let Some(snap) = self.main_hwnd.and_then(win::query_window_snapshot) else {
+            return false;
+        };
+        if snap.is_minimized {
+            return false;
+        }
+        if self.pending_restore_maximize {
+            if snap.is_maximized {
+                self.pending_restore_maximize = false;
+                self.is_maximized = true;
+                self.state.window_size.maximized = true;
+            } else {
+                return false;
+            }
+        }
+        let changed = self.state.window_size.apply_native_state(
+            false,
+            snap.is_maximized,
+            snap.normal_logical_size,
+        );
+        self.is_maximized = snap.is_maximized;
+        changed
+    }
+
+    /// 安全落盘：先同步采样主窗尺寸与最大化状态；仅当音频已加载当前曲且非待恢复态时采样实时秒数，避免刚启动关窗把进度冲成 0
     pub fn flush_persist(&mut self) -> Result<(), String> {
+        self.sync_window_state_from_native();
+        self.window_state_save_deadline = None;
         if !self.state.needs_resume && self.audio.has_active_track() {
             if let Some(pos) = self.audio.current_position() {
                 self.state.position = pos;
@@ -1308,14 +1353,26 @@ impl App {
         if let Some(id) = self.main_window {
             if let Some(hwnd) = self.main_hwnd {
                 win::force_window_foreground(hwnd);
+                return window::gain_focus(id);
             }
             return Task::batch([window::minimize(id, false), window::gain_focus(id)]);
         }
-        let w = (self.state.window_size.width as f32).max(600.0);
-        let h = (self.state.window_size.height as f32).max(400.0);
+        let sanitized = self.state.window_size.sanitized();
+        self.state.window_size = sanitized;
+        let w = sanitized.width as f32;
+        let h = sanitized.height as f32;
+        let init_size = Size::new(w, h);
+        self.window_size = init_size;
+        self.is_maximized = sanitized.maximized;
+        self.pending_restore_maximize = sanitized.maximized;
+        self.sync_panel_targets(false);
+        self.sync_search_target(false);
         let (id, open_task) = window::open(window::Settings {
-            size: Size::new(w, h),
-            min_size: Some(Size::new(600.0, 400.0)),
+            size: init_size,
+            min_size: Some(Size::new(
+                crate::models::MIN_WINDOW_WIDTH as f32,
+                crate::models::MIN_WINDOW_HEIGHT as f32,
+            )),
             position: window::Position::Centered,
             resizable: true,
             decorations: false,
@@ -1705,6 +1762,7 @@ impl App {
         self.preview_plugin_id.is_some()
             || (self.main_window.is_none() && self.state.is_playing)
             || self.mini_window.is_some()
+            || self.window_state_save_deadline.is_some()
             || self.uninstall_confirm.is_some()
             || self.clear_confirm_until.is_some()
             || self.state.deleted_playlist_undo.is_some()
@@ -1860,6 +1918,11 @@ impl App {
                         self.texts.next,
                     );
                 }
+                if self.pending_restore_maximize {
+                    if let Some(id) = self.main_window {
+                        return window::maximize(id, true);
+                    }
+                }
                 Task::none()
             }
             Message::MiniWindowOpened(id) => {
@@ -1907,21 +1970,69 @@ impl App {
                 Task::none()
             }
             Message::WindowResized(id, size) => {
-                if Some(id) == self.main_window {
+                if Some(id) != self.main_window {
+                    return Task::none();
+                }
+                if let Some(snap) = self.main_hwnd.and_then(win::query_window_snapshot) {
+                    if snap.is_minimized || !is_valid_window_size(size) {
+                        return Task::none();
+                    }
                     self.window_size = size;
                     self.sync_panel_targets(false);
                     self.sync_search_target(false);
-                    return window::get_maximized(id).map(Message::MaximizedSynced);
+                    if self.pending_restore_maximize {
+                        if snap.is_maximized {
+                            self.pending_restore_maximize = false;
+                            self.is_maximized = true;
+                            self.state.window_size.maximized = true;
+                        } else {
+                            return Task::none();
+                        }
+                    }
+                    self.is_maximized = snap.is_maximized;
+                    if self.state.window_size.apply_native_state(
+                        false,
+                        snap.is_maximized,
+                        snap.normal_logical_size,
+                    ) {
+                        self.schedule_window_state_save();
+                    }
+                    return Task::none();
                 }
-                Task::none()
+                if !is_valid_window_size(size) {
+                    return Task::none();
+                }
+                self.window_size = size;
+                self.sync_panel_targets(false);
+                self.sync_search_target(false);
+                if self.pending_restore_maximize {
+                    return Task::none();
+                }
+                window::get_maximized(id).map(Message::MaximizedSynced)
             }
             Message::MaximizedSynced(maxed) => {
+                if self.main_window.is_none() {
+                    return Task::none();
+                }
+                if self.main_hwnd.is_some() {
+                    if self.sync_window_state_from_native() {
+                        self.schedule_window_state_save();
+                    }
+                    return Task::none();
+                }
                 self.is_maximized = maxed;
-                if !maxed {
-                    self.state.window_size = crate::models::WindowState {
-                        width: self.window_size.width.round() as u32,
-                        height: self.window_size.height.round() as u32,
-                    };
+                if is_valid_window_size(self.window_size) {
+                    let normal = Some((
+                        self.window_size.width.round() as u32,
+                        self.window_size.height.round() as u32,
+                    ));
+                    if self
+                        .state
+                        .window_size
+                        .apply_native_state(false, maxed, normal)
+                    {
+                        self.schedule_window_state_save();
+                    }
                 }
                 Task::none()
             }
@@ -1937,6 +2048,7 @@ impl App {
                     if let Some(prev) = self.last_titlebar_press {
                         if now.duration_since(prev) < Duration::from_millis(350) {
                             self.last_titlebar_press = None;
+                            self.pending_restore_maximize = false;
                             return Task::batch([
                                 window::toggle_maximize(id),
                                 window::get_maximized(id).map(Message::MaximizedSynced),
@@ -1956,6 +2068,7 @@ impl App {
             }
             Message::ToggleMaximize => {
                 if let Some(id) = self.main_window {
+                    self.pending_restore_maximize = false;
                     return Task::batch([
                         window::toggle_maximize(id),
                         window::get_maximized(id).map(Message::MaximizedSynced),
@@ -1992,6 +2105,7 @@ impl App {
                     if self.state.close_behavior != "exit" {
                         // 最小化到托盘：关闭主窗但守护进程常驻，内存瞬间回落至 ~12MB
                         self.close_btn_hovered = false;
+                        self.pending_restore_maximize = false;
                         self.main_window = None;
                         self.main_hwnd = None;
                         #[cfg(target_os = "windows")]
@@ -4640,10 +4754,18 @@ impl App {
             }
             Message::BackgroundEventsTick(now) => {
                 if win::take_titlebar_pressed() {
+                    self.pending_restore_maximize = false;
                     self.search_focused = false;
                     if self.state.search_query.is_empty() && self.search_expanded {
                         self.search_expanded = false;
                         self.sync_search_target(true);
+                    }
+                }
+                if let Some(deadline) = self.window_state_save_deadline {
+                    if now >= deadline {
+                        self.window_state_save_deadline = None;
+                        self.sync_window_state_from_native();
+                        storage::save_state_async(self.state.to_persisted());
                     }
                 }
                 let mut tasks = Vec::new();

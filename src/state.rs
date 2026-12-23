@@ -233,7 +233,7 @@ impl PlayerState {
             auto_check_updates: p.auto_check_updates,
             shortcuts,
             desktop_lyrics_position: p.desktop_lyrics_position,
-            window_size: p.window,
+            window_size: p.window.sanitized(),
             plugins: p.plugins,
             pending_downloads,
 

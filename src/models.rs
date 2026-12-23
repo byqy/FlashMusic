@@ -113,20 +113,73 @@ pub struct LyricPosition {
     pub y: i32,
 }
 
-/// 主窗口持久化尺寸
+/// 主窗口默认与边界尺寸（逻辑像素）
+pub const DEFAULT_WINDOW_WIDTH: u32 = 900;
+pub const DEFAULT_WINDOW_HEIGHT: u32 = 600;
+pub const MIN_WINDOW_WIDTH: u32 = 600;
+pub const MIN_WINDOW_HEIGHT: u32 = 400;
+pub const MAX_WINDOW_WIDTH: u32 = 7680;
+pub const MAX_WINDOW_HEIGHT: u32 = 4320;
+
+/// 主窗口持久化尺寸与最大化状态
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowState {
     pub width: u32,
     pub height: u32,
+    #[serde(default)]
+    pub maximized: bool,
 }
 
 impl Default for WindowState {
     fn default() -> Self {
         Self {
-            width: 900,
-            height: 600,
+            width: DEFAULT_WINDOW_WIDTH,
+            height: DEFAULT_WINDOW_HEIGHT,
+            maximized: false,
         }
+    }
+}
+
+impl WindowState {
+    /// 归一化窗口持久化尺寸：修复旧版最小化误写的 0×0，并钳位到合理范围
+    pub fn sanitized(self) -> Self {
+        let (width, height) = if self.width == 0 || self.height == 0 {
+            (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+        } else {
+            (
+                self.width.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH),
+                self.height.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT),
+            )
+        };
+        Self {
+            width,
+            height,
+            maximized: self.maximized,
+        }
+    }
+
+    /// 合并 Win32 同步采样的原生窗口状态；若状态有变化返回 true
+    pub fn apply_native_state(
+        &mut self,
+        is_minimized: bool,
+        is_maximized: bool,
+        normal_logical_size: Option<(u32, u32)>,
+    ) -> bool {
+        if is_minimized {
+            return false;
+        }
+        let prev = *self;
+        self.maximized = is_maximized;
+        if !is_maximized {
+            if let Some((w, h)) = normal_logical_size {
+                if w >= MIN_WINDOW_WIDTH && h >= MIN_WINDOW_HEIGHT {
+                    self.width = w.min(MAX_WINDOW_WIDTH);
+                    self.height = h.min(MAX_WINDOW_HEIGHT);
+                }
+            }
+        }
+        *self != prev
     }
 }
 
@@ -330,7 +383,8 @@ mod tests {
             state.window,
             WindowState {
                 width: 900,
-                height: 600
+                height: 600,
+                maximized: false,
             }
         );
     }
@@ -399,5 +453,131 @@ mod tests {
         assert_eq!(normalize_ui_font_scale(100), 100);
         assert_eq!(normalize_ui_font_scale(115), 115);
         assert_eq!(normalize_ui_font_scale(200), MAX_UI_FONT_SCALE);
+    }
+
+    #[test]
+    fn window_state_serde_backward_compat_and_explicit_maximized() {
+        let legacy: WindowState = serde_json::from_str(r#"{"width":1100,"height":720}"#).unwrap();
+        assert_eq!(
+            legacy,
+            WindowState {
+                width: 1100,
+                height: 720,
+                maximized: false,
+            }
+        );
+
+        let maxed: WindowState =
+            serde_json::from_str(r#"{"width":1100,"height":720,"maximized":true}"#).unwrap();
+        assert_eq!(
+            maxed,
+            WindowState {
+                width: 1100,
+                height: 720,
+                maximized: true,
+            }
+        );
+    }
+
+    #[test]
+    fn window_state_sanitized_repairs_zero_and_clamps_bounds() {
+        assert_eq!(
+            WindowState {
+                width: 0,
+                height: 0,
+                maximized: true,
+            }
+            .sanitized(),
+            WindowState {
+                width: 900,
+                height: 600,
+                maximized: true,
+            }
+        );
+        assert_eq!(
+            WindowState {
+                width: 300,
+                height: 200,
+                maximized: false,
+            }
+            .sanitized(),
+            WindowState {
+                width: 600,
+                height: 400,
+                maximized: false,
+            }
+        );
+        assert_eq!(
+            WindowState {
+                width: 1280,
+                height: 800,
+                maximized: false,
+            }
+            .sanitized(),
+            WindowState {
+                width: 1280,
+                height: 800,
+                maximized: false,
+            }
+        );
+    }
+
+    #[test]
+    fn window_state_apply_native_state_guards_minimized_and_maximized() {
+        let mut ws = WindowState {
+            width: 1080,
+            height: 720,
+            maximized: false,
+        };
+        // 最小化时不得修改尺寸与最大化状态
+        assert!(!ws.apply_native_state(true, false, Some((0, 0))));
+        assert_eq!(
+            ws,
+            WindowState {
+                width: 1080,
+                height: 720,
+                maximized: false,
+            }
+        );
+        // 最大化时只更新 maximized，保留普通态尺寸
+        assert!(ws.apply_native_state(false, true, Some((1920, 1080))));
+        assert_eq!(
+            ws,
+            WindowState {
+                width: 1080,
+                height: 720,
+                maximized: true,
+            }
+        );
+        // 最小化（从最大化态）同样不得修改任何字段
+        assert!(!ws.apply_native_state(true, false, None));
+        assert_eq!(
+            ws,
+            WindowState {
+                width: 1080,
+                height: 720,
+                maximized: true,
+            }
+        );
+        // 还原普通态时更新合法尺寸
+        assert!(ws.apply_native_state(false, false, Some((1200, 760))));
+        assert_eq!(
+            ws,
+            WindowState {
+                width: 1200,
+                height: 760,
+                maximized: false,
+            }
+        );
+        // 忽略小于最小尺寸的异常值
+        assert!(!ws.apply_native_state(false, false, Some((160, 28))));
+        assert_eq!(
+            ws,
+            WindowState {
+                width: 1200,
+                height: 760,
+                maximized: false,
+            }
+        );
     }
 }

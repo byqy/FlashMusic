@@ -1332,9 +1332,13 @@ impl App {
                 let existing_by_path = self
                     .state
                     .tracks
-                    .iter()
+                    .iter_mut()
                     .find(|t| t.path.eq_ignore_ascii_case(&safe_str))
-                    .map(|t| t.id.clone());
+                    .map(|t| {
+                        // 若此前为歌单独立/外部临时曲目，插件导入入库时原地晋升为「全部歌曲」
+                        t.in_library = true;
+                        t.id.clone()
+                    });
                 let target_id = match existing_by_item.or(existing_by_path) {
                     Some(id) => id,
                     None => {
@@ -1443,9 +1447,10 @@ impl App {
         if let Some(track) = self
             .state
             .tracks
-            .iter()
+            .iter_mut()
             .find(|t| t.path.eq_ignore_ascii_case(&safe_str))
         {
+            track.in_library = true;
             let id = track.id.clone();
             self.state.pending_downloads.remove(&id);
             return Some(id);

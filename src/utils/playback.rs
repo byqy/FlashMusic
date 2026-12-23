@@ -156,21 +156,31 @@ pub fn merge_scanned_tracks(existing: &mut Vec<Track>, scanned: Vec<Track>) {
     let mut deduped: Vec<Track> = Vec::with_capacity(existing.len());
 
     for item in existing.drain(..) {
-        if !index_by_path.contains_key(&item.path) {
+        let key = item.path.to_lowercase();
+        if let Some(&idx) = index_by_path.get(&key) {
+            if item.in_library {
+                deduped[idx].in_library = true;
+            }
+        } else {
             let idx = deduped.len();
-            index_by_path.insert(item.path.clone(), idx);
+            index_by_path.insert(key, idx);
             deduped.push(item);
         }
     }
 
     for item in scanned {
-        if let Some(&idx) = index_by_path.get(&item.path) {
+        let key = item.path.to_lowercase();
+        if let Some(&idx) = index_by_path.get(&key) {
             if deduped[idx].duration == 0 && item.duration > 0 {
                 deduped[idx].duration = item.duration;
             }
+            // 若原为歌单独立/外部临时曲目，后续扫描入库时原地晋升为「全部歌曲」，保持原 ID 与所有引用不变
+            if item.in_library {
+                deduped[idx].in_library = true;
+            }
         } else {
             let idx = deduped.len();
-            index_by_path.insert(item.path.clone(), idx);
+            index_by_path.insert(key, idx);
             deduped.push(item);
         }
     }
@@ -203,7 +213,23 @@ mod tests {
             title: path.to_string(),
             duration: dur,
             added_at: 0,
+            in_library: true,
         }
+    }
+
+    #[test]
+    fn merge_promotes_standalone_track_in_place_case_insensitively() {
+        let mut standalone = mk("D:\\Audio\\Song.mp3", 0);
+        standalone.in_library = false;
+        let mut existing = vec![standalone];
+
+        let scanned = vec![mk("d:\\audio\\song.mp3", 180)];
+        merge_scanned_tracks(&mut existing, scanned);
+
+        assert_eq!(existing.len(), 1);
+        assert!(existing[0].in_library);
+        assert_eq!(existing[0].duration, 180);
+        assert_eq!(existing[0].id, "D:\\Audio\\Song.mp3");
     }
 
     #[test]

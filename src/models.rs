@@ -19,6 +19,10 @@ pub fn normalize_ui_font_scale(scale: u32) -> u32 {
     }
 }
 
+fn default_in_library() -> bool {
+    true
+}
+
 /// 歌曲信息
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -35,6 +39,9 @@ pub struct Track {
     /// 加入列表的毫秒时间戳
     #[serde(default)]
     pub added_at: u64,
+    /// 是否属于「全部歌曲」主曲库（旧版缺省为 true；false 表示歌单独立导入或外部双击临时播放曲目）
+    #[serde(default = "default_in_library")]
+    pub in_library: bool,
 }
 
 /// 用户歌单（只存歌曲 ID 引用）

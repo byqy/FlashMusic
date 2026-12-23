@@ -226,6 +226,7 @@ mod tests {
                 title: "夜曲".into(),
                 duration: 226,
                 added_at: 1000,
+                in_library: true,
             }],
             ..Default::default()
         };

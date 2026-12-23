@@ -192,7 +192,7 @@ impl PlayerState {
         let mut shortcuts = p.shortcuts;
         shortcuts.normalize();
 
-        Self {
+        let mut state = Self {
             tracks: p.tracks,
             watched_folders: p.watched_folders,
             lyric_folders: p.lyric_folders,
@@ -260,14 +260,41 @@ impl PlayerState {
             current_lyrics: Vec::new(),
             lyrics_loaded: true,
             deleted_playlist_undo: None,
-        }
+        };
+        state.prune_orphan_standalone_tracks();
+        state
     }
 
     /// 构建落盘快照
     pub fn to_persisted(&self) -> PersistedState {
+        // 仅持久化「全部歌曲」或仍被歌单/收藏/撤销快照/当前曲引用的独立曲目，避免外部临时播放文件残留进 state.json
+        let mut refs: HashSet<&str> = HashSet::new();
+        for pl in &self.playlists {
+            for id in &pl.track_ids {
+                refs.insert(id.as_str());
+            }
+        }
+        for id in &self.favorite_track_ids {
+            refs.insert(id.as_str());
+        }
+        if let Some(ref undo) = self.deleted_playlist_undo {
+            for id in &undo.playlist.track_ids {
+                refs.insert(id.as_str());
+            }
+        }
+        if let Some(cur) = self.current_track() {
+            refs.insert(cur.id.as_str());
+        }
+        let persisted_tracks: Vec<Track> = self
+            .tracks
+            .iter()
+            .filter(|t| t.in_library || refs.contains(t.id.as_str()))
+            .cloned()
+            .collect();
+
         PersistedState {
             version: 1,
-            tracks: self.tracks.clone(),
+            tracks: persisted_tracks,
             watched_folders: self.watched_folders.clone(),
             current_path: self.current_path.clone(),
             position: self.position,
@@ -307,6 +334,11 @@ impl PlayerState {
         self.active_playlist_id.as_deref() == Some(FAVORITES_VIEW_ID)
     }
 
+    /// 「全部歌曲」主曲库数量（不含歌单独立导入与外部双击临时播放曲目）
+    pub fn library_track_count(&self) -> usize {
+        self.tracks.iter().filter(|t| t.in_library).count()
+    }
+
     pub fn search_visible(&self) -> bool {
         !self.main_is_lyrics || self.side_content == SideContent::Songs
     }
@@ -314,11 +346,21 @@ impl PlayerState {
     /// 唯一视图序列解析入口（全部歌曲 / 收藏 / 指定歌单；歌单已删则回退全部歌曲）
     pub fn tracks_for_view(&self, view_id: Option<&str>) -> Vec<Track> {
         match view_id {
-            None => self.tracks.clone(),
+            None => self
+                .tracks
+                .iter()
+                .filter(|t| t.in_library)
+                .cloned()
+                .collect(),
             Some(FAVORITES_VIEW_ID) => resolve_track_ids(&self.favorite_track_ids, &self.tracks),
             Some(pid) => match self.playlists.iter().find(|p| p.id == pid) {
                 Some(pl) => resolve_track_ids(&pl.track_ids, &self.tracks),
-                None => self.tracks.clone(),
+                None => self
+                    .tracks
+                    .iter()
+                    .filter(|t| t.in_library)
+                    .cloned()
+                    .collect(),
             },
         }
     }
@@ -373,6 +415,7 @@ impl PlayerState {
         self.needs_resume = false;
         self.duration = target.duration as f64;
         self.play_token = self.play_token.wrapping_add(1);
+        self.prune_orphan_standalone_tracks();
         Some(target.path)
     }
 
@@ -466,6 +509,11 @@ impl PlayerState {
             }
         }
 
+        // 外部双击打开的临时音频不在任何队列中时，单曲循环仍应正确重播当前曲
+        if !manual && self.mode == PlayMode::LoopOne && self.current_index.is_some() {
+            return self.current_index;
+        }
+
         let queue = self.queue_tracks();
         if queue.is_empty() {
             return None;
@@ -540,16 +588,100 @@ impl PlayerState {
         self.search_query.clear();
     }
 
+    /// 清理既不在「全部歌曲」主曲库、也未被歌单/收藏/撤销快照/下一曲/当前曲引用的孤儿独立曲目
+    pub fn prune_orphan_standalone_tracks(&mut self) {
+        let mut referenced: HashSet<String> = HashSet::new();
+        for pl in &self.playlists {
+            for id in &pl.track_ids {
+                referenced.insert(id.clone());
+            }
+        }
+        for id in &self.favorite_track_ids {
+            referenced.insert(id.clone());
+        }
+        if let Some(ref undo) = self.deleted_playlist_undo {
+            for id in &undo.playlist.track_ids {
+                referenced.insert(id.clone());
+            }
+        }
+        for item in &self.next_up_queue {
+            referenced.insert(item.track_id.clone());
+        }
+        if let Some(cur) = self.current_track() {
+            referenced.insert(cur.id.clone());
+        }
+
+        let path_before = self.current_path.clone();
+        let id_before = self.current_track().map(|t| t.id.clone());
+        let mut removed_ids: HashSet<String> = HashSet::new();
+
+        self.tracks.retain(|t| {
+            let keep = t.in_library || referenced.contains(&t.id);
+            if !keep {
+                removed_ids.insert(t.id.clone());
+            }
+            keep
+        });
+
+        if !removed_ids.is_empty() {
+            self.play_history.retain(|id| !removed_ids.contains(id));
+            self.pending_downloads
+                .retain(|id, _| !removed_ids.contains(id));
+            self.relocate_current(path_before.as_deref(), id_before.as_deref());
+        }
+    }
+
+    /// 将用户从磁盘多选的独立音频加入指定歌单（不加入「全部歌曲」；同路径已存在时自动复用引用）
+    pub fn add_standalone_tracks_to_playlist(
+        &mut self,
+        playlist_id: &str,
+        incoming: Vec<Track>,
+    ) -> usize {
+        if !self.playlists.iter().any(|p| p.id == playlist_id) {
+            return 0;
+        }
+        let mut added = 0usize;
+        for mut item in incoming {
+            let target_id = if let Some(existing) = self
+                .tracks
+                .iter_mut()
+                .find(|t| t.path.eq_ignore_ascii_case(&item.path))
+            {
+                if existing.duration == 0 && item.duration > 0 {
+                    existing.duration = item.duration;
+                }
+                existing.id.clone()
+            } else {
+                item.in_library = false;
+                let id = item.id.clone();
+                self.tracks.push(item);
+                id
+            };
+            if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == playlist_id) {
+                if add_track_id(&mut pl.track_ids, &target_id) {
+                    added += 1;
+                }
+            }
+        }
+        added
+    }
+
     /// 合并扫描结果并统计真正新增路径数，重定位 current_index
     pub fn merge_imported_tracks(&mut self, folders: &[String], scanned: Vec<Track>) -> usize {
-        let before_paths: HashSet<String> = self.tracks.iter().map(|t| t.path.clone()).collect();
+        let before_paths: HashSet<String> = self
+            .tracks
+            .iter()
+            .filter(|t| t.in_library)
+            .map(|t| t.path.to_lowercase())
+            .collect();
         let path_before = self.current_path.clone();
         let id_before = self.current_track().map(|t| t.id.clone());
 
-        let added_unique: HashSet<&str> = scanned
+        let added_unique: HashSet<String> = scanned
             .iter()
-            .filter(|t| !before_paths.contains(&t.path))
-            .map(|t| t.path.as_str())
+            .filter(|t| t.in_library)
+            .map(|t| t.path.to_lowercase())
+            .filter(|p| !before_paths.contains(p))
             .collect();
         let added_count = added_unique.len();
 
@@ -854,13 +986,13 @@ impl PlayerState {
         let removed_ids: HashSet<String> = self
             .tracks
             .iter()
-            .filter(|t| t.path.to_lowercase().starts_with(&prefix))
+            .filter(|t| t.in_library && t.path.to_lowercase().starts_with(&prefix))
             .map(|t| t.id.clone())
             .collect();
         let current_before = self.current_track().map(|t| t.id.clone());
 
         self.tracks
-            .retain(|t| !t.path.to_lowercase().starts_with(&prefix));
+            .retain(|t| !(t.in_library && t.path.to_lowercase().starts_with(&prefix)));
         let valid_ids: HashSet<&str> = self.tracks.iter().map(|t| t.id.as_str()).collect();
         self.pending_downloads
             .retain(|id, _| valid_ids.contains(id.as_str()));
@@ -1041,11 +1173,15 @@ impl PlayerState {
     }
 
     pub fn remove_from_playlist(&mut self, playlist_id: &str, track_id: &str) -> bool {
-        if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == playlist_id) {
+        let removed = if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == playlist_id) {
             remove_track_id(&mut pl.track_ids, track_id)
         } else {
             false
+        };
+        if removed {
+            self.prune_orphan_standalone_tracks();
         }
+        removed
     }
 
     /// 歌单菜单 Toggle：已加入则移出，未加入则加入；返回操作后是否仍在歌单内
@@ -1055,6 +1191,7 @@ impl PlayerState {
         };
         if pl.track_ids.iter().any(|id| id == track_id) {
             remove_track_id(&mut pl.track_ids, track_id);
+            self.prune_orphan_standalone_tracks();
             false
         } else {
             add_track_id(&mut pl.track_ids, track_id);
@@ -1071,6 +1208,7 @@ impl PlayerState {
             true
         } else {
             remove_track_id(&mut self.favorite_track_ids, track_id);
+            self.prune_orphan_standalone_tracks();
             false
         }
     }
@@ -1214,6 +1352,7 @@ mod tests {
             title: title.into(),
             duration: dur,
             added_at: 100,
+            in_library: true,
         }
     }
 
@@ -1555,5 +1694,67 @@ mod tests {
             r"D:\Cache\renamed.mp3"
         );
         assert_eq!(s.pending_downloads[&new_id].item_id, "item-1");
+    }
+
+    #[test]
+    fn standalone_playlist_tracks_isolate_favorite_promote_and_prune() {
+        let mut s = state_with_tracks();
+        let pl = s.create_playlist("英语听力").unwrap();
+        let mut ext = mk_track("ext1", r"D:\Audio\Lesson1.mp3", "Lesson1", 120);
+        ext.in_library = false;
+
+        // 1. 导入独立音频到歌单：不出现在「全部歌曲」，只出现在该歌单
+        let added = s.add_standalone_tracks_to_playlist(&pl.id, vec![ext.clone()]);
+        assert_eq!(added, 1);
+        assert_eq!(s.library_track_count(), 3);
+        assert_eq!(s.tracks_for_view(None).len(), 3);
+        assert_eq!(s.tracks_for_view(Some(&pl.id)).len(), 1);
+
+        // 重复导入同路径不重复新增
+        assert_eq!(s.add_standalone_tracks_to_playlist(&pl.id, vec![ext]), 0);
+
+        // 2. 收藏后出现在「收藏」视图，仍不出现在「全部歌曲」
+        assert!(s.toggle_favorite("ext1"));
+        assert_eq!(s.tracks_for_view(Some(FAVORITES_VIEW_ID)).len(), 1);
+        assert_eq!(s.tracks_for_view(None).len(), 3);
+
+        // 3. 移出歌单后因仍在「收藏」中，不被清理
+        assert!(s.remove_from_playlist(&pl.id, "ext1"));
+        assert_eq!(s.tracks_for_view(Some(&pl.id)).len(), 0);
+        assert_eq!(s.tracks_for_view(Some(FAVORITES_VIEW_ID)).len(), 1);
+
+        // 取消收藏后成为孤儿独立曲目，自动清理
+        assert!(!s.toggle_favorite("ext1"));
+        assert!(!s.tracks.iter().any(|t| t.id == "ext1"));
+
+        // 4. 重新加入歌单后，后续扫描同一路径入库会原地晋升，无重复且计数正确
+        let mut ext2 = mk_track("ext2", r"D:\Audio\Lesson2.mp3", "Lesson2", 0);
+        ext2.in_library = false;
+        assert_eq!(s.add_standalone_tracks_to_playlist(&pl.id, vec![ext2]), 1);
+        assert!(s.toggle_favorite("ext2"));
+        let scanned_lib = vec![mk_track("new_id", r"d:\audio\lesson2.mp3", "Lesson2", 240)];
+        let newly_added = s.merge_imported_tracks(&[], scanned_lib);
+        assert_eq!(newly_added, 1);
+        assert_eq!(s.library_track_count(), 4);
+        assert_eq!(s.tracks.iter().filter(|t| t.title == "Lesson2").count(), 1);
+        assert_eq!(s.tracks_for_view(Some(&pl.id))[0].id, "ext2");
+        assert_eq!(s.tracks_for_view(Some(&pl.id))[0].duration, 240);
+        assert!(s.is_favorite("ext2"));
+
+        // 5. 删除歌单 6 秒内撤销可完整恢复未收藏独立曲目，撤销过期清理后回收孤儿
+        let mut ext3 = mk_track("ext3", r"D:\Audio\Lesson3.mp3", "Lesson3", 90);
+        ext3.in_library = false;
+        let pl2 = s.create_playlist("临时").unwrap();
+        assert_eq!(s.add_standalone_tracks_to_playlist(&pl2.id, vec![ext3]), 1);
+        assert!(s.delete_playlist_with_undo(&pl2.id));
+        s.prune_orphan_standalone_tracks();
+        assert!(s.tracks.iter().any(|t| t.id == "ext3"));
+        assert!(s.undo_delete_playlist());
+        assert_eq!(s.tracks_for_view(Some(&pl2.id)).len(), 1);
+
+        assert!(s.delete_playlist_with_undo(&pl2.id));
+        s.deleted_playlist_undo = None;
+        s.prune_orphan_standalone_tracks();
+        assert!(!s.tracks.iter().any(|t| t.id == "ext3"));
     }
 }

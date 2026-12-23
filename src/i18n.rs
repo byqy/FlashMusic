@@ -91,6 +91,9 @@ pub struct Texts {
     pub no_songs: &'static str,
     pub no_songs_hint: &'static str,
     pub add_songs: &'static str,
+    pub add_files_to_playlist: &'static str,
+    pub added_to_playlist_tpl: &'static str,
+    pub playlist_no_new_files: &'static str,
     pub no_results: &'static str,
     pub play: &'static str,
     pub pause: &'static str,
@@ -280,6 +283,10 @@ impl Texts {
         self.imported_songs_tpl
             .replace("{count}", &count.to_string())
     }
+    pub fn added_to_playlist(&self, count: usize) -> String {
+        self.added_to_playlist_tpl
+            .replace("{count}", &count.to_string())
+    }
 
     pub fn import_success(&self, count: usize) -> String {
         self.import_success_tpl
@@ -390,10 +397,13 @@ pub const ZH: Texts = Texts {
     playlist_deleted_tpl: "已删除「{name}」",
     undo: "撤销",
     empty_playlist: "这个歌单还没有歌曲",
-    empty_playlist_hint: "在「全部歌曲」里悬停歌曲，点击书签图标添加",
+    empty_playlist_hint: "可从「全部歌曲」点击书签添加，或直接从磁盘选择音频文件",
     no_songs: "还没有歌曲",
     no_songs_hint: "添加音乐文件夹后会自动导入歌曲",
     add_songs: "添加歌曲",
+    add_files_to_playlist: "添加本地音频",
+    added_to_playlist_tpl: "已添加 {count} 首歌曲到歌单",
+    playlist_no_new_files: "所选音频均已在该歌单中",
     no_results: "没有找到匹配的歌曲",
     play: "播放",
     pause: "暂停",
@@ -614,10 +624,13 @@ pub const EN: Texts = Texts {
     playlist_deleted_tpl: "Deleted \"{name}\"",
     undo: "Undo",
     empty_playlist: "This playlist is empty",
-    empty_playlist_hint: "Hover a song in All songs and click the bookmark icon",
+    empty_playlist_hint: "Add songs from All songs via bookmark, or pick audio files directly",
     no_songs: "No songs yet",
     no_songs_hint: "Add a music folder to import songs automatically",
     add_songs: "Add songs",
+    add_files_to_playlist: "Add Audio Files",
+    added_to_playlist_tpl: "Added {count} song(s) to playlist",
+    playlist_no_new_files: "Selected files are already in this playlist",
     no_results: "No matching songs found",
     play: "Play",
     pause: "Pause",
@@ -837,10 +850,13 @@ pub const RU: Texts = Texts {
     playlist_deleted_tpl: "Удалён «{name}»",
     undo: "Отменить",
     empty_playlist: "В плейлисте пока нет песен",
-    empty_playlist_hint: "Наведите на песню в «Все песни» и нажмите значок закладки",
+    empty_playlist_hint: "Добавляйте из «Все песни» через закладку или выберите файлы с диска",
     no_songs: "Нет песен",
     no_songs_hint: "Добавьте папку с музыкой — песни импортируются автоматически",
     add_songs: "Добавить песни",
+    add_files_to_playlist: "Добавить аудиофайлы",
+    added_to_playlist_tpl: "Добавлено треков в плейлист: {count}",
+    playlist_no_new_files: "Выбранные файлы уже есть в плейлисте",
     no_results: "Песни не найдены",
     play: "Воспроизвести",
     pause: "Пауза",

@@ -63,6 +63,7 @@ pub struct PlaylistSidebarCallbacks<M> {
     pub on_rename_confirm: M,
     pub on_rename_cancel: M,
     pub on_delete_playlist: fn(String) -> M,
+    pub on_add_files_to_playlist: fn(String) -> M,
     pub on_undo_delete: M,
     pub on_start_create: M,
     pub on_create_input: fn(String) -> M,
@@ -494,7 +495,7 @@ fn user_playlist_row<'a, M: Clone + 'a>(
             },
             hovered,
             marquee_elapsed_secs,
-            if hovered { 118.0 } else { 155.0 },
+            if hovered { 92.0 } else { 155.0 },
         ))
         .align_y(Alignment::Center)
         .height(Length::Fill)
@@ -503,6 +504,32 @@ fn user_playlist_row<'a, M: Clone + 'a>(
     .on_press((cb.on_select_view)(Some(pl.id.clone())));
 
     let right_slot: Element<'a, M> = if hovered {
+        let add_files_btn = button(
+            container(icon_svg(IconKind::Plus, 14.0, p.text_secondary))
+                .width(24.0)
+                .height(24.0)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .padding(0)
+        .style(move |_theme: &Theme, status: button::Status| {
+            let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: if h {
+                    Some(Background::Color(p.hover))
+                } else {
+                    None
+                },
+                text_color: if h { p.accent } else { p.text_secondary },
+                border: Border {
+                    radius: 5.0.into(),
+                    ..Default::default()
+                },
+                shadow: Shadow::default(),
+            }
+        })
+        .on_press((cb.on_add_files_to_playlist)(pl.id.clone()));
+
         let rename_btn = button(
             container(icon_svg(IconKind::RenamePencil, 15.0, p.text_secondary))
                 .width(24.0)
@@ -556,6 +583,12 @@ fn user_playlist_row<'a, M: Clone + 'a>(
         .on_press((cb.on_delete_playlist)(pl.id.clone()));
 
         row![
+            app_tooltip(
+                p,
+                add_files_btn,
+                t.add_files_to_playlist,
+                tooltip::Position::Top
+            ),
             app_tooltip(p, rename_btn, t.rename, tooltip::Position::Top),
             app_tooltip(p, delete_btn, t.delete_playlist, tooltip::Position::Top),
         ]

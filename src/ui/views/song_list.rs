@@ -185,6 +185,7 @@ pub struct SongListCallbacks<M> {
     pub on_remove_track: fn(String) -> M,
     pub on_open_track_plugins: fn(String, usize) -> M,
     pub on_open_library_settings: M,
+    pub on_add_files_to_playlist: fn(String) -> M,
     /// 本地无结果时点击「在线搜索」按钮（或按回车）触发在线搜索
     pub on_online_search: M,
     /// 点击/双击联网结果行（双击由 App 判定为缓存入库）
@@ -218,7 +219,12 @@ pub fn view<'a, 'b, M: Clone + 'a>(
 
     // 空状态判断（有联网结果/搜索状态时列表仍渲染在线结果区，不显示本地空状态）
     if props.filtered_tracks.is_empty() && props.online_runtime.is_none() {
-        return empty_state_view(&props, cb.on_open_library_settings, cb.on_online_search);
+        return empty_state_view(
+            &props,
+            cb.on_open_library_settings,
+            cb.on_online_search,
+            cb.on_add_files_to_playlist,
+        );
     }
 
     let is_source_here = is_playback_source_view(
@@ -1424,6 +1430,7 @@ fn empty_state_view<'a, 'b, M: Clone + 'a>(
     props: &SongListProps<'a, 'b>,
     on_add_songs: M,
     on_online_search: M,
+    on_add_files_to_playlist: fn(String) -> M,
 ) -> Element<'a, M> {
     let p = props.palette;
     let t = props.texts;
@@ -1495,8 +1502,39 @@ fn empty_state_view<'a, 'b, M: Clone + 'a>(
         col = col.push(online_btn);
     }
 
-    // 仅当曲库完全为空且无搜索词时显示「＋ 添加歌曲」实心主题色按钮
-    if props.total_library_tracks == 0 && !has_search {
+    // 空歌单（非收藏视图且无搜索词）时直接提供「＋ 添加本地音频」入口（所选文件隔离于「全部歌曲」）
+    if let Some(pid) = props.active_playlist_id {
+        if !props.is_favorites_view && !has_search {
+            let pick_btn = button(
+                row![
+                    icon_svg(IconKind::Plus, 14.0, Color::WHITE),
+                    text(t.add_files_to_playlist)
+                        .size(crate::ui::theme::fs(12.0))
+                        .color(Color::WHITE),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([7, 16])
+            .style(move |_theme: &Theme, status: button::Status| {
+                let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: Some(Background::Color(if h { p.brand_from } else { p.accent })),
+                    text_color: Color::WHITE,
+                    border: Border {
+                        radius: 6.0.into(),
+                        ..Default::default()
+                    },
+                    shadow: Shadow::default(),
+                }
+            })
+            .on_press((on_add_files_to_playlist)(pid.to_string()));
+
+            col = col.push(Space::with_height(4.0));
+            col = col.push(pick_btn);
+        }
+    } else if props.total_library_tracks == 0 && !has_search {
+        // 仅当在「全部歌曲」视图、曲库为空且无搜索词时显示「＋ 添加歌曲」实心主题色按钮
         let add_btn = button(
             row![
                 icon_svg(IconKind::Plus, 14.0, Color::WHITE),

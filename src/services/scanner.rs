@@ -51,7 +51,28 @@ pub fn track_from_path(path: &Path) -> Track {
         title,
         duration: read_duration(path),
         added_at: now_millis(),
+        in_library: true,
     }
+}
+
+/// 由单个本地路径生成独立 Track（不加入「全部歌曲」，仅供歌单独立引用或外部双击临时播放）
+pub fn standalone_track_from_path(path: &Path) -> Track {
+    let mut t = track_from_path(path);
+    t.in_library = false;
+    t
+}
+
+/// 在后台线程批量读取用户选中的多个音频文件元数据（不加入「全部歌曲」）
+pub async fn scan_standalone_files_async(paths: Vec<PathBuf>) -> Vec<Track> {
+    tokio::task::spawn_blocking(move || {
+        paths
+            .into_iter()
+            .filter(|p| p.is_file() && is_audio_file(p))
+            .map(|p| standalone_track_from_path(&p))
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 fn entry_kind(entry: &fs::DirEntry, path: &Path) -> Option<(bool, bool)> {

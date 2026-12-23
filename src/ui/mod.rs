@@ -142,6 +142,10 @@ pub enum Message {
     SidebarConfirmCreate,
     /// 侧栏取消新建歌单
     SidebarCancelCreate,
+    /// 为指定歌单打开磁盘多选音频文件对话框（所选文件隔离于「全部歌曲」）
+    PlaylistPickFiles(String),
+    /// 歌单所选独立音频文件扫描完成回调
+    PlaylistFilesScanned(String, Vec<crate::models::Track>),
     /// 侧栏歌单列表滚动（唤醒 2000ms 自动隐藏滚动条）
     SidebarScrolled(f32),
     /// 歌曲列表滚动（更新虚拟滚动偏移与视口高度，并立即关闭紧凑浮条）
@@ -953,38 +957,59 @@ impl App {
             }
         }
 
-        // 外部打开音频文件：若曲库不存在则自动加入并显式起播第一首
+        // 外部打开音频文件：不加入「全部歌曲」主曲库，仅临时起播（多文件则顺序加入待播队列）
         if !audio_paths.is_empty() {
-            let mut first_index: Option<usize> = None;
-            let mut added_any = false;
-            for pb in audio_paths {
-                let path_str = pb.to_string_lossy().to_string();
-                let idx = if let Some(existing) = self
+            let mut iter = audio_paths.into_iter();
+            if let Some(first_pb) = iter.next() {
+                let path_str = first_pb.to_string_lossy().to_string();
+                let first_index = if let Some(existing_idx) = self
                     .state
                     .tracks
                     .iter()
                     .position(|t| t.path.eq_ignore_ascii_case(&path_str))
                 {
-                    existing
+                    existing_idx
                 } else {
-                    let track = scanner::track_from_path(&pb);
-                    self.state.tracks.push(track);
-                    added_any = true;
+                    self.state
+                        .tracks
+                        .push(scanner::standalone_track_from_path(&first_pb));
                     self.state.tracks.len() - 1
                 };
-                if first_index.is_none() {
-                    first_index = Some(idx);
-                }
-            }
-            if added_any {
-                self.rebuild_list_cache();
-                storage::save_state_async(self.state.to_persisted());
-            }
-            if let Some(idx) = first_index {
                 self.state.playing_from_playlist_id = None;
                 self.state.next_up_queue.clear();
                 self.next_up_queue_open = false;
-                self.play_track_at(idx, true, false);
+                self.play_track_at(first_index, true, false);
+
+                // 先起播第一首（避免 prepare_play_at 内部孤儿清理误删尚未入队的后续外部文件），
+                // 再将其余外部文件按逆序压入 LIFO 队首保证按打开顺序连播
+                let rest: Vec<PathBuf> = iter.collect();
+                let mut rest_ids: Vec<String> = Vec::with_capacity(rest.len());
+                for pb in rest {
+                    let p_str = pb.to_string_lossy().to_string();
+                    let id = if let Some(existing) = self
+                        .state
+                        .tracks
+                        .iter()
+                        .find(|t| t.path.eq_ignore_ascii_case(&p_str))
+                    {
+                        existing.id.clone()
+                    } else {
+                        let track = scanner::standalone_track_from_path(&pb);
+                        let id = track.id.clone();
+                        self.state.tracks.push(track);
+                        id
+                    };
+                    rest_ids.push(id);
+                }
+                for id in rest_ids.into_iter().rev() {
+                    self.state.next_up_queue.insert(
+                        0,
+                        crate::state::NextUpItem {
+                            track_id: id,
+                            view_id: None,
+                        },
+                    );
+                }
             }
         }
 
@@ -2359,6 +2384,43 @@ impl App {
                 self.creating_playlist = false;
                 self.creating_playlist_name.clear();
                 self.creating_playlist_error = None;
+                Task::none()
+            }
+            Message::PlaylistPickFiles(playlist_id) => Task::perform(
+                async move {
+                    let picked = rfd::AsyncFileDialog::new()
+                        .add_filter("Audio", &["mp3", "flac", "wav", "m4a", "ogg"])
+                        .pick_files()
+                        .await
+                        .map(|handles| {
+                            handles
+                                .into_iter()
+                                .map(|h| h.path().to_path_buf())
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    let tracks = if picked.is_empty() {
+                        Vec::new()
+                    } else {
+                        scanner::scan_standalone_files_async(picked).await
+                    };
+                    (playlist_id, tracks)
+                },
+                |(pl_id, tracks)| Message::PlaylistFilesScanned(pl_id, tracks),
+            ),
+            Message::PlaylistFilesScanned(playlist_id, tracks) => {
+                if tracks.is_empty() {
+                    return Task::none();
+                }
+                let added = self
+                    .state
+                    .add_standalone_tracks_to_playlist(&playlist_id, tracks);
+                if added > 0 {
+                    storage::save_state_async(self.state.to_persisted());
+                    self.show_toast(self.texts.added_to_playlist(added), "success");
+                } else {
+                    self.show_toast(self.texts.playlist_no_new_files.to_string(), "info");
+                }
                 Task::none()
             }
             Message::SidebarScrolled(y) => {
@@ -5130,10 +5192,15 @@ impl App {
                         self.refresh_visuals();
                     }
                 }
-                // 6 秒删除歌单撤销条自动到期清理
+                // 6 秒删除歌单撤销条自动到期清理，并回收不再被引用的歌单独立曲目
                 if let Some(ref undo) = self.state.deleted_playlist_undo {
                     if now >= undo.expires_at {
                         self.state.deleted_playlist_undo = None;
+                        let before = self.state.tracks.len();
+                        self.state.prune_orphan_standalone_tracks();
+                        if self.state.tracks.len() != before {
+                            storage::save_state_async(self.state.to_persisted());
+                        }
                     }
                 }
                 // 3 秒「清空列表」二次确认自动超时恢复

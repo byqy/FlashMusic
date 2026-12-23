@@ -1601,6 +1601,16 @@ impl App {
             || self.plugin_modal.is_some()
     }
 
+    fn should_enable_ime(&self) -> bool {
+        compute_should_enable_ime(
+            self.recording_shortcut.is_some(),
+            self.has_active_text_input(),
+            self.font_picker_open,
+            self.color_picker_open,
+            self.show_settings && self.settings_tab == SettingsTab::Plugins,
+        )
+    }
+
     fn hovered_needs_marquee(&self) -> bool {
         if self.main_window.is_none() || self.show_settings {
             return false;
@@ -1779,6 +1789,7 @@ impl App {
                 | Message::Noop
         );
         let task = self.handle_message(message);
+        win::set_window_ime_active(self.should_enable_ime());
         if !skip_cache_refresh {
             self.rebuild_list_cache();
         }
@@ -5234,6 +5245,19 @@ fn reveal_import_active(reveal: bool, auto_play: bool) -> bool {
     reveal && auto_play
 }
 
+fn compute_should_enable_ime(
+    recording_shortcut: bool,
+    has_active_text_input: bool,
+    font_picker_open: bool,
+    color_picker_open: bool,
+    in_plugins_settings: bool,
+) -> bool {
+    if recording_shortcut {
+        return false;
+    }
+    has_active_text_input || font_picker_open || color_picker_open || in_plugins_settings
+}
+
 /// 安全释放所有输入框的键盘焦点（不会像 `focus_next` 那样在未聚焦时反向聚焦到搜索框）
 fn unfocus_all_inputs<T: Send + 'static>() -> Task<T> {
     struct UnfocusAll;
@@ -5335,5 +5359,20 @@ mod tests {
         assert!((App::scroll_offset_for_row(10, 500.0) - expected).abs() < 0.001);
         // 单调递增
         assert!(App::scroll_offset_for_row(11, 500.0) > App::scroll_offset_for_row(10, 500.0));
+    }
+
+    #[test]
+    fn ime_activation_matches_input_and_recording_states() {
+        // 常态浏览：关闭 IME，保证中文输入法下单字母快捷键可触发
+        assert!(!compute_should_enable_ime(
+            false, false, false, false, false
+        ));
+        // 聚焦输入框 / 字体选择 / 取色器 HEX / 插件配置页：启用 IME
+        assert!(compute_should_enable_ime(false, true, false, false, false));
+        assert!(compute_should_enable_ime(false, false, true, false, false));
+        assert!(compute_should_enable_ime(false, false, false, true, false));
+        assert!(compute_should_enable_ime(false, false, false, false, true));
+        // 快捷键录制态：强制禁用 IME，防止录入单字母时被输入法截获
+        assert!(!compute_should_enable_ime(true, true, true, true, true));
     }
 }

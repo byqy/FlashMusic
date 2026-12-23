@@ -183,6 +183,7 @@ mod ime_hook {
     const MAX_IME_RESULT_BYTES: i32 = 64 * 1024;
 
     static HOOKED_HWND: AtomicIsize = AtomicIsize::new(0);
+    static IME_ACTIVE: AtomicBool = AtomicBool::new(false);
     static IME_COMPOSING: AtomicBool = AtomicBool::new(false);
     static LAST_GCS_MS: AtomicU64 = AtomicU64::new(0);
     static LAST_IME_END_MS: AtomicU64 = AtomicU64::new(0);
@@ -278,9 +279,14 @@ mod ime_hook {
         }
         unsafe {
             let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
-            let _ = ImmAssociateContextEx(hwnd, HIMC::default(), IACE_DEFAULT);
             if is_main {
+                // 主窗默认解绑 IME 上下文，避免无输入框聚焦时单字母快捷键被中文输入法拦截；
+                // 输入框聚焦时由 set_active(true) 动态恢复。
+                let _ = ImmAssociateContextEx(hwnd, HIMC::default(), 0);
                 HOOKED_HWND.store(hwnd_raw, Ordering::SeqCst);
+                IME_ACTIVE.store(false, Ordering::SeqCst);
+            } else {
+                let _ = ImmAssociateContextEx(hwnd, HIMC::default(), IACE_DEFAULT);
             }
             let _ = SetWindowSubclass(
                 hwnd,
@@ -288,6 +294,28 @@ mod ime_hook {
                 IME_SUBCLASS_ID,
                 if is_main { 1 } else { 0 },
             );
+        }
+    }
+
+    pub fn set_active(enabled: bool) {
+        let prev = IME_ACTIVE.swap(enabled, Ordering::SeqCst);
+        if prev == enabled {
+            return;
+        }
+        let hwnd_raw = HOOKED_HWND.load(Ordering::SeqCst);
+        if hwnd_raw == 0 {
+            IME_ACTIVE.store(false, Ordering::SeqCst);
+            return;
+        }
+        unsafe {
+            let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+            if enabled {
+                let _ = ImmAssociateContextEx(hwnd, HIMC::default(), IACE_DEFAULT);
+                apply_ime_window_pos(hwnd);
+            } else {
+                IME_COMPOSING.store(false, Ordering::SeqCst);
+                let _ = ImmAssociateContextEx(hwnd, HIMC::default(), 0);
+            }
         }
     }
 
@@ -384,13 +412,13 @@ mod ime_hook {
                     }
                 }
             } else if msg == WM_NCDESTROY {
-                if is_main {
-                    let _ = HOOKED_HWND.compare_exchange(
-                        hwnd.0 as isize,
-                        0,
-                        Ordering::SeqCst,
-                        Ordering::SeqCst,
-                    );
+                if is_main
+                    && HOOKED_HWND
+                        .compare_exchange(hwnd.0 as isize, 0, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    IME_ACTIVE.store(false, Ordering::SeqCst);
+                    IME_COMPOSING.store(false, Ordering::SeqCst);
                 }
                 let _ = RemoveWindowSubclass(hwnd, Some(ime_subclass_proc), IME_SUBCLASS_ID);
             }
@@ -439,12 +467,20 @@ pub fn register_ime_sender(tx: tokio::sync::mpsc::UnboundedSender<String>) {
     let _ = tx;
 }
 
-/// 为主窗口恢复 Windows 默认输入法上下文并挂接 WM_IME_COMPOSITION / WM_NCHITTEST / WM_SETTINGCHANGE 子类化
+/// 为主窗口挂接 WM_IME_COMPOSITION / WM_NCHITTEST / WM_SETTINGCHANGE 子类化（默认解绑 IME）
 pub fn enable_window_ime(hwnd_raw: isize) {
     #[cfg(target_os = "windows")]
     ime_hook::install(hwnd_raw, true);
     #[cfg(not(target_os = "windows"))]
     let _ = hwnd_raw;
+}
+
+/// 按需动态启用/禁用主窗口 IME 上下文（无输入框聚焦或录制快捷键时解绑，让单字母快捷键穿透）
+pub fn set_window_ime_active(enabled: bool) {
+    #[cfg(target_os = "windows")]
+    ime_hook::set_active(enabled);
+    #[cfg(not(target_os = "windows"))]
+    let _ = enabled;
 }
 
 /// 为迷你小窗挂接 IME 上屏捕获（不启用主窗口标题栏 HTCAPTION 命中测试）

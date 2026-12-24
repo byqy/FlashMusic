@@ -28,16 +28,18 @@ A compact, polished native local music player for Windows. Built with pure Rust 
 
 ## Features
 
-- Local audio playback (`mp3 / flac / wav / m4a / ogg`, displayed by filename rather than tags)
-- Playlists & favorites management (drag-to-reorder)
-- Song search (supports Pinyin and initials matching)
+- Local audio playback (`mp3 / flac / wav / m4a / ogg` with Windows Media Foundation fallback decoding, displayed by filename rather than tags; double-clicking external files plays without adding them to All Songs)
+- Playlists & favorites management (drag-to-reorder playlists and tracks; playlists can import standalone local audio files isolated from All Songs)
+- Multi-track "Play Next" queue (LIFO order with a popover queue manager in the bottom control bar)
+- Song search (supports Pinyin and initials matching, with seamless integration for online search plugins)
 - Locate currently playing track
 - In-app lyrics & transparent desktop lyrics
 - 10-band equalizer (built-in & custom presets)
-- System tray mini player & taskbar thumbnail controls
-- Touchscreen gesture support
-- Light / dark / custom accent themes, system font picker, Chinese / English / Russian UI, and default player registration
-- Low-coupling plugin system (`.fmplugin` package import, declarative theme overrides, and cross-language subprocess extensions)
+- In-app & system-wide global hotkeys, Windows media keys / SMTC integration, and customizable shortcuts in Settings
+- System tray (hover to show mini player, left-click to open main window) & taskbar thumbnail controls
+- Touchscreen gestures and edge/corner window resizing
+- Light / dark / custom accent themes, system font picker, UI font scaling, Chinese / English / Russian UI, default player registration, and in-app auto-updates
+- Low-coupling plugin system (official preset plugin catalog with one-click install/update, `.fmplugin` import, declarative theme overrides, and cross-language subprocess extensions)
 
 ## Plugin System
 
@@ -45,8 +47,8 @@ FlashMusic provides an open, **host-agnostic plugin system** with zero hardcoded
 
 - **Two plugin types**:
   - **Declarative plugins (zero code, zero subprocess)**: override UI colors and window background images directly via `appearance` in `plugin.json`.
-  - **Cross-language executable plugins**: written in any language (Rust, Go, Python, Node.js, etc.), launched on demand as short-lived subprocesses communicating over `stdin` JSON → `stdout` NDJSON with explicit permissions and timeout protection.
-- **Install & manage**: **Double-click any `.fmplugin` package** to install or upgrade directly, or manage plugins in **Settings → Plugins** (import `.fmplugin`, toggle enable/disable, edit settings, or one-click uninstall). Plugins live in `%APPDATA%\xyz.byqy.flashmusic\plugins\`.
+  - **Cross-language executable plugins**: written in any language (Rust, Go, Python, Node.js, etc.), launched on demand as short-lived subprocesses communicating over `stdin` JSON → `stdout` NDJSON with explicit permissions and timeout protection. When an online search plugin is enabled, the main search bar seamlessly integrates online search, in-app preview, and cache-to-library playback.
+- **Install & manage**: Install or check updates with one click from the official preset catalog in **Settings → Plugins** (includes `fmp-lrc`), **double-click any `.fmplugin` package** to install or upgrade directly, or manually import `.fmplugin`, toggle enable/disable, edit settings, and uninstall. Plugins live in `%APPDATA%\xyz.byqy.flashmusic\plugins\`.
 - **Developer docs & examples**:
   - External contract & AI coding guide: [Plugin Developer Guide](docs/PLUGIN_DEV_GUIDE.md)
   - Architecture & protocol spec: [Plugin Architecture](docs/PLUGIN_ARCHITECTURE.md)
@@ -54,9 +56,9 @@ FlashMusic provides an open, **host-agnostic plugin system** with zero hardcoded
 
 ## Installation
 
-Download the latest NSIS installer `FlashMusic_x.x.x_x64-setup.exe` (~3.1 MB, Windows 10 1809+ / Windows 11 x64, zero runtime dependencies) from Releases and double-click to install per-user without admin privileges.
+Download the latest NSIS installer `FlashMusic_x.x.x_x64-setup.exe` (~2.4 MB, Windows 10 1809+ / Windows 11 x64, zero runtime dependencies) from Releases and double-click to install per-user without admin privileges.
 
-To upgrade, simply install over the existing version without losing data. During uninstallation, checking "Delete application data" will remove playlists, playback progress, and all settings.
+FlashMusic includes automatic update checks and one-click in-app upgrades. To upgrade manually, install over the existing version without losing data. During uninstallation, checking "Delete application data" will remove all data and cache under `%APPDATA%\xyz.byqy.flashmusic\` and `%LOCALAPPDATA%\xyz.byqy.flashmusic\`.
 
 ## Development Requirements
 
@@ -75,10 +77,11 @@ cargo build --release               # Build release binary
 
 ## Data Storage
 
-Application state is stored at `%APPDATA%\xyz.byqy.flashmusic\state.json`, including library tracks, playlists, favorites, watched folders, playback progress, volume, play mode, equalizer, and language settings. Writes use temporary files with atomic replacement and automatic backups.
+Application state is stored at `%APPDATA%\xyz.byqy.flashmusic\state.json`, including library tracks, playlists, favorites, watched folders, playback progress, volume, play mode, equalizer, language, shortcuts, UI font scaling, window size/maximized state, and plugin settings. Online preview/cache files are stored under `%LOCALAPPDATA%\xyz.byqy.flashmusic\`. Writes use temporary files with atomic replacement and automatic backups.
 
 ## Documentation
 
+- `CHANGELOG.md` — Release changelog
 - `AGENTS.md` — Engineering rules and development guidelines
 - `REFACTOR_PLAN.md` — Native Rust architecture and roadmap
 - `docs/DESIGN.md` — Feature and UI/UX design specification

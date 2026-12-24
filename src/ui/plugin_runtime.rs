@@ -339,11 +339,23 @@ pub(super) fn bg_cache_key(
     )
 }
 
-/// 离屏 320×180 合成 Mesh 多光斑 RGBA 纹理（高斯衰减，零每帧开销）
-pub(super) fn render_mesh_texture(base: Color, blobs: &[MeshBlob]) -> iced_image::Handle {
-    const W: u32 = 320;
-    const H: u32 = 180;
-    let mut pixels = vec![0u8; (W as usize) * (H as usize) * 4];
+/// 按当前窗口尺寸推导离屏背景纹理分辨率：尽量接近 1:1，避免 tiny-skia 每帧大倍率放大整窗图像
+fn bg_texture_size(window: iced::Size) -> (u32, u32) {
+    let w = window.width.max(320.0);
+    let h = window.height.max(180.0);
+    let scale = (960.0 / w.max(h)).clamp(0.35, 1.0);
+    ((w * scale).round() as u32, (h * scale).round() as u32)
+}
+
+/// 按指定分辨率合成 Mesh 多光斑 RGBA 纹理（高斯衰减）
+fn render_mesh_texture_sized(
+    base: Color,
+    blobs: &[MeshBlob],
+    w: u32,
+    h: u32,
+) -> iced_image::Handle {
+    let (width, height) = (w.max(16), h.max(16));
+    let mut pixels = vec![0u8; (width as usize) * (height as usize) * 4];
     let base_rgb = [base.r, base.g, base.b];
     let parsed: Vec<(f32, f32, f32, [f32; 3], f32)> = blobs
         .iter()
@@ -375,10 +387,10 @@ pub(super) fn render_mesh_texture(base: Color, blobs: &[MeshBlob]) -> iced_image
         })
         .collect();
 
-    for py in 0..H {
-        let ny = (py as f32 + 0.5) / H as f32;
-        for px in 0..W {
-            let nx = (px as f32 + 0.5) / W as f32;
+    for py in 0..height {
+        let ny = (py as f32 + 0.5) / height as f32;
+        for px in 0..width {
+            let nx = (px as f32 + 0.5) / width as f32;
             let mut rgb = base_rgb;
             for &(bx, by, radius, col, alpha) in &parsed {
                 let dx = (nx - bx) / radius;
@@ -388,14 +400,14 @@ pub(super) fn render_mesh_texture(base: Color, blobs: &[MeshBlob]) -> iced_image
                     rgb[c] = rgb[c] * (1.0 - weight) + col[c] * weight;
                 }
             }
-            let idx = ((py as usize * W as usize) + px as usize) * 4;
+            let idx = ((py as usize * width as usize) + px as usize) * 4;
             pixels[idx] = (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8;
             pixels[idx + 1] = (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8;
             pixels[idx + 2] = (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8;
             pixels[idx + 3] = 255;
         }
     }
-    iced_image::Handle::from_rgba(W, H, pixels)
+    iced_image::Handle::from_rgba(width, height, pixels)
 }
 
 /// 后台解码并预处理背景图片（长边下采样 <= 1280px + 高斯模糊 + 亮度/饱和度 + 叠色）
@@ -442,9 +454,9 @@ pub(super) fn process_bg_image(
     ))
 }
 
-/// Mesh 纹理缓存键（含全部光斑参数，确保不同主题不复用同一纹理）
-fn mesh_cache_key(base_color: Option<&str>, blobs: &[MeshBlob]) -> String {
-    let mut key = format!("mesh|{}", base_color.unwrap_or(""));
+/// Mesh 纹理缓存键（含全部光斑参数与纹理尺寸，确保不同主题/窗口不复用同一纹理）
+fn mesh_cache_key(base_color: Option<&str>, blobs: &[MeshBlob], (w, h): (u32, u32)) -> String {
+    let mut key = format!("mesh|{w}x{h}|{}", base_color.unwrap_or(""));
     for b in blobs.iter().take(5) {
         key.push_str(&format!(
             "|{:.3},{:.3},{:.3},{}",
@@ -455,23 +467,24 @@ fn mesh_cache_key(base_color: Option<&str>, blobs: &[MeshBlob]) -> String {
 }
 
 /// 径向渐变纹理缓存键
-fn radial_cache_key(stops: &[(f32, Color)], cx: f32, cy: f32) -> String {
-    let mut key = format!("radial|{cx:.3}|{cy:.3}");
+fn radial_cache_key(stops: &[(f32, Color)], cx: f32, cy: f32, (w, h): (u32, u32)) -> String {
+    let mut key = format!("radial|{w}x{h}|{cx:.3}|{cy:.3}");
     for (offset, color) in stops {
         key.push_str(&format!("|{offset:.3}:{color:?}"));
     }
     key
 }
 
-/// 离屏 320×180 合成径向多色标渐变纹理（iced canvas 无 Radial 原语，零每帧开销）
-pub(super) fn render_radial_texture(
+/// 按指定分辨率合成径向多色标渐变纹理（iced canvas 无 Radial 原语）
+fn render_radial_texture_sized(
     stops: &[(f32, Color)],
     cx: f32,
     cy: f32,
+    w: u32,
+    h: u32,
 ) -> iced_image::Handle {
-    const W: u32 = 320;
-    const H: u32 = 180;
-    let mut pixels = vec![0u8; (W as usize) * (H as usize) * 4];
+    let (width, height) = (w.max(16), h.max(16));
+    let mut pixels = vec![0u8; (width as usize) * (height as usize) * 4];
     let sample = |t: f32| -> Color {
         if stops.is_empty() {
             return Color::TRANSPARENT;
@@ -498,22 +511,22 @@ pub(super) fn render_radial_texture(
         }
         stops[stops.len() - 1].1
     };
-    for py in 0..H {
-        let ny = (py as f32 + 0.5) / H as f32;
-        for px in 0..W {
-            let nx = (px as f32 + 0.5) / W as f32;
+    for py in 0..height {
+        let ny = (py as f32 + 0.5) / height as f32;
+        for px in 0..width {
+            let nx = (px as f32 + 0.5) / width as f32;
             let dx = nx - cx;
             let dy = ny - cy;
             let d = (dx * dx + dy * dy).sqrt() / 2.0_f32.sqrt();
             let c = sample(d.clamp(0.0, 1.0));
-            let idx = ((py as usize * W as usize) + px as usize) * 4;
+            let idx = ((py as usize * width as usize) + px as usize) * 4;
             pixels[idx] = (c.r.clamp(0.0, 1.0) * 255.0).round() as u8;
             pixels[idx + 1] = (c.g.clamp(0.0, 1.0) * 255.0).round() as u8;
             pixels[idx + 2] = (c.b.clamp(0.0, 1.0) * 255.0).round() as u8;
             pixels[idx + 3] = (c.a.clamp(0.0, 1.0) * 255.0).round() as u8;
         }
     }
-    iced_image::Handle::from_rgba(W, H, pixels)
+    iced_image::Handle::from_rgba(width, height, pixels)
 }
 
 /// 整窗多色标线性渐变背景绘制器
@@ -741,6 +754,7 @@ impl App {
                 .map(|(r, g, b, a)| Color::from_rgba8(r, g, b, a))
                 .unwrap_or(fallback)
         };
+        let tex_size = bg_texture_size(self.window_size);
         let mut tasks = Vec::new();
         for bg in layer.patch.effective_background_layers().iter().take(3) {
             match bg {
@@ -770,8 +784,8 @@ impl App {
                         let x = cx.filter(|v| v.is_finite()).unwrap_or(0.5).clamp(0.0, 1.0);
                         let y = cy.filter(|v| v.is_finite()).unwrap_or(0.5).clamp(0.0, 1.0);
                         self.active_bg_textures.insert(
-                            radial_cache_key(&resolved, x, y),
-                            render_radial_texture(&resolved, x, y),
+                            radial_cache_key(&resolved, x, y, tex_size),
+                            render_radial_texture_sized(&resolved, x, y, tex_size.0, tex_size.1),
                         );
                     }
                 }
@@ -779,8 +793,8 @@ impl App {
                 AppearanceBackground::Mesh { base_color, blobs } => {
                     let base = base_color.as_deref().map(to_color).unwrap_or(fallback);
                     self.active_bg_textures.insert(
-                        mesh_cache_key(base_color.as_deref(), blobs),
-                        render_mesh_texture(base, blobs),
+                        mesh_cache_key(base_color.as_deref(), blobs, tex_size),
+                        render_mesh_texture_sized(base, blobs, tex_size.0, tex_size.1),
                     );
                 }
                 AppearanceBackground::Image {
@@ -845,6 +859,7 @@ impl App {
                 .map(|(r, g, b, a)| Color::from_rgba8(r, g, b, a))
                 .unwrap_or(fallback)
         };
+        let tex_size = bg_texture_size(self.window_size);
         let mut elements: Vec<Element<'_, Message>> = Vec::new();
         for bg in layer.patch.effective_background_layers().iter().take(3) {
             let el: Option<Element<'_, Message>> = match bg {
@@ -888,7 +903,7 @@ impl App {
                         let x = cx.filter(|v| v.is_finite()).unwrap_or(0.5).clamp(0.0, 1.0);
                         let y = cy.filter(|v| v.is_finite()).unwrap_or(0.5).clamp(0.0, 1.0);
                         self.active_bg_textures
-                            .get(&radial_cache_key(&resolved, x, y))
+                            .get(&radial_cache_key(&resolved, x, y, tex_size))
                             .map(|h| {
                                 iced_image::Image::new(h.clone())
                                     .width(Length::Fill)
@@ -910,7 +925,7 @@ impl App {
                 }
                 AppearanceBackground::Mesh { base_color, blobs } => self
                     .active_bg_textures
-                    .get(&mesh_cache_key(base_color.as_deref(), blobs))
+                    .get(&mesh_cache_key(base_color.as_deref(), blobs, tex_size))
                     .map(|h| {
                         iced_image::Image::new(h.clone())
                             .width(Length::Fill)
@@ -2425,6 +2440,14 @@ mod tests {
     }
 
     #[test]
+    fn bg_texture_size_scales_with_window_and_caps_long_edge() {
+        assert_eq!(bg_texture_size(iced::Size::new(800.0, 600.0)), (800, 600));
+        assert_eq!(bg_texture_size(iced::Size::new(1280.0, 800.0)), (960, 600));
+        assert_eq!(bg_texture_size(iced::Size::new(1920.0, 1080.0)), (960, 540));
+        assert_eq!(bg_texture_size(iced::Size::new(100.0, 100.0)), (320, 180));
+    }
+
+    #[test]
     fn render_mesh_texture_outputs_320x180_opaque_pixels_and_handles_invalid_blobs() {
         let blobs = vec![
             MeshBlob {
@@ -2440,7 +2463,7 @@ mod tests {
                 color: "#22d3ee80".into(),
             },
         ];
-        let handle = render_mesh_texture(Color::from_rgba8(16, 16, 24, 1.0), &blobs);
+        let handle = render_mesh_texture_sized(Color::from_rgba8(16, 16, 24, 1.0), &blobs, 320, 180);
         let iced_image::Handle::Rgba {
             width,
             height,
@@ -2458,7 +2481,7 @@ mod tests {
             .chunks_exact(4)
             .any(|px| { px[0] != 16 || px[1] != 16 || px[2] != 24 }));
         // 极端非法输入亦不得 panic 或越界
-        let empty = render_mesh_texture(Color::BLACK, &[]);
+        let empty = render_mesh_texture_sized(Color::BLACK, &[], 320, 180);
         assert!(matches!(empty, iced_image::Handle::Rgba { .. }));
     }
 

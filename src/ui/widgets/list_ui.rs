@@ -12,7 +12,7 @@ use iced::{
     Alignment, Background, Border, Element, Length, Padding, Point, Rectangle, Shadow, Size, Theme,
 };
 
-use crate::ui::theme::{auto_hide_scrollable_style, SidebarActiveStyle, UiPalette};
+use crate::ui::theme::{auto_hide_scrollable_style, UiPalette};
 
 /// 通用列表/侧栏导航项按钮（强制垂直居中、统一选中/悬停配色与圆角）
 pub fn nav_item_button<'a, M: Clone + 'a>(
@@ -63,7 +63,7 @@ pub fn nav_item_button<'a, M: Clone + 'a>(
         .on_press(on_press)
 }
 
-/// 歌单侧栏导航项按钮（接入主题侧栏选中态、条目圆角与高度；默认严格对齐原生基线）
+/// 歌单侧栏导航项按钮（与用户歌单选中态保持完全一致：柔和强调色底 + 强调色文字 + 条目圆角）
 pub fn sidebar_nav_item_button<'a, M: Clone + 'a>(
     palette: UiPalette,
     content: impl Into<Element<'a, M>>,
@@ -87,48 +87,23 @@ pub fn sidebar_nav_item_button<'a, M: Clone + 'a>(
         })
         .style(move |_theme: &Theme, status: button::Status| {
             let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            let active_style = t.sidebar_active_style;
-            let bg = if active {
-                match active_style {
-                    SidebarActiveStyle::Pill => Some(Background::Color(palette.accent)),
-                    SidebarActiveStyle::LeftBar | SidebarActiveStyle::Tint => {
-                        Some(Background::Color(palette.accent_soft))
-                    }
-                }
-            } else if hovered {
-                Some(Background::Color(palette.hover))
-            } else {
-                None
-            };
-            let text_color = if active {
-                match active_style {
-                    SidebarActiveStyle::Pill => iced::Color::WHITE,
-                    _ => palette.accent,
-                }
-            } else {
-                palette.text_secondary
-            };
-            let radius = if active && active_style == SidebarActiveStyle::Pill {
-                t.sidebar_item_radius.max(15.0)
-            } else {
-                t.sidebar_item_radius
-            };
-            let border = if active && active_style == SidebarActiveStyle::LeftBar {
-                Border {
-                    radius: radius.into(),
-                    width: 1.0,
-                    color: palette.accent,
-                }
-            } else {
-                Border {
-                    radius: radius.into(),
-                    ..Default::default()
-                }
-            };
             button::Style {
-                background: bg,
-                text_color,
-                border,
+                background: if active {
+                    Some(Background::Color(palette.accent_soft))
+                } else if hovered {
+                    Some(Background::Color(palette.hover))
+                } else {
+                    None
+                },
+                text_color: if active {
+                    palette.accent
+                } else {
+                    palette.text_secondary
+                },
+                border: Border {
+                    radius: t.sidebar_item_radius.into(),
+                    ..Default::default()
+                },
                 shadow: Shadow::default(),
             }
         })

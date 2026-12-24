@@ -19,7 +19,7 @@ use crate::ui::views::player_controls;
 use crate::ui::views::playlist_sidebar;
 use crate::ui::views::plugin_modal;
 use crate::ui::views::settings_view;
-use crate::ui::views::song_list::{self, ROW_HEIGHT};
+use crate::ui::views::song_list;
 use crate::ui::views::title_bar;
 use crate::ui::widgets::sidebar_handle;
 use crate::ui::{App, Message};
@@ -265,7 +265,8 @@ impl App {
                     };
                     // 250px 侧栏扣除右侧 16px 把手槽与 1px 分隔线
                     let x = (250.0 - 16.0 - 1.0 - bar_w).max(8.0);
-                    let row_top = 36.0 + 6.0 + (row_idx as f32 * ROW_HEIGHT) - self.song_scroll_y;
+                    let row_top = 36.0 + 6.0 + (row_idx as f32 * p.tokens.song_row_height)
+                        - self.song_scroll_y;
                     let y = row_top.clamp(8.0, (self.window_size.height - bar_h - 8.0).max(8.0));
                     let cb = self.song_list_callbacks();
                     root_layers.push(song_list::view_compact_float_actions(

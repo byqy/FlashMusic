@@ -22,6 +22,8 @@ pub struct DesktopLyricsSnapshot {
     pub is_dark: bool,
     pub brand_from_rgb: (u8, u8, u8),
     pub brand_to_rgb: (u8, u8, u8),
+    /// 主题声明的未唱歌词 RGB 覆写（跟随主题时生效，严禁描边或阴影）
+    pub unplayed_rgb: Option<(u8, u8, u8)>,
 }
 
 /// 桌面歌词窗口发回主应用的事件
@@ -510,7 +512,7 @@ mod imp {
                     b: bb as f32 / 255.0,
                     a: 1.0,
                 };
-                let pending_col = if self.snapshot.is_dark {
+                let mut pending_col = if self.snapshot.is_dark {
                     D2D1_COLOR_F {
                         r: 1.0,
                         g: 1.0,
@@ -525,6 +527,11 @@ mod imp {
                         a: 0.72,
                     }
                 };
+                if let Some((ur, ug, ub)) = self.snapshot.unplayed_rgb {
+                    pending_col.r = ur as f32 / 255.0;
+                    pending_col.g = ug as f32 / 255.0;
+                    pending_col.b = ub as f32 / 255.0;
+                }
                 let idle_col = if self.snapshot.is_dark {
                     D2D1_COLOR_F {
                         r: 1.0,
@@ -1399,6 +1406,7 @@ mod imp {
                     is_dark: true,
                     brand_from_rgb: (99, 102, 241),
                     brand_to_rgb: (139, 92, 246),
+                    unplayed_rgb: None,
                 },
                 snap_received_at: Instant::now(),
                 sweep_timer_active: false,

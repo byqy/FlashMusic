@@ -17,14 +17,14 @@ use crate::models::{Playlist, Track};
 use crate::services::plugins::ListItemSchema;
 use crate::ui::icons::{icon_svg, IconKind};
 use crate::ui::plugin_runtime::{OnlineSearchPhase, OnlineSearchRuntime};
-use crate::ui::theme::{hex_to_color, scale_alpha, with_alpha, UiPalette};
+use crate::ui::theme::{hex_to_color, scale_alpha, with_alpha, SongActiveStyle, UiPalette};
 use crate::ui::widgets::{
     app_tooltip, auto_hide_scroll, inline_confirm, marquee_text, marquee_text_styled,
     nav_item_button, playing_bars, touch_scroll,
 };
 use crate::utils::playback::{format_time, is_playback_source_view};
 
-/// 歌曲列表标准行高（像素）
+/// 歌曲列表标准行高（像素，原生基线默认值；实际行高由 `UiPalette.tokens.song_row_height` 动态提供）
 pub const ROW_HEIGHT: f32 = 34.0;
 
 pub fn song_list_scroll_id() -> scrollable::Id {
@@ -49,19 +49,29 @@ pub struct VirtualSlice {
 }
 
 /// 计算视口可见区间（上下各留 6 行缓冲，且自动按列表总高夹紧 scroll_y 防止切换短歌单时出现空白）
-pub fn compute_virtual_slice(total: usize, scroll_y: f32, viewport_h: f32) -> VirtualSlice {
+pub fn compute_virtual_slice(
+    total: usize,
+    scroll_y: f32,
+    viewport_h: f32,
+    row_height: f32,
+) -> VirtualSlice {
     let vp_h = viewport_h.max(200.0);
-    let max_scroll = (total as f32 * ROW_HEIGHT - vp_h).max(0.0);
+    let rh = if row_height.is_finite() {
+        row_height.max(20.0)
+    } else {
+        ROW_HEIGHT
+    };
+    let max_scroll = (total as f32 * rh - vp_h).max(0.0);
     let clamped_y = scroll_y.clamp(0.0, max_scroll);
-    let first = (clamped_y / ROW_HEIGHT).floor() as usize;
+    let first = (clamped_y / rh).floor() as usize;
     let start = first.saturating_sub(6).min(total);
-    let count = (vp_h / ROW_HEIGHT).ceil() as usize + 12;
+    let count = (vp_h / rh).ceil() as usize + 12;
     let end = (start + count).min(total);
     VirtualSlice {
         start,
         end,
-        top_spacer: start as f32 * ROW_HEIGHT,
-        bottom_spacer: (total.saturating_sub(end)) as f32 * ROW_HEIGHT,
+        top_spacer: start as f32 * rh,
+        bottom_spacer: (total.saturating_sub(end)) as f32 * rh,
     }
 }
 
@@ -237,6 +247,7 @@ pub fn view<'a, 'b, M: Clone + 'a>(
         props.filtered_tracks.len(),
         props.scroll_y,
         props.viewport_h,
+        props.palette.tokens.song_row_height,
     );
 
     let mut rows = column![].spacing(0).width(Length::Fill);
@@ -544,25 +555,49 @@ fn song_row<'a, 'b, M: Clone + 'a>(
         }
     }
 
+    let active_style = p.tokens.song_active_style;
     let row_bg = if is_current_here {
-        Some(Background::Color(scale_alpha(p.accent_soft, alpha)))
+        let bg = match active_style {
+            SongActiveStyle::Tint | SongActiveStyle::LeftBar => p.active_row_bg,
+            SongActiveStyle::Pill | SongActiveStyle::Border => p.active_row_bg,
+        };
+        Some(Background::Color(scale_alpha(bg, alpha)))
     } else if is_hovered {
         Some(Background::Color(scale_alpha(p.hover, alpha)))
+    } else if let Some(zebra) = p.tokens.zebra_stripe {
+        if row_idx % 2 == 1 {
+            Some(Background::Color(zebra))
+        } else {
+            None
+        }
     } else {
         None
+    };
+    let row_radius = match active_style {
+        SongActiveStyle::Pill if is_current_here => 999.0,
+        _ => p.tokens.radius_md,
+    };
+    let row_border = if is_current_here && active_style == SongActiveStyle::Border {
+        Border {
+            radius: row_radius.into(),
+            width: p.tokens.border_width,
+            color: p.accent,
+        }
+    } else {
+        Border {
+            radius: row_radius.into(),
+            ..Default::default()
+        }
     };
 
     let h_pad = if props.compact { 8.0 } else { 16.0 };
     let row_box = container(content_row)
         .width(Length::Fill)
-        .height(ROW_HEIGHT)
+        .height(p.tokens.song_row_height)
         .padding([0.0, h_pad])
         .style(move |_theme: &Theme| container::Style {
             background: row_bg,
-            border: Border {
-                radius: 6.0.into(),
-                ..Default::default()
-            },
+            border: row_border,
             ..Default::default()
         });
 
@@ -593,11 +628,32 @@ fn song_row<'a, 'b, M: Clone + 'a>(
     } else {
         row_box.into()
     };
-
-    mouse_area(wrapped)
+    let el: Element<'a, M> = mouse_area(wrapped)
         .on_enter((cb.on_row_enter)(track.id.clone(), row_idx))
         .on_exit((cb.on_row_exit)(track.id.clone()))
-        .into()
+        .into();
+    if is_current_here && active_style == SongActiveStyle::LeftBar {
+        let bar = container(Space::new(3.0, p.tokens.song_row_height))
+            .width(3.0)
+            .height(p.tokens.song_row_height)
+            .style(move |_theme: &Theme| container::Style {
+                background: Some(Background::Color(p.active_row_text)),
+                border: Border {
+                    radius: 1.5.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        return stack![
+            el,
+            container(bar)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Start)
+        ]
+        .into();
+    }
+    el
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1186,7 +1242,7 @@ fn online_status_row<'a, M: Clone + 'a>(
     }
     container(content)
         .width(Length::Fill)
-        .height(ROW_HEIGHT)
+        .height(p.tokens.song_row_height)
         .padding([0.0, 16.0])
         .align_y(Alignment::Center)
         .into()
@@ -1287,7 +1343,7 @@ fn online_row<'a, 'b, M: Clone + 'a>(
     let h_pad = if compact { 8.0 } else { 16.0 };
     let row_box = container(content)
         .width(Length::Fill)
-        .height(ROW_HEIGHT)
+        .height(p.tokens.song_row_height)
         .padding([0.0, h_pad])
         .style(move |_theme: &Theme| container::Style {
             background: if is_hovered {
@@ -1414,7 +1470,7 @@ fn renaming_track_row<'a, M: Clone + 'a>(
         col = col.push(text(err).size(crate::ui::theme::fs(10.0)).color(p.danger));
         52.0
     } else {
-        ROW_HEIGHT
+        p.tokens.song_row_height
     };
 
     let h_pad = if compact { 8.0 } else { 16.0 };
@@ -1578,18 +1634,36 @@ mod tests {
 
     #[test]
     fn virtual_slice_handles_ten_thousand_tracks_with_bounded_window() {
-        let slice = compute_virtual_slice(10_000, 3400.0, 600.0);
+        let slice = compute_virtual_slice(10_000, 3400.0, 600.0, ROW_HEIGHT);
         assert_eq!(slice.start, 94);
         assert!(slice.end - slice.start <= 36);
         assert!((slice.top_spacer - 94.0 * ROW_HEIGHT).abs() < 0.01);
         assert!((slice.bottom_spacer - (10_000 - slice.end) as f32 * ROW_HEIGHT).abs() < 0.01);
 
         // 从大列表深处切到短歌单（总高小于视口）时，应自动夹紧回顶部，绝不出现空白
-        let short = compute_virtual_slice(7, 3400.0, 600.0);
+        let short = compute_virtual_slice(7, 3400.0, 600.0, ROW_HEIGHT);
         assert_eq!(short.start, 0);
         assert_eq!(short.end, 7);
         assert_eq!(short.top_spacer, 0.0);
         assert_eq!(short.bottom_spacer, 0.0);
+    }
+
+    #[test]
+    fn virtual_slice_is_exact_for_compact_normal_comfortable_row_heights() {
+        for rh in [30.0_f32, 34.0, 40.0] {
+            let slice = compute_virtual_slice(10_000, 3400.0, 600.0, rh);
+            let first = ((3400.0 / rh).floor() as usize).saturating_sub(6);
+            let expected_end = (first + (600.0 / rh).ceil() as usize + 12).min(10_000);
+            assert_eq!(slice.start, first);
+            assert_eq!(slice.end, expected_end);
+            assert!((slice.top_spacer - slice.start as f32 * rh).abs() < 0.01);
+            assert!((slice.bottom_spacer - (10_000 - slice.end) as f32 * rh).abs() < 0.01);
+            assert!(slice.top_spacer <= 3400.0 + rh);
+            assert!(
+                slice.top_spacer + slice.bottom_spacer + (slice.end - slice.start) as f32 * rh
+                    <= 10_000.0 * rh + 0.01
+            );
+        }
     }
 
     #[test]

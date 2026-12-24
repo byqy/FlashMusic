@@ -38,7 +38,6 @@ use crate::services::updater::{self, DownloadEvent, UpdateCheckOutcome};
 use crate::state::{PlayerState, SideContent};
 use crate::storage;
 use crate::ui::theme::UiPalette;
-use crate::ui::views::lyrics_panel::LYRIC_LINE_HEIGHT;
 use crate::ui::views::playlist_sidebar::{create_playlist_input_id, rename_playlist_input_id};
 use crate::ui::views::plugin_modal::{plugin_modal_input_id, MountedSlotItem};
 use crate::ui::views::settings_view::{
@@ -46,7 +45,7 @@ use crate::ui::views::settings_view::{
     ThemeGalleryFilter,
 };
 use crate::ui::views::song_list::{
-    menu_create_playlist_input_id, rename_track_input_id, song_list_scroll_id, ROW_HEIGHT,
+    menu_create_playlist_input_id, rename_track_input_id, song_list_scroll_id,
 };
 use crate::ui::views::title_bar::{search_input_id, search_target_widths};
 use crate::utils::equalizer::{is_preset_name_taken, MAX_CUSTOM_PRESETS};
@@ -382,6 +381,8 @@ pub enum Message {
     ThemeGalleryThumbsLoaded(u64, HashMap<String, iced_image::Handle>),
     /// 富背景图片预处理完成（代际号 + 缓存键，过期结果直接丢弃）
     AppearanceBgReady(u64, String, Option<iced_image::Handle>),
+    /// 主题捆绑字体异步加载完成（代际号 + 字体路径 + 字体族名，过期结果直接丢弃）
+    ThemeFontLoaded(u64, PathBuf, String),
     /// 主题选择页：选中并激活指定插件的指定主题
     SettingsSelectPluginTheme(String, String),
     /// 插件卡片或主题选择页：恢复原生默认主题
@@ -627,6 +628,10 @@ pub struct App {
     pub bg_load_gen: u64,
     /// 待合并到 `App::update` 返回值的富背景异步预处理任务
     pub pending_bg_task: Option<Task<Message>>,
+    /// 主题字体加载代际号（防并发切主题乱序覆写）
+    pub theme_font_gen: u64,
+    /// 已成功加载过的主题捆绑字体路径（避免重复解码注册）
+    pub loaded_theme_fonts: HashSet<PathBuf>,
     pub cached_titlebar_slots: Vec<MountedSlotItem>,
     pub cached_sidebar_slots: Vec<MountedSlotItem>,
     pub cached_track_slots: Vec<MountedSlotItem>,
@@ -926,6 +931,8 @@ impl App {
             active_bg_textures: HashMap::new(),
             bg_load_gen: 0,
             pending_bg_task: None,
+            theme_font_gen: 0,
+            loaded_theme_fonts: HashSet::new(),
             cached_titlebar_slots: Vec::new(),
             cached_sidebar_slots: Vec::new(),
             cached_track_slots: Vec::new(),
@@ -1316,8 +1323,32 @@ impl App {
             (0, "", "", 0.0, 5000)
         };
 
-        let cf = self.palette.brand_from;
-        let c = self.palette.brand_to;
+        let follow_theme = self.active_appearance().is_some_and(|l| {
+            l.patch
+                .components
+                .desktop_lyrics
+                .follow_theme
+                .unwrap_or(false)
+        });
+        let cf = if follow_theme {
+            self.palette
+                .lyric_played_from
+                .unwrap_or(self.palette.brand_from)
+        } else {
+            self.palette.brand_from
+        };
+        let c = if follow_theme {
+            self.palette
+                .lyric_played_to
+                .unwrap_or(self.palette.brand_to)
+        } else {
+            self.palette.brand_to
+        };
+        let unplayed_rgb = if follow_theme {
+            self.palette.desktop_unplayed_rgb
+        } else {
+            None
+        };
         let is_playing_now = self.state.is_playing && !self.seeking;
         let font_family = crate::ui::theme::active_font_name();
         let font_size = self.state.desktop_lyrics_font_size;
@@ -1347,7 +1378,8 @@ impl App {
                 && prev.font_family == font_family
                 && prev.is_dark == is_dark
                 && prev.brand_from_rgb == brand_from_rgb
-                && prev.brand_to_rgb == brand_to_rgb;
+                && prev.brand_to_rgb == brand_to_rgb
+                && prev.unplayed_rgb == unplayed_rgb;
             if core_same && (is_playing_now || prev.fill_progress == fill_progress) {
                 return;
             }
@@ -1368,6 +1400,7 @@ impl App {
             is_dark,
             brand_from_rgb,
             brand_to_rgb,
+            unplayed_rgb,
         };
         self.desktop_lyrics.update_snapshot(snap.clone());
         self.last_desktop_lyrics_snapshot = Some(snap);
@@ -1662,9 +1695,14 @@ impl App {
         }
     }
 
+    /// 当前生效的歌曲行高（由主题令牌动态提供，默认 34px）
+    fn song_row_height(&self) -> f32 {
+        self.palette.tokens.song_row_height
+    }
+
     /// 计算歌曲列表中指定行的居中滚动偏移（定位当前曲与插件导入定位共用）
-    fn scroll_offset_for_row(row_idx: usize, viewport_h: f32) -> f32 {
-        (row_idx as f32 * ROW_HEIGHT - viewport_h * 0.5 + ROW_HEIGHT * 0.5).max(0.0)
+    fn scroll_offset_for_row(row_idx: usize, viewport_h: f32, row_height: f32) -> f32 {
+        (row_idx as f32 * row_height - viewport_h * 0.5 + row_height * 0.5).max(0.0)
     }
 
     /// 在已重建的列表缓存中按曲目 ID 定位并滚动居中
@@ -1680,7 +1718,7 @@ impl App {
             song_list_scroll_id(),
             scrollable::AbsoluteOffset {
                 x: 0.0,
-                y: Self::scroll_offset_for_row(idx, self.song_viewport_h),
+                y: Self::scroll_offset_for_row(idx, self.song_viewport_h, self.song_row_height()),
             },
         )
     }
@@ -1925,6 +1963,7 @@ impl App {
                 | Message::SettingsUiFontScaleChanged(_)
                 | Message::SettingsDesktopLyricsFontChanged(_)
                 | Message::AppearanceBgReady(..)
+                | Message::ThemeFontLoaded(..)
                 | Message::LyricsWheelScrolled(_)
                 | Message::TogglePlay
                 | Message::ToggleMainSidebar
@@ -2727,7 +2766,7 @@ impl App {
                     // 标题栏高 36px，列表顶内边距 6px；按四舍五入定位到最近的两个条目缝隙（0..=total）
                     let rel_y = (pt.y - 36.0 - 6.0 + self.song_scroll_y).max(0.0);
                     let total = self.cached_filtered_tracks.len();
-                    let slot = ((rel_y / ROW_HEIGHT).round() as usize).min(total);
+                    let slot = ((rel_y / self.song_row_height()).round() as usize).min(total);
                     self.drop_target_slot = Some(slot);
                 }
                 Task::none()
@@ -2888,7 +2927,7 @@ impl App {
                     self.drag_pointer_y = Some(pt.y);
                     let rel_y = (pt.y - 36.0 - 6.0 + self.song_scroll_y).max(0.0);
                     let total = self.cached_filtered_tracks.len();
-                    let slot = ((rel_y / ROW_HEIGHT).round() as usize).min(total);
+                    let slot = ((rel_y / self.song_row_height()).round() as usize).min(total);
                     self.drop_target_slot = Some(slot);
                     return Task::none();
                 }
@@ -2985,7 +3024,8 @@ impl App {
                 }
                 let is_compact =
                     self.state.main_is_lyrics && self.state.side_content == SideContent::Songs;
-                let row_screen_y = 36.0 + 6.0 + (row_idx as f32 * ROW_HEIGHT) - self.song_scroll_y;
+                let rh = self.song_row_height();
+                let row_screen_y = 36.0 + 6.0 + (row_idx as f32 * rh) - self.song_scroll_y;
                 let menu_w = 168.0_f32;
                 let menu_est_h = 210.0_f32;
                 let x = if is_compact {
@@ -2994,10 +3034,10 @@ impl App {
                     (self.window_size.width - menu_w - 48.0).max(8.0)
                 };
                 // 下方剩余空间不足 150px 时自动向上弹出
-                let y = if self.window_size.height - (row_screen_y + ROW_HEIGHT) < 150.0 {
+                let y = if self.window_size.height - (row_screen_y + rh) < 150.0 {
                     (row_screen_y - menu_est_h).max(8.0)
                 } else {
-                    (row_screen_y + ROW_HEIGHT).min(self.window_size.height - 60.0)
+                    (row_screen_y + rh).min(self.window_size.height - 60.0)
                 };
                 self.playlist_menu = Some((track_id, x, y));
                 self.menu_creating = false;
@@ -3298,7 +3338,7 @@ impl App {
             }
             Message::LyricsWheelScrolled(dy) => {
                 let max_y = ((self.state.current_lyrics.len().saturating_sub(1)) as f32)
-                    * LYRIC_LINE_HEIGHT;
+                    * self.palette.tokens.lyric_line_height;
                 self.lyric_scroll_y = (self.lyric_scroll_y + dy).clamp(0.0, max_y);
                 self.lyric_anim_started = None;
                 self.lyric_manual_scroll_until = Some(Instant::now() + Duration::from_secs(3));
@@ -3344,15 +3384,15 @@ impl App {
                     !s.is_empty() && !s.eq_ignore_ascii_case(crate::ui::theme::DEFAULT_FONT_FAMILY)
                 });
                 self.state.font_family = normalized;
-                crate::ui::theme::set_active_font(self.state.font_family.as_deref());
+                let task = self.sync_theme_font();
                 self.push_desktop_lyrics_snapshot();
                 storage::save_state_async(self.state.to_persisted());
-                Task::none()
+                task
             }
             Message::SettingsUiFontScaleChanged(pct) => {
                 let normalized = crate::models::normalize_ui_font_scale(pct);
                 self.state.ui_font_scale = normalized;
-                crate::ui::theme::set_active_font_scale(normalized);
+                self.apply_effective_font_scale();
                 Task::none()
             }
             Message::SettingsUiFontScaleReleased => {
@@ -3361,7 +3401,7 @@ impl App {
             }
             Message::SettingsUiFontScaleReset => {
                 self.state.ui_font_scale = crate::models::DEFAULT_UI_FONT_SCALE;
-                crate::ui::theme::set_active_font_scale(self.state.ui_font_scale);
+                self.apply_effective_font_scale();
                 storage::save_state_async(self.state.to_persisted());
                 Task::none()
             }
@@ -4144,6 +4184,14 @@ impl App {
                 }
                 Task::none()
             }
+            Message::ThemeFontLoaded(gen, path, family) => {
+                if gen == self.theme_font_gen {
+                    self.loaded_theme_fonts.insert(path);
+                    crate::ui::theme::set_active_font(Some(&family));
+                    self.push_desktop_lyrics_snapshot();
+                }
+                Task::none()
+            }
             Message::SettingsSelectPluginTheme(plugin_id, theme_id) => {
                 let Some(pack) = self
                     .plugin_packs
@@ -4514,7 +4562,8 @@ impl App {
             }
             Message::OpenTrackPluginMenu(track_id, row_idx) => {
                 self.playlist_menu = None;
-                let row_y = 36.0 + 6.0 + (row_idx as f32 * ROW_HEIGHT) - self.song_scroll_y;
+                let row_y =
+                    36.0 + 6.0 + (row_idx as f32 * self.song_row_height()) - self.song_scroll_y;
                 let x = (self.window_size.width - 196.0).max(16.0);
                 let y = row_y.clamp(42.0, (self.window_size.height - 160.0).max(42.0));
                 self.track_slot_menu = Some((track_id, x, y));
@@ -4893,7 +4942,8 @@ impl App {
                             .unwrap_or(false);
                         if !manual_active && idx >= 0 {
                             self.lyric_scroll_from = self.lyric_scroll_y;
-                            self.lyric_scroll_target = idx as f32 * LYRIC_LINE_HEIGHT;
+                            self.lyric_scroll_target =
+                                idx as f32 * self.palette.tokens.lyric_line_height;
                             self.lyric_anim_started = Some(now);
                         }
                     }
@@ -4930,8 +4980,8 @@ impl App {
                         let list_bottom = (self.window_size.height - 76.0).max(list_top + 120.0);
                         let delta = drag_autoscroll_delta(py, list_top, list_bottom);
                         if delta.abs() > 0.01 {
-                            let content_h =
-                                self.cached_filtered_tracks.len() as f32 * ROW_HEIGHT + 12.0;
+                            let rh = self.song_row_height();
+                            let content_h = self.cached_filtered_tracks.len() as f32 * rh + 12.0;
                             let max_scroll = (content_h - self.song_viewport_h).max(0.0);
                             let next_y = (self.song_scroll_y + delta).clamp(0.0, max_scroll);
                             if (next_y - self.song_scroll_y).abs() > 0.1 {
@@ -4940,7 +4990,7 @@ impl App {
                                 let rel_y = (py - 36.0 - 6.0 + next_y).max(0.0);
                                 let total = self.cached_filtered_tracks.len();
                                 self.drop_target_slot =
-                                    Some(((rel_y / ROW_HEIGHT).round() as usize).min(total));
+                                    Some(((rel_y / rh).round() as usize).min(total));
                                 return scrollable::scroll_to(
                                     song_list_scroll_id(),
                                     scrollable::AbsoluteOffset { x: 0.0, y: next_y },
@@ -5674,6 +5724,7 @@ fn unfocus_all_inputs<T: Send + 'static>() -> Task<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::views::song_list::ROW_HEIGHT;
 
     #[test]
     fn drag_autoscroll_triggers_near_and_beyond_edges() {
@@ -5741,12 +5792,17 @@ mod tests {
     #[test]
     fn scroll_offset_centers_row_and_never_negative() {
         // 首行视口较高时时偏移钳制到 0
-        assert_eq!(App::scroll_offset_for_row(0, 500.0), 0.0);
-        // 第 10 行按 ROW_HEIGHT 居中
-        let expected = 10.0 * ROW_HEIGHT - 250.0 + ROW_HEIGHT * 0.5;
-        assert!((App::scroll_offset_for_row(10, 500.0) - expected).abs() < 0.001);
+        assert_eq!(App::scroll_offset_for_row(0, 500.0, ROW_HEIGHT), 0.0);
+        // 第 10 行按 ROW_HEIGHT 居中，且 30/34/40 三档行高均精确
+        for rh in [30.0_f32, 34.0, 40.0] {
+            let expected = 10.0 * rh - 250.0 + rh * 0.5;
+            assert!((App::scroll_offset_for_row(10, 500.0, rh) - expected).abs() < 0.001);
+        }
         // 单调递增
-        assert!(App::scroll_offset_for_row(11, 500.0) > App::scroll_offset_for_row(10, 500.0));
+        assert!(
+            App::scroll_offset_for_row(11, 500.0, ROW_HEIGHT)
+                > App::scroll_offset_for_row(10, 500.0, ROW_HEIGHT)
+        );
     }
 
     #[test]

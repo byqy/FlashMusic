@@ -12,7 +12,7 @@ use crate::ui::theme::{font_regular, ui_text as text, with_alpha, UiPalette};
 use crate::ui::views::plugin_modal::MountedSlotItem;
 use crate::ui::widgets::{
     app_tooltip, auto_hide_scroll, gradient_text, inline_confirm, marquee_text_styled,
-    nav_item_button, playing_bars, touch_scroll,
+    playing_bars, sidebar_nav_item_button, touch_scroll,
 };
 use crate::utils::playback::is_playback_source_view;
 use crate::utils::playlist::FAVORITES_VIEW_ID;
@@ -432,7 +432,7 @@ fn fixed_side_item<'a, M: Clone + 'a>(
     .align_y(Alignment::Center)
     .height(Length::Fill);
 
-    nav_item_button(p, content, 30.0, 7.0, 6.0, active, on_press).into()
+    sidebar_nav_item_button(p, content, active, on_press).into()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -617,12 +617,12 @@ fn user_playlist_row<'a, M: Clone + 'a>(
             .height(Length::Fill),
     )
     .width(Length::Fill)
-    .height(30.0)
+    .height(p.tokens.sidebar_item_height)
     .padding([0, 7])
     .style(move |_theme: &Theme| container::Style {
         background: bg,
         border: Border {
-            radius: 6.0.into(),
+            radius: p.tokens.sidebar_item_radius.into(),
             ..Default::default()
         },
         ..Default::default()

@@ -291,16 +291,37 @@ pub fn view<'a, M: Clone + 'a>(
             })
             .align_y(Alignment::Center)
             .style(move |_theme: &Theme| container::Style {
-                background: Some(Background::Color(p.bg_input)),
+                background: if p.tokens.titlebar_search_style
+                    == crate::ui::theme::TitlebarSearchStyle::Underline
+                {
+                    None
+                } else {
+                    Some(Background::Color(p.bg_input))
+                },
                 text_color: Some(p.text_primary),
                 border: Border {
                     color: if focused {
                         p.accent
+                    } else if p.tokens.titlebar_search_style
+                        == crate::ui::theme::TitlebarSearchStyle::Underline
+                    {
+                        p.border
                     } else {
                         Color::TRANSPARENT
                     },
-                    width: if focused { 1.0 } else { 0.0 },
-                    radius: 6.0.into(),
+                    width: if focused
+                        || p.tokens.titlebar_search_style
+                            == crate::ui::theme::TitlebarSearchStyle::Underline
+                    {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                    radius: match p.tokens.titlebar_search_style {
+                        crate::ui::theme::TitlebarSearchStyle::Pill => 999.0.into(),
+                        crate::ui::theme::TitlebarSearchStyle::Underline => 0.0.into(),
+                        crate::ui::theme::TitlebarSearchStyle::Rounded => 6.0.into(),
+                    },
                 },
                 shadow: Shadow::default(),
             });
@@ -357,13 +378,18 @@ pub fn view<'a, M: Clone + 'a>(
 
     let settings_tip = app_tooltip(p, settings_btn, t.settings, tooltip::Position::Bottom);
 
-    let divider = container(Space::with_width(1.0))
-        .width(1.0)
-        .height(14.0)
-        .style(move |_theme: &Theme| container::Style {
-            background: Some(Background::Color(p.border)),
-            ..Default::default()
-        });
+    let divider: Element<'_, M> = if p.tokens.titlebar_separator {
+        container(Space::with_width(1.0))
+            .width(1.0)
+            .height(14.0)
+            .style(move |_theme: &Theme| container::Style {
+                background: Some(Background::Color(p.border)),
+                ..Default::default()
+            })
+            .into()
+    } else {
+        Space::with_width(0.0).into()
+    };
 
     let min_btn = win_ctrl_button(
         p,

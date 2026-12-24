@@ -161,7 +161,12 @@ impl<M: Clone> canvas::Program<M> for ProgressBarCanvas<M> {
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
         let active = state.hovered || self.seeking;
-        let track_h = if active { 6.0_f32 } else { 4.0_f32 };
+        let base_track_h = self.palette.tokens.progress_height;
+        let track_h = if active {
+            base_track_h + 2.0
+        } else {
+            base_track_h
+        };
         let track_y = bounds.height - 10.0 - track_h * 0.5;
         let w = bounds.width.max(1.0);
         let cur = if self.seeking {
@@ -192,18 +197,31 @@ impl<M: Clone> canvas::Program<M> for ProgressBarCanvas<M> {
             frame.fill(&fg_track, Gradient::Linear(grad));
         }
 
-        // 3. 圆形拇指（与播放按钮一致的 135° 主题色明度渐变）
+        // 3. 进度条拇指（dot 圆形 / bar 竖条 / hover_only 悬停才露）
+        let thumb_style = self.palette.tokens.progress_thumb;
+        let show_thumb = thumb_style != crate::ui::theme::ProgressThumb::HoverOnly || active;
         let thumb_r = if active { 7.2_f32 } else { 6.0_f32 };
         let thumb_cx = fill_w.clamp(thumb_r, (w - thumb_r).max(thumb_r));
         let thumb_cy = track_y + track_h * 0.5;
-        let thumb = Path::circle(Point::new(thumb_cx, thumb_cy), thumb_r);
-        let thumb_grad = canvas::gradient::Linear::new(
-            Point::new(thumb_cx - thumb_r, thumb_cy - thumb_r),
-            Point::new(thumb_cx + thumb_r, thumb_cy + thumb_r),
-        )
-        .add_stop(0.0, self.palette.brand_from)
-        .add_stop(1.0, self.palette.brand_to);
-        frame.fill(&thumb, Gradient::Linear(thumb_grad));
+        if show_thumb {
+            if thumb_style == crate::ui::theme::ProgressThumb::Bar {
+                let bar = Path::rounded_rectangle(
+                    Point::new(thumb_cx - 2.0, thumb_cy - 7.0),
+                    Size::new(4.0, 14.0),
+                    2.0.into(),
+                );
+                frame.fill(&bar, self.palette.accent);
+            } else {
+                let thumb = Path::circle(Point::new(thumb_cx, thumb_cy), thumb_r);
+                let thumb_grad = canvas::gradient::Linear::new(
+                    Point::new(thumb_cx - thumb_r, thumb_cy - thumb_r),
+                    Point::new(thumb_cx + thumb_r, thumb_cy + thumb_r),
+                )
+                .add_stop(0.0, self.palette.brand_from)
+                .add_stop(1.0, self.palette.brand_to);
+                frame.fill(&thumb, Gradient::Linear(thumb_grad));
+            }
+        }
 
         // 4. 拖动悬浮时间预览气泡（仅 seeking == true 时显示）
         if self.seeking && self.duration > 0.0 {
@@ -317,9 +335,17 @@ impl<M: Clone> canvas::Program<M> for PlayCircleCanvas<M> {
         let cx = bounds.width * 0.5;
         let cy = bounds.height * 0.5 - 1.0;
         let r = if state.hovered { 25.0_f32 } else { 23.5_f32 };
+        let tokens = self.palette.tokens;
+        let style = tokens.play_button_style;
+        let icon_col = match style {
+            crate::ui::theme::PlayButtonStyle::Outline => self.palette.accent,
+            crate::ui::theme::PlayButtonStyle::Glass => self.palette.text_primary,
+            _ => Color::WHITE,
+        };
 
-        // 多层同心柔光投影（轻盈通透，无生硬硬边）
-        let max_glow = if state.hovered { 0.042_f32 } else { 0.026_f32 };
+        // 多层同心柔光投影（轻盈通透，无生硬硬边；play_button_glow 0 时与原生基线完全一致）
+        let glow_scale = 1.0 + 4.0 * tokens.play_button_glow;
+        let max_glow = (if state.hovered { 0.042_f32 } else { 0.026_f32 }) * glow_scale;
         let steps = 6usize;
         for i in 0..steps {
             let t = (i + 1) as f32 / steps as f32;
@@ -330,15 +356,49 @@ impl<M: Clone> canvas::Program<M> for PlayCircleCanvas<M> {
             frame.fill(&glow, with_alpha(self.palette.brand_from, a));
         }
 
-        // 135° 品牌线性渐变实心圆
-        let circle = Path::circle(Point::new(cx, cy), r);
-        let grad =
-            canvas::gradient::Linear::new(Point::new(cx - r, cy - r), Point::new(cx + r, cy + r))
+        // 播放键主体（默认 135° 品牌渐变实心圆；支持 solid / outline / glass 与自定义圆角）
+        let shape = if let Some(rad) = tokens.play_button_radius {
+            Path::rounded_rectangle(
+                Point::new(cx - r, cy - r),
+                Size::new(r * 2.0, r * 2.0),
+                rad.into(),
+            )
+        } else {
+            Path::circle(Point::new(cx, cy), r)
+        };
+        match style {
+            crate::ui::theme::PlayButtonStyle::Solid => {
+                frame.fill(&shape, self.palette.accent);
+            }
+            crate::ui::theme::PlayButtonStyle::Outline => {
+                frame.stroke(
+                    &shape,
+                    canvas::Stroke::default()
+                        .with_color(self.palette.accent)
+                        .with_width(2.0),
+                );
+            }
+            crate::ui::theme::PlayButtonStyle::Glass => {
+                frame.fill(&shape, with_alpha(self.palette.glass_highlight, 0.35));
+                frame.stroke(
+                    &shape,
+                    canvas::Stroke::default()
+                        .with_color(self.palette.glass_highlight)
+                        .with_width(1.0),
+                );
+            }
+            _ => {
+                let grad = canvas::gradient::Linear::new(
+                    Point::new(cx - r, cy - r),
+                    Point::new(cx + r, cy + r),
+                )
                 .add_stop(0.0, self.palette.brand_from)
                 .add_stop(1.0, self.palette.brand_to);
-        frame.fill(&circle, Gradient::Linear(grad));
+                frame.fill(&shape, Gradient::Linear(grad));
+            }
+        }
 
-        // 中心纯白圆润播放三角 / 紧凑暂停双竖（与原版视觉重心一致）
+        // 中心圆润播放三角 / 紧凑暂停双竖（与原版视觉重心一致）
         if self.is_playing {
             let left_bar = Path::rounded_rectangle(
                 Point::new(cx - 5.2, cy - 6.2),
@@ -350,8 +410,8 @@ impl<M: Clone> canvas::Program<M> for PlayCircleCanvas<M> {
                 Size::new(3.4, 12.4),
                 1.0.into(),
             );
-            frame.fill(&left_bar, Color::WHITE);
-            frame.fill(&right_bar, Color::WHITE);
+            frame.fill(&left_bar, icon_col);
+            frame.fill(&right_bar, icon_col);
         } else {
             // 视觉重心略偏右居中 + 1.6px 圆角描边柔化三顶点
             let tri = Path::new(|b| {
@@ -360,11 +420,11 @@ impl<M: Clone> canvas::Program<M> for PlayCircleCanvas<M> {
                 b.line_to(Point::new(cx - 4.0, cy + 6.2));
                 b.close();
             });
-            frame.fill(&tri, Color::WHITE);
+            frame.fill(&tri, icon_col);
             frame.stroke(
                 &tri,
                 canvas::Stroke::default()
-                    .with_color(Color::WHITE)
+                    .with_color(icon_col)
                     .with_width(1.6)
                     .with_line_join(canvas::LineJoin::Round),
             );

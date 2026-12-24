@@ -13,11 +13,11 @@ use iced::{
 
 use crate::i18n::{resolve_language, texts};
 use crate::services::plugins::{
-    self, parse_hex_rgba, resolve_plugin_config, resolve_safe_plugin_image,
-    validate_import_audio_path, validate_lyric_content, validate_pending_download_path,
-    AppearanceBackground, AppearancePatch, GradientStop, HostEffect, MeshBlob, PluginHook,
-    PluginHostContext, PluginModalSchema, PluginPack, PluginRequest, PluginTrackContext, SlotMount,
-    UiNode, PLUGIN_API_VERSION,
+    self, parse_hex_rgba, read_font_family_name, resolve_plugin_config, resolve_safe_plugin_font,
+    resolve_safe_plugin_image, validate_import_audio_path, validate_lyric_content,
+    validate_pending_download_path, AppearanceBackground, AppearancePatch, GradientStop,
+    HostEffect, MeshBlob, PluginHook, PluginHostContext, PluginModalSchema, PluginPack,
+    PluginRequest, PluginTrackContext, SlotMount, UiNode, PLUGIN_API_VERSION,
 };
 use crate::services::scanner;
 use crate::storage;
@@ -629,7 +629,84 @@ impl App {
         }
         self.active_static_theme = resolved;
         let bg_task = self.sync_active_bg_image();
-        self.pending_bg_task = Some(bg_task);
+        let font_task = self.sync_theme_font();
+        self.apply_effective_font_scale();
+        self.pending_bg_task = Some(Task::batch([bg_task, font_task]));
+    }
+
+    /// 按用户缩放 + 主题 `font_scale_offset` 应用最终界面字号倍率
+    pub(super) fn apply_effective_font_scale(&self) {
+        let offset = self
+            .active_appearance()
+            .map(|l| {
+                l.patch
+                    .typography
+                    .font_scale_offset
+                    .unwrap_or(0)
+                    .clamp(-5, 5)
+            })
+            .unwrap_or(0);
+        let percent = (self.state.ui_font_scale as i32 + offset * 5).max(80) as u32;
+        crate::ui::theme::set_active_font_scale(percent);
+    }
+
+    /// 同步主题字体：仅当未选用户字体或 `font_policy == "prefer_theme"` 时采纳；
+    /// 捆绑字体后台读取并通过 `iced::font::load` 注册，缓存路径避免重复加载。
+    pub(super) fn sync_theme_font(&mut self) -> Task<Message> {
+        self.theme_font_gen = self.theme_font_gen.wrapping_add(1);
+        let gen = self.theme_font_gen;
+        let Some(layer) = self.active_appearance().cloned() else {
+            crate::ui::theme::set_active_font(self.state.font_family.as_deref());
+            return Task::none();
+        };
+        let ty = &layer.patch.typography;
+        let prefer_theme = ty.font_policy.as_deref() == Some("prefer_theme");
+        if self.state.font_family.is_some() && !prefer_theme {
+            crate::ui::theme::set_active_font(self.state.font_family.as_deref());
+            return Task::none();
+        }
+        if let Some(ref rel) = ty.font_file {
+            if let Some(path) = resolve_safe_plugin_font(&layer.plugin_dir, rel) {
+                if self.loaded_theme_fonts.contains(&path) {
+                    // 已注册过的字体，直接按文件名族名恢复（若解析不到族名则退化为系统字体族）
+                    if let Ok(bytes) = std::fs::read(&path) {
+                        if let Some(family) = read_font_family_name(&bytes) {
+                            crate::ui::theme::set_active_font(Some(&family));
+                            return Task::none();
+                        }
+                    }
+                } else {
+                    let path_for_task = path.clone();
+                    let path_for_msg = path.clone();
+                    return Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                std::fs::read(&path_for_task).ok().and_then(|bytes| {
+                                    read_font_family_name(&bytes).map(|family| (bytes, family))
+                                })
+                            })
+                            .await
+                            .ok()
+                            .flatten()
+                        },
+                        move |res| {
+                            if let Some((bytes, family)) = res {
+                                let _ = iced::font::load(bytes);
+                                Message::ThemeFontLoaded(gen, path_for_msg.clone(), family)
+                            } else {
+                                Message::Noop
+                            }
+                        },
+                    );
+                }
+            }
+        }
+        crate::ui::theme::set_active_font(
+            ty.font_family
+                .as_deref()
+                .or(self.state.font_family.as_deref()),
+        );
+        Task::none()
     }
 
     /// 同步当前外观的背景纹理（Mesh / 径向渐变离屏合成，图片滤镜后台预处理）
@@ -903,6 +980,7 @@ impl App {
 
     /// 刷新缓存色板、三语文案、插件槽位文案、托盘菜单与任务栏缩略图按钮
     pub fn refresh_visuals(&mut self) {
+        self.apply_effective_font_scale();
         self.palette = self.resolve_current_palette();
         self.cached_iced_theme = self.palette.to_iced_theme();
         self.texts = texts(resolve_language(&self.state.language));

@@ -395,6 +395,15 @@ pub struct AppearancePatch {
     pub surface: AppearanceSurface,
     #[serde(default)]
     pub colors: AppearanceColors,
+    /// 几何与立体质感（圆角、边框宽、阴影）
+    #[serde(default)]
+    pub geometry: AppearanceGeometry,
+    /// 核心组件专项样式（歌曲列表、控制栏、歌词、侧栏、标题栏、桌面歌词）
+    #[serde(default)]
+    pub components: AppearanceComponents,
+    /// 排版与主题字体
+    #[serde(default)]
+    pub typography: AppearanceTypography,
 }
 
 impl AppearancePatch {
@@ -457,6 +466,217 @@ impl AppearancePatch {
             clamp_finite(self.surface.elevated_opacity, def_elevated, 0.15, 1.0),
         )
     }
+}
+
+/// 几何与立体质感覆写
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct AppearanceGeometry {
+    #[serde(default)]
+    pub radius_sm: Option<f32>,
+    #[serde(default)]
+    pub radius_md: Option<f32>,
+    #[serde(default)]
+    pub radius_lg: Option<f32>,
+    #[serde(default)]
+    pub radius_pill: Option<f32>,
+    #[serde(default)]
+    pub radius_panel: Option<f32>,
+    #[serde(default)]
+    pub border_width: Option<f32>,
+    #[serde(default)]
+    pub shadow_strength: Option<String>,
+    #[serde(default)]
+    pub shadow_color: Option<String>,
+}
+
+/// 歌曲列表专项样式
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SongListComponents {
+    #[serde(default)]
+    pub density: Option<String>,
+    #[serde(default)]
+    pub active_style: Option<String>,
+    #[serde(default)]
+    pub zebra_stripe: Option<String>,
+}
+
+/// 播放控制栏专项样式
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ControlsComponents {
+    #[serde(default)]
+    pub play_button_style: Option<String>,
+    #[serde(default)]
+    pub play_button_radius: Option<f32>,
+    #[serde(default)]
+    pub play_button_glow: Option<f32>,
+    #[serde(default)]
+    pub progress_height: Option<f32>,
+    #[serde(default)]
+    pub progress_thumb: Option<String>,
+}
+
+/// 应用内歌词面板专项样式
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct LyricsComponents {
+    #[serde(default)]
+    pub align: Option<String>,
+    #[serde(default)]
+    pub highlight_mode: Option<String>,
+    #[serde(default)]
+    pub active_color: Option<String>,
+    #[serde(default)]
+    pub inactive_color: Option<String>,
+    #[serde(default)]
+    pub played_from: Option<String>,
+    #[serde(default)]
+    pub played_to: Option<String>,
+    #[serde(default)]
+    pub active_scale: Option<f32>,
+    #[serde(default)]
+    pub inactive_opacity: Option<f32>,
+    #[serde(default)]
+    pub fade_mask_ratio: Option<f32>,
+    #[serde(default)]
+    pub line_height: Option<f32>,
+}
+
+/// 歌单侧栏专项样式
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SidebarComponents {
+    #[serde(default)]
+    pub active_style: Option<String>,
+    #[serde(default)]
+    pub item_radius: Option<f32>,
+    #[serde(default)]
+    pub item_height: Option<f32>,
+}
+
+/// 标题栏专项样式
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct TitlebarComponents {
+    #[serde(default)]
+    pub search_style: Option<String>,
+    #[serde(default)]
+    pub separator: Option<bool>,
+}
+
+/// 桌面歌词主题跟随设置（严禁加描边或阴影，保持整像素字号）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct DesktopLyricsComponents {
+    #[serde(default)]
+    pub follow_theme: Option<bool>,
+    #[serde(default)]
+    pub played_from: Option<String>,
+    #[serde(default)]
+    pub played_to: Option<String>,
+    #[serde(default)]
+    pub unplayed_color: Option<String>,
+}
+
+/// 核心组件专项样式
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct AppearanceComponents {
+    #[serde(default)]
+    pub song_list: SongListComponents,
+    #[serde(default)]
+    pub controls: ControlsComponents,
+    #[serde(default)]
+    pub lyrics: LyricsComponents,
+    #[serde(default)]
+    pub sidebar: SidebarComponents,
+    #[serde(default)]
+    pub titlebar: TitlebarComponents,
+    #[serde(default)]
+    pub desktop_lyrics: DesktopLyricsComponents,
+}
+
+/// 排版与主题字体声明
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct AppearanceTypography {
+    #[serde(default)]
+    pub font_family: Option<String>,
+    #[serde(default)]
+    pub font_file: Option<String>,
+    /// "respect_user"（默认）| "prefer_theme"
+    #[serde(default)]
+    pub font_policy: Option<String>,
+    #[serde(default)]
+    pub font_scale_offset: Option<i32>,
+}
+
+/// 安全解析插件目录内的主题字体文件（仅允许 .ttf / .otf，≤ 15 MB，防路径逃逸）
+pub fn resolve_safe_plugin_font(plugin_dir: &Path, rel: &str) -> Option<PathBuf> {
+    resolve_safe_plugin_subfile(plugin_dir, rel, &["ttf", "otf"], MAX_FONT_FILE_BYTES)
+}
+
+/// 从 SFNT（.ttf / .otf）字节中读取字体族名（优先 Windows 平台 nameID 16 / 1），
+/// 供 `iced::font::load` 后定位已加载字体；解析失败返回 None，绝不 panic。
+pub fn read_font_family_name(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    let u16_at = |off: usize| -> Option<u16> {
+        let slice = bytes.get(off..off + 2)?;
+        Some(u16::from_be_bytes([slice[0], slice[1]]))
+    };
+    let u32_at = |off: usize| -> Option<u32> {
+        let slice = bytes.get(off..off + 4)?;
+        Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    };
+    let num_tables = u16_at(4)? as usize;
+    let mut name_range = None;
+    for i in 0..num_tables {
+        let rec = 12 + i * 12;
+        if bytes.get(rec..rec + 4)? == b"name" {
+            name_range = Some((u32_at(rec + 8)? as usize, u32_at(rec + 12)? as usize));
+            break;
+        }
+    }
+    let (name_off, name_len) = name_range?;
+    let name_end = name_off.checked_add(name_len)?;
+    let name = bytes.get(name_off..name_end)?;
+    if name.len() < 6 {
+        return None;
+    }
+    let count = u16::from_be_bytes([name[2], name[3]]) as usize;
+    let strings_off = u16::from_be_bytes([name[4], name[5]]) as usize;
+    let mut best: Option<(u8, String)> = None;
+    for i in 0..count {
+        let rec = 6 + i * 12;
+        if rec + 12 > name.len() {
+            break;
+        }
+        let platform = u16::from_be_bytes([name[rec], name[rec + 1]]);
+        let name_id = u16::from_be_bytes([name[rec + 6], name[rec + 7]]);
+        let length = u16::from_be_bytes([name[rec + 8], name[rec + 9]]) as usize;
+        let offset = u16::from_be_bytes([name[rec + 10], name[rec + 11]]) as usize;
+        if name_id != 16 && name_id != 1 {
+            continue;
+        }
+        let start = strings_off.checked_add(offset)?;
+        let end = start.checked_add(length)?;
+        let raw = name.get(start..end)?;
+        let decoded = if platform == 3 || platform == 0 {
+            let units: Vec<u16> = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16_lossy(&units)
+        } else {
+            String::from_utf8_lossy(raw).into_owned()
+        };
+        let family = decoded.trim().to_string();
+        if family.is_empty() {
+            continue;
+        }
+        let score = if name_id == 16 { 2 } else { 1 } + if platform == 3 { 2 } else { 0 };
+        if best.as_ref().is_none_or(|(s, _)| score > *s) {
+            best = Some((score, family));
+        }
+    }
+    best.map(|(_, f)| f)
 }
 
 /// 主题效果图与代表色预览声明
@@ -3271,5 +3491,22 @@ mod tests {
         let plain: AppearancePatch = serde_json::from_str(r##"{"base": "dark"}"##).unwrap();
         assert!(plain.effective_background_layers().is_empty());
         assert!(!plain.has_rich_background());
+    }
+
+    #[test]
+    fn theme_font_path_rejects_traversal_wrong_ext_and_oversize() {
+        let root = unique_temp_dir("fm-font-safe");
+        fs::create_dir_all(root.join("fonts")).unwrap();
+        fs::write(root.join("fonts/ok.ttf"), b"fake-ttf").unwrap();
+        fs::write(root.join("fonts/ok.otf"), b"fake-otf").unwrap();
+        fs::write(root.join("fonts/bad.woff2"), b"WOFF").unwrap();
+        fs::write(root.join("outside.ttf"), b"escaped").unwrap();
+        assert!(resolve_safe_plugin_font(&root, "fonts/ok.ttf").is_some());
+        assert!(resolve_safe_plugin_font(&root, "fonts/ok.otf").is_some());
+        assert!(resolve_safe_plugin_font(&root, "fonts/bad.woff2").is_none());
+        assert!(resolve_safe_plugin_font(&root, "../outside.ttf").is_none());
+        assert!(resolve_safe_plugin_font(&root, "/abs/fonts/ok.ttf").is_none());
+        assert_eq!(read_font_family_name(b"not-a-font"), None);
+        let _ = fs::remove_dir_all(&root);
     }
 }

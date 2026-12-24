@@ -128,6 +128,7 @@ pub struct UiStyleTokens {
     pub sidebar_item_height: f32,
     pub titlebar_search_style: TitlebarSearchStyle,
     pub titlebar_separator: bool,
+    pub font_scale_offset: i32,
 }
 
 impl Default for UiStyleTokens {
@@ -153,7 +154,7 @@ impl Default for UiStyleTokens {
             progress_thumb: ProgressThumb::Dot,
             lyric_align: LyricAlign::Center,
             lyric_highlight_mode: LyricHighlightMode::KaraokeSweep,
-            lyric_active_scale: 1.25,
+            lyric_active_scale: 1.4,
             lyric_inactive_opacity: 0.42,
             lyric_fade_mask_ratio: 0.15,
             lyric_line_height: 50.0,
@@ -162,6 +163,7 @@ impl Default for UiStyleTokens {
             sidebar_item_height: 30.0,
             titlebar_search_style: TitlebarSearchStyle::Rounded,
             titlebar_separator: true,
+            font_scale_offset: 0,
         }
     }
 }
@@ -202,6 +204,13 @@ pub struct UiPalette {
     pub tooltip_border: Color,
     pub glass_highlight: Color,
     pub modal_scrim: Color,
+    /// 歌词组件可选颜色覆写（None 时严格保留原生基线视觉）
+    pub lyric_active_color: Option<Color>,
+    pub lyric_inactive_color: Option<Color>,
+    pub lyric_played_from: Option<Color>,
+    pub lyric_played_to: Option<Color>,
+    /// 桌面歌词未唱部分 RGB 覆写（None 时沿用深浅默认色）
+    pub desktop_unplayed_rgb: Option<(u8, u8, u8)>,
     pub tokens: UiStyleTokens,
 }
 
@@ -279,6 +288,11 @@ impl UiPalette {
                 tooltip_border: Color::from_rgba(1.0, 1.0, 1.0, 0.18),
                 glass_highlight: Color::from_rgba(1.0, 1.0, 1.0, 0.12),
                 modal_scrim: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
+                lyric_active_color: None,
+                lyric_inactive_color: None,
+                lyric_played_from: None,
+                lyric_played_to: None,
+                desktop_unplayed_rgb: None,
                 tokens: UiStyleTokens::default(),
             }
         } else {
@@ -316,6 +330,11 @@ impl UiPalette {
                 tooltip_border: Color::from_rgba(0.0, 0.0, 0.0, 0.18),
                 glass_highlight: Color::from_rgba(1.0, 1.0, 1.0, 0.35),
                 modal_scrim: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
+                lyric_active_color: None,
+                lyric_inactive_color: None,
+                lyric_played_from: None,
+                lyric_played_to: None,
+                desktop_unplayed_rgb: None,
                 tokens: UiStyleTokens::default(),
             }
         };
@@ -378,15 +397,23 @@ impl UiPalette {
             palette.bg_titlebar = scale_alpha(palette.bg_titlebar, title_op);
             palette.bg_elevated = scale_alpha(palette.bg_elevated, elevated_op);
             apply_opt(&mut palette.modal_scrim, &p.surface.modal_scrim);
-            palette.tokens.chrome_style = match p.surface.chrome_style.as_deref() {
-                Some(s) if s.eq_ignore_ascii_case("floating") => ChromeStyle::Floating,
-                _ => ChromeStyle::Classic,
+            let color_of = |hex: &Option<String>| -> Option<Color> {
+                hex.as_deref()
+                    .and_then(parse_hex_rgba)
+                    .map(|(r, g, b, a)| Color::from_rgba8(r, g, b, a))
             };
-            palette.tokens.divider_style = match p.surface.divider_style.as_deref() {
-                Some(s) if s.eq_ignore_ascii_case("none") => DividerStyle::None,
-                Some(s) if s.eq_ignore_ascii_case("gap") => DividerStyle::Gap,
-                _ => DividerStyle::Line,
-            };
+            palette.lyric_active_color = color_of(&p.components.lyrics.active_color);
+            palette.lyric_inactive_color = color_of(&p.components.lyrics.inactive_color);
+            palette.lyric_played_from = color_of(&p.components.lyrics.played_from);
+            palette.lyric_played_to = color_of(&p.components.lyrics.played_to);
+            palette.desktop_unplayed_rgb = p
+                .components
+                .desktop_lyrics
+                .unplayed_color
+                .as_deref()
+                .and_then(parse_hex_rgba)
+                .map(|(r, g, b, _)| (r, g, b));
+            palette.tokens = parse_style_tokens(p);
         }
 
         // 对比度护栏：防止主题误配黑底黑字或白底白字导致完全不可读
@@ -412,6 +439,112 @@ impl UiPalette {
             },
         )
     }
+}
+
+/// 安全浮点钳位（过滤 NaN/Infinity，越界值回退默认）
+fn clamp_opt(val: Option<f32>, def: f32, lo: f32, hi: f32) -> f32 {
+    val.filter(|x| x.is_finite()).unwrap_or(def).clamp(lo, hi)
+}
+
+/// 将主题几何与组件声明解析为紧凑 Copy 渲染令牌（全部数值做 is_finite 与上下界钳位）
+fn parse_style_tokens(p: &AppearancePatch) -> UiStyleTokens {
+    let mut t = UiStyleTokens::default();
+    let g = &p.geometry;
+    t.radius_sm = clamp_opt(g.radius_sm, t.radius_sm, 0.0, 10.0);
+    t.radius_md = clamp_opt(g.radius_md, t.radius_md, 0.0, 14.0);
+    t.radius_lg = clamp_opt(g.radius_lg, t.radius_lg, 0.0, 20.0);
+    t.radius_pill = clamp_opt(g.radius_pill, t.radius_pill, 0.0, 999.0);
+    t.radius_panel = clamp_opt(g.radius_panel, t.radius_panel, 0.0, 16.0);
+    t.border_width = clamp_opt(g.border_width, t.border_width, 0.0, 2.0);
+    t.shadow_strength = match g.shadow_strength.as_deref() {
+        Some("subtle") => ShadowStrength::Subtle,
+        Some("medium") => ShadowStrength::Medium,
+        Some("strong") => ShadowStrength::Strong,
+        _ => ShadowStrength::None,
+    };
+    t.shadow_color = g
+        .shadow_color
+        .as_deref()
+        .and_then(parse_hex_rgba)
+        .map(|(r, g, b, a)| Color::from_rgba8(r, g, b, a));
+
+    t.chrome_style = match p.surface.chrome_style.as_deref() {
+        Some(s) if s.eq_ignore_ascii_case("floating") => ChromeStyle::Floating,
+        _ => ChromeStyle::Classic,
+    };
+    t.divider_style = match p.surface.divider_style.as_deref() {
+        Some(s) if s.eq_ignore_ascii_case("none") => DividerStyle::None,
+        Some(s) if s.eq_ignore_ascii_case("gap") => DividerStyle::Gap,
+        _ => DividerStyle::Line,
+    };
+
+    let c = &p.components;
+    t.song_row_height = match c.song_list.density.as_deref() {
+        Some("compact") => 30.0,
+        Some("comfortable") => 40.0,
+        _ => 34.0,
+    };
+    t.song_active_style = match c.song_list.active_style.as_deref() {
+        Some("pill") => SongActiveStyle::Pill,
+        Some("left_bar") => SongActiveStyle::LeftBar,
+        Some("border") => SongActiveStyle::Border,
+        _ => SongActiveStyle::Tint,
+    };
+    t.zebra_stripe = c
+        .song_list
+        .zebra_stripe
+        .as_deref()
+        .and_then(parse_hex_rgba)
+        .map(|(r, g, b, a)| Color::from_rgba8(r, g, b, a));
+
+    t.play_button_style = match c.controls.play_button_style.as_deref() {
+        Some("solid") => PlayButtonStyle::Solid,
+        Some("outline") => PlayButtonStyle::Outline,
+        Some("glass") => PlayButtonStyle::Glass,
+        _ => PlayButtonStyle::Gradient,
+    };
+    t.play_button_radius = c
+        .controls
+        .play_button_radius
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 32.0));
+    t.play_button_glow = clamp_opt(c.controls.play_button_glow, 0.0, 0.0, 1.0);
+    t.progress_height = clamp_opt(c.controls.progress_height, 3.0, 2.0, 6.0);
+    t.progress_thumb = match c.controls.progress_thumb.as_deref() {
+        Some("bar") => ProgressThumb::Bar,
+        Some("hover_only") => ProgressThumb::HoverOnly,
+        _ => ProgressThumb::Dot,
+    };
+
+    t.lyric_align = match c.lyrics.align.as_deref() {
+        Some("left") => LyricAlign::Left,
+        _ => LyricAlign::Center,
+    };
+    t.lyric_highlight_mode = match c.lyrics.highlight_mode.as_deref() {
+        Some("solid_highlight") => LyricHighlightMode::SolidHighlight,
+        _ => LyricHighlightMode::KaraokeSweep,
+    };
+    t.lyric_active_scale = clamp_opt(c.lyrics.active_scale, 1.4, 1.15, 1.6);
+    t.lyric_inactive_opacity = clamp_opt(c.lyrics.inactive_opacity, 0.42, 0.2, 0.7);
+    t.lyric_fade_mask_ratio = clamp_opt(c.lyrics.fade_mask_ratio, 0.18, 0.0, 0.25);
+    t.lyric_line_height = clamp_opt(c.lyrics.line_height, 50.0, 40.0, 64.0);
+
+    t.sidebar_active_style = match c.sidebar.active_style.as_deref() {
+        Some("left_bar") => SidebarActiveStyle::LeftBar,
+        Some("pill") => SidebarActiveStyle::Pill,
+        _ => SidebarActiveStyle::Tint,
+    };
+    t.sidebar_item_radius = clamp_opt(c.sidebar.item_radius, 6.0, 0.0, 14.0);
+    t.sidebar_item_height = clamp_opt(c.sidebar.item_height, 30.0, 30.0, 38.0);
+
+    t.titlebar_search_style = match c.titlebar.search_style.as_deref() {
+        Some("pill") => TitlebarSearchStyle::Pill,
+        Some("underline") => TitlebarSearchStyle::Underline,
+        _ => TitlebarSearchStyle::Rounded,
+    };
+    t.titlebar_separator = c.titlebar.separator.unwrap_or(true);
+    t.font_scale_offset = p.typography.font_scale_offset.unwrap_or(0).clamp(-5, 5);
+    t
 }
 
 fn rgb_to_color(rgb: Rgb) -> Color {
@@ -734,5 +867,95 @@ mod tests {
         };
         let p = UiPalette::resolve_with_appearance("dark", false, "#f43f5e", Some(&patch));
         assert_eq!(p.accent, hex_to_color("#e8c268"));
+    }
+
+    #[test]
+    fn style_tokens_clamp_all_numeric_bounds_and_reject_non_finite() {
+        let patch: AppearancePatch = serde_json::from_str(
+            r##"{
+                "base": "dark",
+                "geometry": {
+                    "radius_sm": -5.0,
+                    "radius_md": 999.0,
+                    "radius_lg": 21.0,
+                    "radius_pill": 1000.0,
+                    "radius_panel": 17.0,
+                    "border_width": 9.0,
+                    "shadow_strength": "strong"
+                },
+                "components": {
+                    "song_list": { "density": "compact", "active_style": "pill" },
+                    "controls": {
+                        "play_button_style": "glass",
+                        "play_button_radius": 99.0,
+                        "play_button_glow": 9.0,
+                        "progress_height": 99.0,
+                        "progress_thumb": "bar"
+                    },
+                    "lyrics": {
+                        "align": "left",
+                        "highlight_mode": "solid_highlight",
+                        "active_scale": 99.0,
+                        "inactive_opacity": -1.0,
+                        "fade_mask_ratio": 9.0,
+                        "line_height": 999.0
+                    },
+                    "sidebar": { "active_style": "pill", "item_radius": 99.0, "item_height": 99.0 },
+                    "titlebar": { "search_style": "pill", "separator": false }
+                },
+                "typography": { "font_scale_offset": 99 }
+            }"##,
+        )
+        .unwrap();
+        let p = UiPalette::resolve_with_appearance("dark", false, "default", Some(&patch));
+        let t = p.tokens;
+        assert_eq!(t.radius_sm, 0.0);
+        assert_eq!(t.radius_md, 14.0);
+        assert_eq!(t.radius_lg, 20.0);
+        assert_eq!(t.radius_pill, 999.0);
+        assert_eq!(t.radius_panel, 16.0);
+        assert_eq!(t.border_width, 2.0);
+        assert_eq!(t.shadow_strength, ShadowStrength::Strong);
+        assert_eq!(t.song_row_height, 30.0);
+        assert_eq!(t.song_active_style, SongActiveStyle::Pill);
+        assert_eq!(t.play_button_style, PlayButtonStyle::Glass);
+        assert_eq!(t.play_button_radius, Some(32.0));
+        assert_eq!(t.play_button_glow, 1.0);
+        assert_eq!(t.progress_height, 6.0);
+        assert_eq!(t.progress_thumb, ProgressThumb::Bar);
+        assert_eq!(t.lyric_align, LyricAlign::Left);
+        assert_eq!(t.lyric_highlight_mode, LyricHighlightMode::SolidHighlight);
+        assert_eq!(t.lyric_active_scale, 1.6);
+        assert_eq!(t.lyric_inactive_opacity, 0.2);
+        assert_eq!(t.lyric_fade_mask_ratio, 0.25);
+        assert_eq!(t.lyric_line_height, 64.0);
+        assert_eq!(t.sidebar_active_style, SidebarActiveStyle::Pill);
+        assert_eq!(t.sidebar_item_radius, 14.0);
+        assert_eq!(t.sidebar_item_height, 38.0);
+        assert_eq!(t.titlebar_search_style, TitlebarSearchStyle::Pill);
+        assert!(!t.titlebar_separator);
+        assert_eq!(t.font_scale_offset, 5);
+
+        // NaN / Infinity 必须回退默认或钳位，不得污染渲染
+        assert_eq!(clamp_opt(Some(f32::NAN), 6.0, 0.0, 14.0), 6.0);
+        assert_eq!(clamp_opt(Some(f32::INFINITY), 6.0, 0.0, 14.0), 6.0);
+        let nan_patch: AppearancePatch = serde_json::from_str(
+            r##"{
+                "base": "dark",
+                "geometry": { "radius_md": null },
+                "components": {
+                    "controls": { "progress_height": 0.0, "play_button_glow": -99.0 },
+                    "lyrics": { "line_height": 0.0, "active_scale": 0.0 }
+                }
+            }"##,
+        )
+        .unwrap();
+        let d =
+            UiPalette::resolve_with_appearance("dark", false, "default", Some(&nan_patch)).tokens;
+        assert_eq!(d.radius_md, 6.0);
+        assert_eq!(d.progress_height, 2.0);
+        assert_eq!(d.play_button_glow, 0.0);
+        assert_eq!(d.lyric_line_height, 40.0);
+        assert_eq!(d.lyric_active_scale, 1.15);
     }
 }

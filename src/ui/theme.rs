@@ -396,11 +396,13 @@ impl UiPalette {
                 if op >= 0.999 {
                     return c;
                 }
-                if let Some(bg) = rich_bg {
-                    let under = sample_rich_background(bg, x, y, fallback_bg);
-                    blend_opaque(under, c, op)
-                } else {
-                    scale_alpha(c, op)
+                match rich_bg {
+                    // 图片壁纸保留半透明面板以透出底层图像；纯色/渐变/Mesh 按区域预合成为不透明色
+                    Some(AppearanceBackground::Image { .. }) | None => scale_alpha(c, op),
+                    Some(bg) => {
+                        let under = sample_rich_background(bg, x, y, fallback_bg);
+                        blend_opaque(under, c, op)
+                    }
                 }
             };
             palette.bg_primary = blend_surface(palette.bg_primary, panel_op, (0.50, 0.50));
@@ -434,6 +436,15 @@ impl UiPalette {
         palette.text_primary =
             ensure_readable_contrast(palette.bg_primary, palette.text_primary, is_dark);
         palette
+    }
+
+    /// 判断五个铺满窗口的主面板底色是否均已不透明（此时底层 bg_layer 被 100% 遮挡，可直接跳过绘制）
+    pub fn is_background_fully_occluded(&self) -> bool {
+        self.bg_primary.a >= 0.999
+            && self.bg_titlebar.a >= 0.999
+            && self.bg_controls.a >= 0.999
+            && self.bg_sidebar.a >= 0.999
+            && self.bg_lyrics.a >= 0.999
     }
 
     /// 构造对应的 Iced 0.13.1 Theme
@@ -723,8 +734,16 @@ fn sample_rich_background(bg: &AppearanceBackground, x: f32, y: f32, fallback: C
                 let Some((br, bg, bb, ba)) = parse_hex_rgba(&b.color) else {
                     continue;
                 };
-                let bx = if b.x.is_finite() { b.x.clamp(0.0, 1.0) } else { 0.5 };
-                let by = if b.y.is_finite() { b.y.clamp(0.0, 1.0) } else { 0.5 };
+                let bx = if b.x.is_finite() {
+                    b.x.clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                let by = if b.y.is_finite() {
+                    b.y.clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
                 let radius = if b.radius.is_finite() {
                     b.radius.clamp(0.1, 1.5)
                 } else {
@@ -994,6 +1013,29 @@ mod tests {
         // 左侧栏采样到紫色光斑，播放控制条采样到蓝色光斑，二者色调应不同
         assert!(p.bg_sidebar.r > p.bg_controls.r);
         assert!(p.bg_controls.g > p.bg_sidebar.g);
+        assert!(p.is_background_fully_occluded());
+    }
+
+    #[test]
+    fn image_wallpaper_keeps_panels_translucent_and_not_occluded() {
+        let patch: AppearancePatch = serde_json::from_str(
+            r##"{
+                "background": {
+                    "type": "image",
+                    "image": "bg.png"
+                },
+                "surface": {
+                    "panel_opacity": 0.72,
+                    "controls_opacity": 0.85,
+                    "titlebar_opacity": 0.80
+                }
+            }"##,
+        )
+        .unwrap();
+        let p = UiPalette::resolve_with_appearance("dark", false, "#8b5cf6", Some(&patch));
+        assert!(p.bg_primary.a < 0.999);
+        assert!(p.bg_controls.a < 0.999);
+        assert!(!p.is_background_fully_occluded());
     }
 
     #[test]

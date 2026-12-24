@@ -4,12 +4,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use iced::mouse;
-use iced::widget::canvas::{self, Canvas, Frame, Geometry, Gradient};
 use iced::widget::{container, image as iced_image, stack, Space};
-use iced::{
-    Background, Color, ContentFit, Element, Length, Point, Rectangle, Renderer, Task, Theme,
-};
+use iced::{Background, Color, ContentFit, Element, Length, Radians, Task, Theme};
 
 use crate::i18n::{resolve_language, texts};
 use crate::services::plugins::{
@@ -529,46 +525,6 @@ fn render_radial_texture_sized(
     iced_image::Handle::from_rgba(width, height, pixels)
 }
 
-/// 整窗多色标线性渐变背景绘制器
-struct GradientBgCanvas {
-    stops: Vec<(f32, Color)>,
-    angle_deg: f32,
-}
-
-impl canvas::Program<Message> for GradientBgCanvas {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let rad = (if self.angle_deg.is_finite() {
-            self.angle_deg
-        } else {
-            135.0
-        } - 90.0)
-            .to_radians();
-        let dx = rad.cos();
-        let dy = rad.sin();
-        let cx = bounds.width * 0.5;
-        let cy = bounds.height * 0.5;
-        let half = (bounds.width * dx.abs() + bounds.height * dy.abs()) * 0.5;
-        let start = Point::new(cx - dx * half, cy - dy * half);
-        let end = Point::new(cx + dx * half, cy + dy * half);
-        let mut linear = canvas::gradient::Linear::new(start, end);
-        for &(offset, color) in &self.stops {
-            linear = linear.add_stop(offset, color);
-        }
-        frame.fill_rectangle(Point::ORIGIN, bounds.size(), Gradient::Linear(linear));
-        vec![frame.into_geometry()]
-    }
-}
-
 impl App {
     /// 当前生效的外观覆写层（动态临时覆写优先于全局静态主题）
     pub(super) fn active_appearance(&self) -> Option<&AppearanceLayer> {
@@ -912,14 +868,22 @@ impl App {
                                     .into()
                             })
                     } else {
+                        // 使用原生 Quad 线性渐变替代未缓存 Canvas，避免 Layer::damage 判定为脏导致每帧全屏重绘
+                        let deg = if angle.is_finite() { *angle } else { 135.0 };
+                        let mut linear = iced::gradient::Linear::new(Radians(deg.to_radians()));
+                        for &(offset, color) in resolved.iter().take(8) {
+                            linear = linear.add_stop(offset, color);
+                        }
+                        let grad = iced::Gradient::Linear(linear);
                         Some(
-                            Canvas::new(GradientBgCanvas {
-                                stops: resolved,
-                                angle_deg: *angle,
-                            })
-                            .width(Length::Fill)
-                            .height(Length::Fill)
-                            .into(),
+                            container(Space::new(Length::Fill, Length::Fill))
+                                .width(Length::Fill)
+                                .height(Length::Fill)
+                                .style(move |_theme: &Theme| container::Style {
+                                    background: Some(Background::Gradient(grad)),
+                                    ..Default::default()
+                                })
+                                .into(),
                         )
                     }
                 }
@@ -2463,7 +2427,8 @@ mod tests {
                 color: "#22d3ee80".into(),
             },
         ];
-        let handle = render_mesh_texture_sized(Color::from_rgba8(16, 16, 24, 1.0), &blobs, 320, 180);
+        let handle =
+            render_mesh_texture_sized(Color::from_rgba8(16, 16, 24, 1.0), &blobs, 320, 180);
         let iced_image::Handle::Rgba {
             width,
             height,

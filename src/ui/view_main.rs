@@ -211,8 +211,10 @@ impl App {
 
         let modal_blocking = self.has_blocking_overlay();
         let mut root_layers: Vec<Element<'_, Message>> = Vec::new();
-        if let Some(bg_layer) = self.render_appearance_background() {
-            root_layers.push(bg_layer);
+        if !p.is_background_fully_occluded() {
+            if let Some(bg_layer) = self.render_appearance_background() {
+                root_layers.push(bg_layer);
+            }
         }
         root_layers.push(crate::ui::widgets::pointer_blocker(
             main_layout,

@@ -6,12 +6,174 @@ use iced::{Background, Border, Color, Shadow, Theme};
 use crate::services::plugins::{parse_hex_rgba, AppearancePatch};
 use crate::utils::accent::{derive_accent_palette, Rgb, Rgba};
 
+/// 阴影强度档位
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ShadowStrength {
+    #[default]
+    None,
+    Subtle,
+    Medium,
+    Strong,
+}
+
+/// 主窗框架形态（贴边或悬浮卡片）
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ChromeStyle {
+    #[default]
+    Classic,
+    Floating,
+}
+
+/// 分隔线形态
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DividerStyle {
+    #[default]
+    Line,
+    None,
+    Gap,
+}
+
+/// 歌曲行选中态风格
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SongActiveStyle {
+    #[default]
+    Tint,
+    Pill,
+    LeftBar,
+    Border,
+}
+
+/// 播放键风格
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PlayButtonStyle {
+    #[default]
+    Gradient,
+    Solid,
+    Outline,
+    Glass,
+}
+
+/// 进度条拇指形态
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ProgressThumb {
+    #[default]
+    Dot,
+    Bar,
+    HoverOnly,
+}
+
+/// 歌词对齐方式
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LyricAlign {
+    #[default]
+    Center,
+    Left,
+}
+
+/// 歌词高亮模式（双色硬边界连续扫描 / 整句高亮）
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LyricHighlightMode {
+    #[default]
+    KaraokeSweep,
+    SolidHighlight,
+}
+
+/// 侧栏选中态风格
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SidebarActiveStyle {
+    #[default]
+    Tint,
+    LeftBar,
+    Pill,
+}
+
+/// 标题栏搜索框形态
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TitlebarSearchStyle {
+    #[default]
+    Rounded,
+    Pill,
+    Underline,
+}
+
+/// 主题几何与组件样式令牌（Copy，渲染路径零堆分配；默认值严格对齐原生基线）
+#[derive(Debug, Clone, Copy)]
+pub struct UiStyleTokens {
+    pub radius_sm: f32,
+    pub radius_md: f32,
+    pub radius_lg: f32,
+    pub radius_pill: f32,
+    pub radius_panel: f32,
+    pub border_width: f32,
+    pub shadow_strength: ShadowStrength,
+    pub shadow_color: Option<Color>,
+    pub chrome_style: ChromeStyle,
+    pub divider_style: DividerStyle,
+    pub song_row_height: f32,
+    pub song_active_style: SongActiveStyle,
+    pub zebra_stripe: Option<Color>,
+    pub play_button_style: PlayButtonStyle,
+    pub play_button_radius: Option<f32>,
+    pub play_button_glow: f32,
+    pub progress_height: f32,
+    pub progress_thumb: ProgressThumb,
+    pub lyric_align: LyricAlign,
+    pub lyric_highlight_mode: LyricHighlightMode,
+    pub lyric_active_scale: f32,
+    pub lyric_inactive_opacity: f32,
+    pub lyric_fade_mask_ratio: f32,
+    pub lyric_line_height: f32,
+    pub sidebar_active_style: SidebarActiveStyle,
+    pub sidebar_item_radius: f32,
+    pub sidebar_item_height: f32,
+    pub titlebar_search_style: TitlebarSearchStyle,
+    pub titlebar_separator: bool,
+}
+
+impl Default for UiStyleTokens {
+    fn default() -> Self {
+        Self {
+            radius_sm: 5.0,
+            radius_md: 6.0,
+            radius_lg: 10.0,
+            radius_pill: 999.0,
+            radius_panel: 10.0,
+            border_width: 1.0,
+            shadow_strength: ShadowStrength::None,
+            shadow_color: None,
+            chrome_style: ChromeStyle::Classic,
+            divider_style: DividerStyle::Line,
+            song_row_height: 34.0,
+            song_active_style: SongActiveStyle::Tint,
+            zebra_stripe: None,
+            play_button_style: PlayButtonStyle::Gradient,
+            play_button_radius: None,
+            play_button_glow: 0.0,
+            progress_height: 3.0,
+            progress_thumb: ProgressThumb::Dot,
+            lyric_align: LyricAlign::Center,
+            lyric_highlight_mode: LyricHighlightMode::KaraokeSweep,
+            lyric_active_scale: 1.25,
+            lyric_inactive_opacity: 0.42,
+            lyric_fade_mask_ratio: 0.15,
+            lyric_line_height: 50.0,
+            sidebar_active_style: SidebarActiveStyle::Tint,
+            sidebar_item_radius: 6.0,
+            sidebar_item_height: 30.0,
+            titlebar_search_style: TitlebarSearchStyle::Rounded,
+            titlebar_separator: true,
+        }
+    }
+}
+
 /// 全局语义色板（Copy，零借用冲突）
 #[derive(Debug, Clone, Copy)]
 pub struct UiPalette {
     pub is_dark: bool,
     pub bg_primary: Color,
     pub bg_secondary: Color,
+    pub bg_sidebar: Color,
+    pub bg_lyrics: Color,
     pub bg_titlebar: Color,
     pub bg_controls: Color,
     pub bg_elevated: Color,
@@ -26,11 +188,21 @@ pub struct UiPalette {
     pub scrollbar_thumb: Color,
     pub scrollbar_hover: Color,
     pub danger: Color,
+    pub success: Color,
     pub accent: Color,
     pub accent_soft: Color,
     pub accent_soft_hover: Color,
     pub brand_from: Color,
     pub brand_to: Color,
+    pub active_row_bg: Color,
+    pub active_row_text: Color,
+    pub playing_bar: Color,
+    pub tooltip_bg: Color,
+    pub tooltip_text: Color,
+    pub tooltip_border: Color,
+    pub glass_highlight: Color,
+    pub modal_scrim: Color,
+    pub tokens: UiStyleTokens,
 }
 
 impl UiPalette {
@@ -56,13 +228,14 @@ impl UiPalette {
             Some("light") => false,
             _ => base_dark,
         };
-        // 用户手动选定的强调色始终优先；仅当用户保持默认色时采纳外观覆写中的默认 accent
-        let effective_accent = if accent_color == "default" {
+        // 默认尊重用户手动选色；主题声明 accent_policy="prefer_theme" 时主题优先
+        let prefer_theme = patch.and_then(|p| p.accent_policy.as_deref()) == Some("prefer_theme");
+        let effective_accent = if !prefer_theme && accent_color != "default" {
+            accent_color
+        } else {
             patch
                 .and_then(|p| p.accent.as_deref())
                 .unwrap_or(accent_color)
-        } else {
-            accent_color
         };
         let vars = derive_accent_palette(effective_accent, is_dark);
         let accent = rgb_to_color(vars.accent);
@@ -76,6 +249,8 @@ impl UiPalette {
                 is_dark: true,
                 bg_primary: hex_to_color("#1e1e2e"),
                 bg_secondary: hex_to_color("#232334"),
+                bg_sidebar: hex_to_color("#232334"),
+                bg_lyrics: hex_to_color("#1e1e2e"),
                 bg_titlebar: hex_to_color("#181825"),
                 bg_controls: hex_to_color("#252536"),
                 bg_elevated: hex_to_color("#313244"),
@@ -90,17 +265,29 @@ impl UiPalette {
                 scrollbar_thumb: Color::from_rgba(1.0, 1.0, 1.0, 0.12),
                 scrollbar_hover: Color::from_rgba(1.0, 1.0, 1.0, 0.20),
                 danger: hex_to_color("#e81123"),
+                success: hex_to_color("#10b981"),
                 accent,
                 accent_soft,
                 accent_soft_hover,
                 brand_from,
                 brand_to,
+                active_row_bg: accent_soft,
+                active_row_text: accent,
+                playing_bar: accent,
+                tooltip_bg: hex_to_color("#313244"),
+                tooltip_text: hex_to_color("#e0e0e0"),
+                tooltip_border: Color::from_rgba(1.0, 1.0, 1.0, 0.18),
+                glass_highlight: Color::from_rgba(1.0, 1.0, 1.0, 0.12),
+                modal_scrim: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
+                tokens: UiStyleTokens::default(),
             }
         } else {
             Self {
                 is_dark: false,
                 bg_primary: hex_to_color("#f5f5fa"),
                 bg_secondary: hex_to_color("#ffffff"),
+                bg_sidebar: hex_to_color("#ffffff"),
+                bg_lyrics: hex_to_color("#f5f5fa"),
                 bg_titlebar: hex_to_color("#eeedf3"),
                 bg_controls: hex_to_color("#f0eff6"),
                 bg_elevated: hex_to_color("#ffffff"),
@@ -115,11 +302,21 @@ impl UiPalette {
                 scrollbar_thumb: Color::from_rgba(0.0, 0.0, 0.0, 0.14),
                 scrollbar_hover: Color::from_rgba(0.0, 0.0, 0.0, 0.24),
                 danger: hex_to_color("#e81123"),
+                success: hex_to_color("#10b981"),
                 accent,
                 accent_soft,
                 accent_soft_hover,
                 brand_from,
                 brand_to,
+                active_row_bg: accent_soft,
+                active_row_text: accent,
+                playing_bar: accent,
+                tooltip_bg: hex_to_color("#ffffff"),
+                tooltip_text: hex_to_color("#2a2a3c"),
+                tooltip_border: Color::from_rgba(0.0, 0.0, 0.0, 0.18),
+                glass_highlight: Color::from_rgba(1.0, 1.0, 1.0, 0.35),
+                modal_scrim: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
+                tokens: UiStyleTokens::default(),
             }
         };
 
@@ -133,6 +330,8 @@ impl UiPalette {
             };
             apply_opt(&mut palette.bg_primary, &p.colors.bg_primary);
             apply_opt(&mut palette.bg_secondary, &p.colors.bg_secondary);
+            apply_opt(&mut palette.bg_sidebar, &p.colors.bg_sidebar);
+            apply_opt(&mut palette.bg_lyrics, &p.colors.bg_lyrics);
             apply_opt(&mut palette.bg_titlebar, &p.colors.bg_titlebar);
             apply_opt(&mut palette.bg_controls, &p.colors.bg_controls);
             apply_opt(&mut palette.bg_elevated, &p.colors.bg_elevated);
@@ -142,12 +341,39 @@ impl UiPalette {
             apply_opt(&mut palette.text_tertiary, &p.colors.text_tertiary);
             apply_opt(&mut palette.border, &p.colors.border);
             apply_opt(&mut palette.hover, &p.colors.hover);
+            apply_opt(&mut palette.border_strong, &p.colors.border_strong);
+            apply_opt(&mut palette.track_bg, &p.colors.track_bg);
+            apply_opt(&mut palette.scrollbar_thumb, &p.colors.scrollbar_thumb);
+            apply_opt(&mut palette.scrollbar_hover, &p.colors.scrollbar_hover);
+            apply_opt(&mut palette.danger, &p.colors.danger);
+            apply_opt(&mut palette.success, &p.colors.success);
+            apply_opt(&mut palette.accent_soft, &p.colors.accent_soft);
+            apply_opt(&mut palette.accent_soft_hover, &p.colors.accent_soft_hover);
+            apply_opt(&mut palette.brand_from, &p.colors.brand_from);
+            apply_opt(&mut palette.brand_to, &p.colors.brand_to);
+            apply_opt(&mut palette.active_row_bg, &p.colors.active_row_bg);
+            apply_opt(&mut palette.active_row_text, &p.colors.active_row_text);
+            apply_opt(&mut palette.playing_bar, &p.colors.playing_bar);
+            apply_opt(&mut palette.tooltip_bg, &p.colors.tooltip_bg);
+            apply_opt(&mut palette.tooltip_text, &p.colors.tooltip_text);
+            apply_opt(&mut palette.tooltip_border, &p.colors.tooltip_border);
+            apply_opt(&mut palette.glass_highlight, &p.colors.glass_highlight);
+
+            // 未显式覆写侧栏/歌词底色时，继承主面板与歌曲列表底色
+            if p.colors.bg_sidebar.is_none() {
+                palette.bg_sidebar = palette.bg_secondary;
+            }
+            if p.colors.bg_lyrics.is_none() {
+                palette.bg_lyrics = palette.bg_primary;
+            }
 
             // 存在图片或渐变背景时，按 surface 叠层透明度柔化面板底色以透出底层背景
             let (panel_op, ctrl_op, title_op) = p.effective_opacities();
             if panel_op < 0.999 {
                 palette.bg_primary = scale_alpha(palette.bg_primary, panel_op);
                 palette.bg_secondary = scale_alpha(palette.bg_secondary, panel_op);
+                palette.bg_sidebar = scale_alpha(palette.bg_sidebar, panel_op);
+                palette.bg_lyrics = scale_alpha(palette.bg_lyrics, panel_op);
             }
             if ctrl_op < 0.999 {
                 palette.bg_controls = scale_alpha(palette.bg_controls, ctrl_op);
@@ -157,6 +383,9 @@ impl UiPalette {
             }
         }
 
+        // 对比度护栏：防止主题误配黑底黑字或白底白字导致完全不可读
+        palette.text_primary =
+            ensure_readable_contrast(palette.bg_primary, palette.text_primary, is_dark);
         palette
     }
 
@@ -172,7 +401,7 @@ impl UiPalette {
                 background: self.bg_primary,
                 text: self.text_primary,
                 primary: self.accent,
-                success: hex_to_color("#10b981"),
+                success: self.success,
                 danger: self.danger,
             },
         )
@@ -185,6 +414,35 @@ fn rgb_to_color(rgb: Rgb) -> Color {
 
 fn rgba_to_color(rgba: Rgba) -> Color {
     Color::from_rgba8(rgba.r, rgba.g, rgba.b, rgba.a)
+}
+
+/// sRGB 近似相对亮度（WCAG 线性化）
+fn relative_luminance(c: Color) -> f32 {
+    let lin = |v: f32| {
+        let v = v.clamp(0.0, 1.0);
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+}
+
+/// 对比度护栏：当主文字与背景对比度 < 2.2 时回退到基准深浅色默认主文字色
+pub fn ensure_readable_contrast(bg: Color, fg: Color, is_dark: bool) -> Color {
+    let l_bg = relative_luminance(bg);
+    let l_fg = relative_luminance(fg);
+    let ratio = (l_bg.max(l_fg) + 0.05) / (l_bg.min(l_fg) + 0.05);
+    if ratio < 2.2 {
+        if is_dark {
+            hex_to_color("#e0e0e0")
+        } else {
+            hex_to_color("#2a2a3c")
+        }
+    } else {
+        fg
+    }
 }
 
 /// 将 `#rrggbb` 转换为 `iced::Color`
@@ -367,10 +625,10 @@ pub fn auto_hide_scrollable_style(
 /// 通用悬停气泡提示样式（禁用 tiny-skia 模糊阴影以避免叠加黑块伪影）
 pub fn tooltip_container_style(palette: UiPalette) -> impl Fn(&Theme) -> container::Style {
     move |_theme: &Theme| container::Style {
-        background: Some(Background::Color(palette.bg_elevated)),
-        text_color: Some(palette.text_primary),
+        background: Some(Background::Color(palette.tooltip_bg)),
+        text_color: Some(palette.tooltip_text),
         border: Border {
-            color: palette.border_strong,
+            color: palette.tooltip_border,
             width: 1.0,
             radius: 5.0.into(),
         },
@@ -381,6 +639,7 @@ pub fn tooltip_container_style(palette: UiPalette) -> impl Fn(&Theme) -> contain
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::plugins::{AppearanceBackground, AppearanceColors, AppearanceSurface};
 
     #[test]
     fn dark_and_light_palettes_match_design_tokens() {
@@ -397,8 +656,6 @@ mod tests {
 
     #[test]
     fn appearance_patch_overrides_palette_and_respects_user_accent() {
-        use crate::services::plugins::{AppearanceBackground, AppearanceColors, AppearanceSurface};
-
         let patch = AppearancePatch {
             base: Some("dark".to_string()),
             accent: Some("#22d3ee".to_string()),
@@ -410,13 +667,13 @@ mod tests {
             }),
             surface: AppearanceSurface {
                 panel_opacity: Some(0.65),
-                controls_opacity: None,
-                titlebar_opacity: None,
+                ..Default::default()
             },
             colors: AppearanceColors {
                 bg_primary: Some("#101420".to_string()),
                 ..Default::default()
             },
+            ..Default::default()
         };
 
         // 用户使用默认强调色时，采纳外观覆写中的 accent，且面板底色乘以 panel_opacity
@@ -428,5 +685,44 @@ mod tests {
         // 用户手动选定了强调色时，用户颜色优先
         let p_custom = UiPalette::resolve_with_appearance("light", false, "#f43f5e", Some(&patch));
         assert_eq!(p_custom.accent, hex_to_color("#f43f5e"));
+    }
+
+    #[test]
+    fn ensure_readable_contrast_falls_back_on_unreadable_pairs() {
+        let black = hex_to_color("#000000");
+        let white = hex_to_color("#ffffff");
+        assert_eq!(
+            ensure_readable_contrast(black, black, true),
+            hex_to_color("#e0e0e0")
+        );
+        assert_eq!(
+            ensure_readable_contrast(white, white, false),
+            hex_to_color("#2a2a3c")
+        );
+        assert_eq!(ensure_readable_contrast(black, white, true), white);
+        assert_eq!(ensure_readable_contrast(white, black, false), black);
+
+        // 通过外观补丁误配黑底黑字时，最终色板自动回退默认主文字色
+        let patch = AppearancePatch {
+            colors: AppearanceColors {
+                bg_primary: Some("#000000".to_string()),
+                text_primary: Some("#000000".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let p = UiPalette::resolve_with_appearance("dark", false, "default", Some(&patch));
+        assert_eq!(p.text_primary, hex_to_color("#e0e0e0"));
+    }
+
+    #[test]
+    fn accent_policy_prefer_theme_overrides_user_accent() {
+        let patch = AppearancePatch {
+            accent: Some("#e8c268".to_string()),
+            accent_policy: Some("prefer_theme".to_string()),
+            ..Default::default()
+        };
+        let p = UiPalette::resolve_with_appearance("dark", false, "#f43f5e", Some(&patch));
+        assert_eq!(p.accent, hex_to_color("#e8c268"));
     }
 }

@@ -205,16 +205,29 @@ fn default_auto_check_updates() -> bool {
     true
 }
 
-/// 插件通用持久化状态（业务无关：仅记录启用顺序与各插件通用 KV 配置）
+/// 全局唯一激活的静态插件主题引用（一次只激活某一个插件的某一套主题）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveThemeRef {
+    #[serde(default)]
+    pub plugin_id: String,
+    #[serde(default)]
+    pub theme_id: String,
+}
+
+/// 插件通用持久化状态（业务无关：仅记录启用顺序、当前激活主题与各插件通用 KV 配置）
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginsState {
-    /// 已启用的插件 ID 列表（顺序即槽位与外观层优先级顺序）
+    /// 已启用的插件 ID 列表（顺序即槽位优先级顺序）
     #[serde(default)]
     pub enabled_ids: Vec<String>,
     /// 各插件的通用配置键值：plugin_id -> (key -> value)
     #[serde(default)]
     pub configs: HashMap<String, HashMap<String, String>>,
+    /// 当前激活的静态插件主题（None 表示使用原生默认主题）
+    #[serde(default)]
+    pub active_theme: Option<ActiveThemeRef>,
 }
 
 /// 联网缓存但尚未正式下载的曲目元信息（用于后续正式下载时回传 `search_action` 并迁移曲目路径）
@@ -578,6 +591,26 @@ mod tests {
                 height: 760,
                 maximized: false,
             }
+        );
+    }
+
+    #[test]
+    fn plugins_state_active_theme_defaults_to_none_for_legacy_json() {
+        let legacy: PluginsState =
+            serde_json::from_str(r#"{"enabledIds":["aurora-night"],"configs":{}}"#).unwrap();
+        assert_eq!(legacy.active_theme, None);
+        assert_eq!(legacy.enabled_ids, vec!["aurora-night".to_string()]);
+
+        let current: PluginsState = serde_json::from_str(
+            r#"{"enabledIds":["prism"],"activeTheme":{"pluginId":"prism","themeId":"aurora-glass"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            current.active_theme,
+            Some(ActiveThemeRef {
+                plugin_id: "prism".to_string(),
+                theme_id: "aurora-glass".to_string(),
+            })
         );
     }
 }

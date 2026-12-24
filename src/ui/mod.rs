@@ -27,6 +27,7 @@ use iced::{window, Size, Task};
 
 use crate::audio::AudioEngine;
 use crate::i18n::{resolve_language, texts, Texts};
+use crate::models::ActiveThemeRef;
 use crate::services::default_apps::{self, DefaultAppStatus};
 use crate::services::file_ops::{self, RenameError};
 use crate::services::fonts::{self, SystemFontItem};
@@ -42,6 +43,7 @@ use crate::ui::views::playlist_sidebar::{create_playlist_input_id, rename_playli
 use crate::ui::views::plugin_modal::{plugin_modal_input_id, MountedSlotItem};
 use crate::ui::views::settings_view::{
     self, eq_preset_input_id, font_search_input_id, PresetPluginUiStatus, SettingsTab,
+    ThemeGalleryFilter,
 };
 use crate::ui::views::song_list::{
     menu_create_playlist_input_id, rename_track_input_id, song_list_scroll_id, ROW_HEIGHT,
@@ -370,6 +372,18 @@ pub enum Message {
     SettingsPluginImportFinished(Option<Result<plugins::PluginInstallResult, String>>),
     /// 设置页：卸载指定插件
     SettingsUninstallPlugin(String),
+    /// 设置页插件卡片：打开指定插件的独立主题选择页
+    SettingsOpenThemeGallery(String),
+    /// 主题选择页：返回插件列表并立即释放缩略图缓存
+    SettingsCloseThemeGallery,
+    /// 主题选择页：切换深浅/自适应筛选
+    SettingsThemeGalleryFilterChanged(ThemeGalleryFilter),
+    /// 主题选择页：异步缩略图批量解码完成（代际号防乱序）
+    ThemeGalleryThumbsLoaded(u64, HashMap<String, iced_image::Handle>),
+    /// 主题选择页：选中并激活指定插件的指定主题
+    SettingsSelectPluginTheme(String, String),
+    /// 插件卡片或主题选择页：恢复原生默认主题
+    SettingsResetPluginTheme,
     /// 设置页：下载并安装（或更新）指定官方预制插件
     SettingsInstallPresetPlugin(String),
     /// 设置页：检查指定官方预制插件的新版本
@@ -600,7 +614,10 @@ pub struct App {
     pub anim_elapsed_secs: f32,
     // 通用低耦合插件状态（不含任何具体业务字段）
     pub plugin_packs: Vec<PluginPack>,
-    pub appearance_layers: Vec<AppearanceLayer>,
+    /// 全局唯一激活的静态插件主题（严格由 state.plugins.active_theme 驱动）
+    pub active_static_theme: Option<AppearanceLayer>,
+    /// 全局唯一运行时临时外观覆写（优先级高于静态主题）
+    pub dynamic_appearance_override: Option<AppearanceLayer>,
     pub active_bg_image: Option<(PathBuf, iced_image::Handle)>,
     pub cached_titlebar_slots: Vec<MountedSlotItem>,
     pub cached_sidebar_slots: Vec<MountedSlotItem>,
@@ -637,6 +654,14 @@ pub struct App {
     pub ipc_rx: Option<tokio::sync::mpsc::UnboundedReceiver<Vec<String>>>,
     /// 设置页当前已展开的插件 ID 集合（默认全部折叠，只显示标题行）
     pub expanded_plugin_ids: HashSet<String>,
+    /// 独立主题选择页当前浏览的插件 ID（None 表示未打开画廊）
+    pub theme_gallery_plugin_id: Option<String>,
+    /// 主题选择页深浅筛选条件
+    pub theme_gallery_filter: ThemeGalleryFilter,
+    /// 主题选择页异步缩略图缓存（仅打开画廊时存在，离开立即清空）
+    pub theme_gallery_thumbs: HashMap<String, iced_image::Handle>,
+    /// 主题缩略图异步加载代际号（防切页乱序覆写）
+    pub theme_gallery_gen: u64,
     /// 插件卸载二次确认倒计时（plugin_id, 截止时间，4 秒内二次点击才执行卸载）
     pub uninstall_confirm: Option<(String, Instant)>,
     /// 官方预制插件检查更新 / 下载安装状态（key 为 plugin_id）
@@ -663,7 +688,7 @@ impl App {
         let init_h = init_window.height as f32;
         let init_size = Size::new(init_w, init_h);
 
-        let state = PlayerState::from_persisted(persisted);
+        let mut state = PlayerState::from_persisted(persisted);
         let audio = AudioEngine::new(state.eq.enabled, &state.eq.gains);
         let preview_audio = AudioEngine::new(state.eq.enabled, &state.eq.gains);
 
@@ -672,21 +697,48 @@ impl App {
         crate::ui::theme::set_active_font(state.font_family.as_deref());
         crate::ui::theme::set_active_font_scale(state.ui_font_scale);
         let plugin_packs = plugins::scan_plugins();
-        let mut appearance_layers: Vec<AppearanceLayer> = Vec::new();
-        for enabled_id in &state.plugins.enabled_ids {
-            if let Some(pack) = plugin_packs.iter().find(|p| &p.id == enabled_id) {
-                if let Some(patch) = pack.static_appearance() {
-                    appearance_layers.push(AppearanceLayer {
-                        plugin_id: pack.id.clone(),
-                        plugin_dir: pack.dir.clone(),
-                        patch: patch.clone(),
-                        is_dynamic: false,
-                    });
+        // 旧配置未指定 active_theme 时自动迁移到最后一个启用的旧式静态外观插件
+        if state.plugins.active_theme.is_none() {
+            let mut last_legacy: Option<String> = None;
+            for eid in &state.plugins.enabled_ids {
+                if let Some(pack) = plugin_packs.iter().find(|p| p.id == eid.as_str()) {
+                    if pack.has_themes() {
+                        last_legacy = Some(pack.id.clone());
+                    }
+                }
+            }
+            if let Some(pid) = last_legacy {
+                if let Some(pack) = plugin_packs.iter().find(|p| p.id == pid) {
+                    if let Some(first) = pack.resolved_themes.first() {
+                        state.plugins.active_theme = Some(ActiveThemeRef {
+                            plugin_id: pid,
+                            theme_id: first.id.clone(),
+                        });
+                    }
                 }
             }
         }
-        let active_bg_image = appearance_layers
-            .last()
+        let active_static_theme = state.plugins.active_theme.as_ref().and_then(|aref| {
+            if !state
+                .plugins
+                .enabled_ids
+                .iter()
+                .any(|id| id == &aref.plugin_id)
+            {
+                return None;
+            }
+            let pack = plugin_packs.iter().find(|p| p.id == aref.plugin_id)?;
+            let patch = pack.resolve_theme_patch(&aref.theme_id, system_dark)?;
+            Some(AppearanceLayer {
+                plugin_id: pack.id.clone(),
+                theme_id: aref.theme_id.clone(),
+                plugin_dir: pack.dir.clone(),
+                patch,
+                is_dynamic: false,
+            })
+        });
+        let active_bg_image = active_static_theme
+            .as_ref()
             .and_then(|layer| layer.patch.resolved_bg_image(&layer.plugin_dir))
             .map(|path| {
                 let handle = iced_image::Handle::from_path(&path);
@@ -696,7 +748,7 @@ impl App {
             &state.theme,
             system_dark,
             &state.accent_color,
-            appearance_layers.last().map(|l| &l.patch),
+            active_static_theme.as_ref().map(|l| &l.patch),
         );
         let cached_iced_theme = palette.to_iced_theme();
         let app_texts = texts(resolve_language(&state.language));
@@ -860,7 +912,8 @@ impl App {
             anim_started_at: Instant::now(),
             anim_elapsed_secs: 0.0,
             plugin_packs,
-            appearance_layers,
+            active_static_theme,
+            dynamic_appearance_override: None,
             active_bg_image,
             cached_titlebar_slots: Vec::new(),
             cached_sidebar_slots: Vec::new(),
@@ -889,6 +942,10 @@ impl App {
             update_download_rx: None,
             ipc_rx: None,
             expanded_plugin_ids: HashSet::new(),
+            theme_gallery_plugin_id: None,
+            theme_gallery_filter: ThemeGalleryFilter::All,
+            theme_gallery_thumbs: HashMap::new(),
+            theme_gallery_gen: 0,
             uninstall_confirm: None,
             preset_plugin_statuses: HashMap::new(),
             preset_download_rxs: HashMap::new(),
@@ -2087,6 +2144,7 @@ impl App {
                     return window::close(id);
                 }
                 if Some(id) == self.main_window {
+                    self.clear_theme_gallery();
                     if self.flush_persist().is_err() {
                         let title = "FlashMusic".to_string();
                         let msg = self.texts.save_failed.to_string();
@@ -2128,6 +2186,7 @@ impl App {
                 // 进入/退出设置页时保留当前联网搜索结果与状态，返回歌曲列表后继续显示；
                 // 只有插件本身被禁用/卸载/重载或搜索词变化时才清理。
                 self.show_settings = !self.show_settings;
+                self.clear_theme_gallery();
                 self.font_picker_open = false;
                 self.cancel_shortcut_recording();
                 if !self.show_settings {
@@ -3229,6 +3288,7 @@ impl App {
             }
             Message::SettingsSelectTab(tab) => {
                 self.settings_tab = tab;
+                self.clear_theme_gallery();
                 self.font_picker_open = false;
                 if tab != SettingsTab::Shortcuts {
                     self.cancel_shortcut_recording();
@@ -3245,6 +3305,7 @@ impl App {
             }
             Message::SettingsBack => {
                 self.show_settings = false;
+                self.clear_theme_gallery();
                 self.font_picker_open = false;
                 self.eq_saving_preset = false;
                 self.eq_preset_error = None;
@@ -3821,8 +3882,30 @@ impl App {
                         self.plugin_modal = None;
                     }
                     self.dispatch_plugin_hook(&plugin_id, PluginHook::OnDisable);
+                    if self
+                        .state
+                        .plugins
+                        .active_theme
+                        .as_ref()
+                        .is_some_and(|a| a.plugin_id == plugin_id)
+                    {
+                        self.state.plugins.active_theme = None;
+                    }
+                    if self.theme_gallery_plugin_id.as_deref() == Some(plugin_id.as_str()) {
+                        self.clear_theme_gallery();
+                    }
                 } else {
                     self.state.plugins.enabled_ids.push(plugin_id.clone());
+                    if self.state.plugins.active_theme.is_none() {
+                        if let Some(pack) = self.plugin_packs.iter().find(|p| p.id == plugin_id) {
+                            if let Some(first) = pack.resolved_themes.first() {
+                                self.state.plugins.active_theme = Some(ActiveThemeRef {
+                                    plugin_id: plugin_id.clone(),
+                                    theme_id: first.id.clone(),
+                                });
+                            }
+                        }
+                    }
                     self.dispatch_plugin_hook(&plugin_id, PluginHook::OnEnable);
                 }
                 self.sync_appearance_layers();
@@ -3901,6 +3984,7 @@ impl App {
                 }
                 // 重载插件可能改变在线搜索提供者：关闭在线面板并停其试听
                 self.close_online_search();
+                self.clear_theme_gallery();
                 self.plugin_packs = plugins::scan_plugins();
                 self.sync_appearance_layers();
                 self.refresh_visuals();
@@ -3978,6 +4062,16 @@ impl App {
                         self.expanded_plugin_ids.remove(&plugin_id);
                         self.preset_plugin_statuses.remove(&plugin_id);
                         self.preset_download_rxs.remove(&plugin_id);
+                        self.clear_theme_gallery();
+                        if self
+                            .state
+                            .plugins
+                            .active_theme
+                            .as_ref()
+                            .is_some_and(|a| a.plugin_id == plugin_id)
+                        {
+                            self.state.plugins.active_theme = None;
+                        }
                         self.plugin_packs = plugins::scan_plugins();
                         self.sync_appearance_layers();
                         self.refresh_visuals();
@@ -3988,6 +4082,82 @@ impl App {
                     Err(err) => {
                         self.show_toast(err, "error");
                     }
+                }
+                Task::none()
+            }
+            Message::SettingsOpenThemeGallery(plugin_id) => {
+                self.theme_gallery_gen = self.theme_gallery_gen.wrapping_add(1);
+                let gen = self.theme_gallery_gen;
+                self.theme_gallery_plugin_id = Some(plugin_id.clone());
+                self.theme_gallery_filter = ThemeGalleryFilter::All;
+                self.theme_gallery_thumbs.clear();
+                if let Some(pack) = self.plugin_packs.iter().find(|p| p.id == plugin_id) {
+                    if pack.has_themes() {
+                        return plugin_runtime::load_theme_gallery_thumbs(
+                            pack.clone(),
+                            self.system_dark,
+                            gen,
+                        );
+                    }
+                }
+                Task::none()
+            }
+            Message::SettingsCloseThemeGallery => {
+                self.clear_theme_gallery();
+                Task::none()
+            }
+            Message::SettingsThemeGalleryFilterChanged(filter) => {
+                self.theme_gallery_filter = filter;
+                Task::none()
+            }
+            Message::ThemeGalleryThumbsLoaded(gen, thumbs) => {
+                // 过期代际或已离开画廊时直接丢弃，立即释放缩略图内存
+                if gen == self.theme_gallery_gen && self.theme_gallery_plugin_id.is_some() {
+                    self.theme_gallery_thumbs = thumbs;
+                }
+                Task::none()
+            }
+            Message::SettingsSelectPluginTheme(plugin_id, theme_id) => {
+                let Some(pack) = self
+                    .plugin_packs
+                    .iter()
+                    .find(|p| p.id == plugin_id)
+                    .cloned()
+                else {
+                    return Task::none();
+                };
+                if !pack.has_themes() || pack.find_theme(&theme_id).is_none() {
+                    return Task::none();
+                }
+                if !self
+                    .state
+                    .plugins
+                    .enabled_ids
+                    .iter()
+                    .any(|id| id == &plugin_id)
+                {
+                    self.state.plugins.enabled_ids.push(plugin_id.clone());
+                    self.dispatch_plugin_hook(&plugin_id, PluginHook::OnEnable);
+                }
+                self.dynamic_appearance_override = None;
+                self.state.plugins.active_theme = Some(ActiveThemeRef {
+                    plugin_id,
+                    theme_id,
+                });
+                self.sync_appearance_layers();
+                self.refresh_visuals();
+                self.push_desktop_lyrics_snapshot();
+                storage::save_state_async(self.state.to_persisted());
+                Task::none()
+            }
+            Message::SettingsResetPluginTheme => {
+                let had_static = self.state.plugins.active_theme.take().is_some();
+                let had_dynamic = self.dynamic_appearance_override.take().is_some();
+                if had_static || had_dynamic {
+                    self.sync_appearance_layers();
+                    self.refresh_visuals();
+                    self.push_desktop_lyrics_snapshot();
+                    storage::save_state_async(self.state.to_persisted());
                 }
                 Task::none()
             }
@@ -4156,6 +4326,7 @@ impl App {
                 self.close_online_search();
                 self.cancel_active_plugin_request();
                 self.stop_preview_audio();
+                self.clear_theme_gallery();
                 self.plugin_packs = plugins::scan_plugins();
                 self.sync_appearance_layers();
                 self.refresh_visuals();
@@ -4278,6 +4449,7 @@ impl App {
                     if self.search_action_in_flight.is_some() {
                         self.cancel_active_plugin_request();
                     }
+                    self.clear_theme_gallery();
                     self.plugin_packs = plugins::scan_plugins();
                     self.sync_appearance_layers();
                     self.refresh_visuals();

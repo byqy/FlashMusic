@@ -36,6 +36,14 @@ pub const HOOK_MAX_TIMEOUT_MS: u64 = 5_000;
 pub const MAX_ARCHIVE_UNCOMPRESSED_BYTES: u64 = 100 * 1024 * 1024;
 /// 插件压缩包最大条目数上限
 pub const MAX_ARCHIVE_ENTRIES: usize = 1_000;
+/// 单个插件最多保留的主题套数（超限截断防滥用）
+pub const MAX_PLUGIN_THEMES: usize = 32;
+/// 单个外部主题 JSON 上限（256 KB）
+pub const MAX_THEME_FILE_BYTES: u64 = 256 * 1024;
+/// 单张主题效果图上限（2 MB）
+pub const MAX_PREVIEW_IMAGE_BYTES: u64 = 2 * 1024 * 1024;
+/// 单个主题捆绑字体上限（15 MB）
+pub const MAX_FONT_FILE_BYTES: u64 = 15 * 1024 * 1024;
 
 /// Windows 创建隐藏控制台子进程标志（CREATE_NO_WINDOW）
 #[cfg(target_os = "windows")]
@@ -273,6 +281,8 @@ pub struct AppearanceSurface {
 pub struct AppearanceColors {
     pub bg_primary: Option<String>,
     pub bg_secondary: Option<String>,
+    pub bg_sidebar: Option<String>,
+    pub bg_lyrics: Option<String>,
     pub bg_titlebar: Option<String>,
     pub bg_controls: Option<String>,
     pub bg_elevated: Option<String>,
@@ -282,6 +292,23 @@ pub struct AppearanceColors {
     pub text_tertiary: Option<String>,
     pub border: Option<String>,
     pub hover: Option<String>,
+    pub border_strong: Option<String>,
+    pub track_bg: Option<String>,
+    pub scrollbar_thumb: Option<String>,
+    pub scrollbar_hover: Option<String>,
+    pub danger: Option<String>,
+    pub success: Option<String>,
+    pub accent_soft: Option<String>,
+    pub accent_soft_hover: Option<String>,
+    pub brand_from: Option<String>,
+    pub brand_to: Option<String>,
+    pub active_row_bg: Option<String>,
+    pub active_row_text: Option<String>,
+    pub playing_bar: Option<String>,
+    pub tooltip_bg: Option<String>,
+    pub tooltip_text: Option<String>,
+    pub tooltip_border: Option<String>,
+    pub glass_highlight: Option<String>,
 }
 
 /// 通用外观覆写包（静态声明或运行时 `appearance.apply` 共用）
@@ -293,6 +320,9 @@ pub struct AppearancePatch {
     /// 默认强调色（仅当用户未手动覆盖主题色时作为默认色生效）
     #[serde(default)]
     pub accent: Option<String>,
+    /// 强调色策略：`"respect_user"`（默认）| `"prefer_theme"`
+    #[serde(default)]
+    pub accent_policy: Option<String>,
     #[serde(default)]
     pub background: Option<AppearanceBackground>,
     #[serde(default)]
@@ -328,6 +358,117 @@ impl AppearancePatch {
             clamp_finite(self.surface.controls_opacity, def_ctrl, 0.25, 1.0),
             clamp_finite(self.surface.titlebar_opacity, def_title, 0.25, 1.0),
         )
+    }
+}
+
+/// 主题效果图与代表色预览声明
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginThemePreview {
+    /// 最多 4 个代表色（#rrggbb / #rrggbbaa），用于色点预览与缺图骨架兜底
+    #[serde(default)]
+    pub swatches: Vec<String>,
+    /// 单张主题效果图相对路径（推荐 16:10，支持 png/jpg/jpeg/webp，上限 2 MB）
+    #[serde(default)]
+    pub image: Option<String>,
+    /// 自适应主题的深色态效果图（缺省回退 image）
+    #[serde(default)]
+    pub image_dark: Option<String>,
+    /// 自适应主题的浅色态效果图（缺省回退 image）
+    #[serde(default)]
+    pub image_light: Option<String>,
+}
+
+/// 随系统/宿主深浅色自适应的双态外观变体
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct AppearanceVariants {
+    #[serde(default)]
+    pub dark: Option<Box<AppearancePatch>>,
+    #[serde(default)]
+    pub light: Option<Box<AppearancePatch>>,
+}
+
+/// 插件清单中的单套主题声明（支持内联、外部 JSON 与深浅双态变体三种方式）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PluginThemeEntry {
+    /// 插件内唯一主题 ID（复用 is_valid_plugin_id）
+    pub id: String,
+    pub name: LocalizedText,
+    #[serde(default)]
+    pub description: Option<LocalizedText>,
+    #[serde(default)]
+    pub preview: PluginThemePreview,
+    #[serde(default)]
+    pub appearance: Option<Box<AppearancePatch>>,
+    #[serde(default)]
+    pub file: Option<String>,
+    #[serde(default)]
+    pub variants: Option<AppearanceVariants>,
+}
+
+/// 主题深浅属性（用于画廊徽章与筛选）
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ThemeKind {
+    Dark,
+    Light,
+    #[default]
+    Adaptive,
+}
+
+impl ThemeKind {
+    /// 按单套外观补丁的 `base` 字段判定深浅属性（未指定时视为自适应）
+    pub fn from_patch(patch: &AppearancePatch) -> Self {
+        match patch.base.as_deref() {
+            Some("dark") => Self::Dark,
+            Some("light") => Self::Light,
+            _ => Self::Adaptive,
+        }
+    }
+}
+
+/// 扫描期预解析的主题（保留原始 JSON 以便运行期变量插值，绝不解码图片像素）
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedPluginTheme {
+    pub id: String,
+    pub name: LocalizedText,
+    pub description: Option<LocalizedText>,
+    pub preview: PluginThemePreview,
+    /// 原始外观 JSON（AppearancePatch 或包含 variants 的包装对象）
+    pub raw: Value,
+    pub kind: ThemeKind,
+    pub image_path: Option<PathBuf>,
+    pub image_dark_path: Option<PathBuf>,
+    pub image_light_path: Option<PathBuf>,
+}
+
+impl ResolvedPluginTheme {
+    /// 按宿主当前深浅态解析出最终外观补丁（深浅自适应变体择一）
+    pub fn resolve_patch(&self, system_dark: bool) -> Option<AppearancePatch> {
+        if let Some(variants) = self.raw.get("variants").and_then(Value::as_object) {
+            let chosen = if system_dark {
+                variants.get("dark")
+            } else {
+                variants.get("light")
+            }
+            .or_else(|| {
+                if system_dark {
+                    variants.get("light")
+                } else {
+                    variants.get("dark")
+                }
+            })?;
+            return serde_json::from_value(chosen.clone()).ok();
+        }
+        serde_json::from_value(self.raw.clone()).ok()
+    }
+
+    /// 按当前深浅态选择对应的效果图路径（深浅图缺省回退通用图）
+    pub fn preview_image_for(&self, system_dark: bool) -> Option<&PathBuf> {
+        let specific = if system_dark {
+            self.image_dark_path.as_ref()
+        } else {
+            self.image_light_path.as_ref()
+        };
+        specific.or(self.image_path.as_ref())
     }
 }
 
@@ -715,9 +856,12 @@ pub struct PluginManifest {
     pub hooks: Vec<PluginHook>,
     #[serde(default)]
     pub settings: Vec<PluginSettingField>,
-    /// 可选静态外观覆写（需同时声明 `appearance` 权限）
+    /// 可选静态外观覆写（旧版单主题写法，需同时声明 `appearance` 权限）
     #[serde(default)]
     pub appearance: Option<AppearancePatch>,
+    /// 多主题声明（每个插件最多保留前 MAX_PLUGIN_THEMES 套；需声明 `appearance` 权限）
+    #[serde(default)]
+    pub themes: Vec<PluginThemeEntry>,
     /// 声明自己是在线搜索提供者；仅在插件已启用且存在可执行命令时生效
     #[serde(default)]
     pub online_search: bool,
@@ -732,6 +876,8 @@ pub struct PluginPack {
     pub id: String,
     pub dir: PathBuf,
     pub manifest: PluginManifest,
+    /// 扫描期预解析的主题列表（绝不解码效果图像素）
+    pub resolved_themes: Vec<ResolvedPluginTheme>,
 }
 
 impl PluginPack {
@@ -759,13 +905,45 @@ impl PluginPack {
             .clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
     }
 
-    /// 若插件声明了静态外观且拥有 `appearance` 权限，返回其外观覆写
+    /// 若插件声明了旧版单静态外观且拥有 `appearance` 权限，返回其外观覆写
     pub fn static_appearance(&self) -> Option<&AppearancePatch> {
         if self.has_permission(Permission::Appearance) {
             self.manifest.appearance.as_ref()
         } else {
             None
         }
+    }
+
+    /// 插件是否拥有可被用户选择的外观主题
+    pub fn has_themes(&self) -> bool {
+        self.has_permission(Permission::Appearance)
+            && (!self.resolved_themes.is_empty() || self.manifest.appearance.is_some())
+    }
+
+    /// 按主题 ID 查找扫描期预解析的主题
+    pub fn find_theme(&self, theme_id: &str) -> Option<&ResolvedPluginTheme> {
+        if !self.has_permission(Permission::Appearance) {
+            return None;
+        }
+        self.resolved_themes.iter().find(|t| t.id == theme_id)
+    }
+
+    /// 按主题 ID 与当前深浅态解析最终外观补丁（兼容旧版 `default` 主题）
+    pub fn resolve_theme_patch(
+        &self,
+        theme_id: &str,
+        system_dark: bool,
+    ) -> Option<AppearancePatch> {
+        if !self.has_permission(Permission::Appearance) {
+            return None;
+        }
+        if let Some(theme) = self.find_theme(theme_id) {
+            return theme.resolve_patch(system_dark);
+        }
+        if theme_id == "default" {
+            return self.manifest.appearance.clone();
+        }
+        None
     }
 
     /// 校验该插件是否被允许执行指定宿主指令
@@ -968,19 +1146,21 @@ pub fn scan_plugins_in(root: &Path) -> Vec<PluginPack> {
         if manifest.api_version != PLUGIN_API_VERSION || manifest.name.is_empty() {
             continue;
         }
-        // 插件至少应提供可执行命令或静态外观声明之一
-        let has_static_appearance =
-            manifest.appearance.is_some() && manifest.permissions.contains(&Permission::Appearance);
+        // 插件至少应提供可执行命令或静态外观（旧 appearance / 新 themes[]）之一
+        let has_static_appearance = manifest.permissions.contains(&Permission::Appearance)
+            && (manifest.appearance.is_some() || !manifest.themes.is_empty());
         if manifest.command.is_empty() && !has_static_appearance {
             continue;
         }
         if !is_valid_plugin_id(&manifest.id) {
             manifest.id = dir_id.clone();
         }
+        let resolved_themes = resolve_themes_for_pack(&manifest, &dir);
         out.push(PluginPack {
             id: manifest.id.clone(),
             dir,
             manifest,
+            resolved_themes,
         });
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -1031,8 +1211,13 @@ pub fn resolve_plugin_config(
 // 6. 安全校验工具（路径防穿越、颜色解析、歌词校验）
 // ============================================================================
 
-/// 安全解析插件目录内相对图片路径（严防 `..` 路径穿越与超大位图）
-pub fn resolve_safe_plugin_image(plugin_dir: &Path, rel: &str) -> Option<PathBuf> {
+/// 安全解析插件目录内相对子文件路径（防 `..`、绝对路径、符号链接逃逸、扩展名与体积超限）
+pub fn resolve_safe_plugin_subfile(
+    plugin_dir: &Path,
+    rel: &str,
+    allowed_exts: &[&str],
+    max_bytes: u64,
+) -> Option<PathBuf> {
     let trimmed = rel.trim();
     if trimmed.is_empty() {
         return None;
@@ -1056,17 +1241,155 @@ pub fn resolve_safe_plugin_image(plugin_dir: &Path, rel: &str) -> Option<PathBuf
         return None;
     }
     let meta = fs::metadata(&canon_full).ok()?;
-    if !meta.is_file() || meta.len() > MAX_BG_IMAGE_BYTES {
+    if !meta.is_file() || meta.len() > max_bytes {
         return None;
     }
     let ext = canon_full
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())?;
-    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp") {
+    if !allowed_exts.iter().any(|allow| ext == *allow) {
         return None;
     }
     Some(canon_full)
+}
+
+/// 安全解析插件目录内相对图片路径（严防 `..` 路径穿越与超大位图）
+pub fn resolve_safe_plugin_image(plugin_dir: &Path, rel: &str) -> Option<PathBuf> {
+    resolve_safe_plugin_subfile(
+        plugin_dir,
+        rel,
+        &["png", "jpg", "jpeg", "webp", "bmp"],
+        MAX_BG_IMAGE_BYTES,
+    )
+}
+
+/// 扫描期预解析插件主题：仅校验路径并保存原始 JSON，绝不解码效果图或字体
+pub fn resolve_themes_for_pack(manifest: &PluginManifest, dir: &Path) -> Vec<ResolvedPluginTheme> {
+    const PREVIEW_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp"];
+    let mut out = Vec::new();
+    if !manifest.permissions.contains(&Permission::Appearance) {
+        return out;
+    }
+    if manifest.themes.is_empty() {
+        if let Some(ref appearance) = manifest.appearance {
+            let kind = ThemeKind::from_patch(appearance);
+            if let Ok(raw) = serde_json::to_value(appearance) {
+                out.push(ResolvedPluginTheme {
+                    id: "default".to_string(),
+                    name: manifest.name.clone(),
+                    description: manifest.description.clone(),
+                    preview: PluginThemePreview::default(),
+                    raw,
+                    kind,
+                    image_path: None,
+                    image_dark_path: None,
+                    image_light_path: None,
+                });
+            }
+        }
+        return out;
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    for entry in manifest.themes.iter().take(MAX_PLUGIN_THEMES) {
+        if !is_valid_plugin_id(&entry.id) || !seen.insert(entry.id.clone()) {
+            eprintln!("[插件主题] 跳过非法或重复主题 ID：{}", entry.id);
+            continue;
+        }
+        let raw = if let Some(ref appearance) = entry.appearance {
+            match serde_json::to_value(appearance.as_ref()) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("[插件主题] 主题 {} 序列化失败：{err}", entry.id);
+                    continue;
+                }
+            }
+        } else if let Some(ref variants) = entry.variants {
+            match serde_json::to_value(variants) {
+                Ok(v) => serde_json::json!({ "variants": v }),
+                Err(err) => {
+                    eprintln!("[插件主题] 主题 {} 变体序列化失败：{err}", entry.id);
+                    continue;
+                }
+            }
+        } else if let Some(ref rel) = entry.file {
+            let Some(path) = resolve_safe_plugin_subfile(dir, rel, &["json"], MAX_THEME_FILE_BYTES)
+            else {
+                eprintln!(
+                    "[插件主题] 主题 {} 外部 JSON 路径非法或超限：{}",
+                    entry.id, rel
+                );
+                continue;
+            };
+            let Ok(content) = fs::read_to_string(&path) else {
+                eprintln!("[插件主题] 主题 {} 外部 JSON 读取失败", entry.id);
+                continue;
+            };
+            match serde_json::from_str::<Value>(content.trim_start_matches('\u{feff}')) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("[插件主题] 主题 {} 外部 JSON 解析失败：{err}", entry.id);
+                    continue;
+                }
+            }
+        } else {
+            eprintln!(
+                "[插件主题] 主题 {} 缺少 appearance / variants / file 定义",
+                entry.id
+            );
+            continue;
+        };
+
+        // 校验原始 JSON 可解析为合法外观补丁或深浅变体包装
+        let kind = if let Some(vars) = raw.get("variants").and_then(Value::as_object) {
+            let has_dark = vars
+                .get("dark")
+                .and_then(|v| serde_json::from_value::<AppearancePatch>(v.clone()).ok())
+                .is_some();
+            let has_light = vars
+                .get("light")
+                .and_then(|v| serde_json::from_value::<AppearancePatch>(v.clone()).ok())
+                .is_some();
+            if !has_dark && !has_light {
+                eprintln!("[插件主题] 主题 {} 的 variants 无有效外观定义", entry.id);
+                continue;
+            }
+            if has_dark && has_light {
+                ThemeKind::Adaptive
+            } else if has_dark {
+                ThemeKind::Dark
+            } else {
+                ThemeKind::Light
+            }
+        } else {
+            match serde_json::from_value::<AppearancePatch>(raw.clone()) {
+                Ok(patch) => ThemeKind::from_patch(&patch),
+                Err(err) => {
+                    eprintln!("[插件主题] 主题 {} 外观定义解析失败：{err}", entry.id);
+                    continue;
+                }
+            }
+        };
+
+        let preview_image = |rel: &Option<String>| -> Option<PathBuf> {
+            rel.as_deref().and_then(|r| {
+                resolve_safe_plugin_subfile(dir, r, PREVIEW_EXTS, MAX_PREVIEW_IMAGE_BYTES)
+            })
+        };
+        out.push(ResolvedPluginTheme {
+            id: entry.id.clone(),
+            name: entry.name.clone(),
+            description: entry.description.clone(),
+            preview: entry.preview.clone(),
+            raw,
+            kind,
+            image_path: preview_image(&entry.preview.image),
+            image_dark_path: preview_image(&entry.preview.image_dark),
+            image_light_path: preview_image(&entry.preview.image_light),
+        });
+    }
+    out
 }
 
 /// 校验插件请求导入的音频文件路径必须位于任一授权目录内，且为受支持的音频格式
@@ -1619,10 +1942,10 @@ pub fn install_plugin_archive_with_expected_id(
     if manifest.name.is_empty() {
         return Err("plugin.json 缺少有效的 name 字段".to_string());
     }
-    let has_static_appearance =
-        manifest.appearance.is_some() && manifest.permissions.contains(&Permission::Appearance);
+    let has_static_appearance = manifest.permissions.contains(&Permission::Appearance)
+        && (manifest.appearance.is_some() || !manifest.themes.is_empty());
     if manifest.command.is_empty() && !has_static_appearance {
-        return Err("无效插件：需配置 command 或声明 appearance 静态外观".to_string());
+        return Err("无效插件：需配置 command 或声明 appearance / themes 静态外观".to_string());
     }
 
     // 确定合法 plugin_id（清单 id -> 顶层目录名 -> 压缩包文件名 stem）
@@ -1981,9 +2304,11 @@ mod tests {
                 hooks: Vec::new(),
                 settings: Vec::new(),
                 appearance: None,
+                themes: Vec::new(),
                 online_search: false,
                 online_library: false,
             },
+            resolved_themes: Vec::new(),
         };
 
         assert!(pack
@@ -2171,9 +2496,11 @@ mod tests {
                     default: String::new(),
                 }],
                 appearance: None,
+                themes: Vec::new(),
                 online_search: false,
                 online_library: false,
             },
+            resolved_themes: Vec::new(),
         };
         let mut config = HashMap::new();
         config.insert(
@@ -2494,6 +2821,7 @@ mod tests {
             id: "p".to_string(),
             dir: PathBuf::from("."),
             manifest: allowed,
+            resolved_themes: Vec::new(),
         };
         assert!(pack_allowed
             .check_effect_permission(&HostEffect::SearchResults {
@@ -2513,6 +2841,7 @@ mod tests {
             id: "p2".to_string(),
             dir: PathBuf::from("."),
             manifest: denied,
+            resolved_themes: Vec::new(),
         };
         let err = pack_denied
             .check_effect_permission(&HostEffect::SearchResults {
@@ -2551,9 +2880,11 @@ mod tests {
                 hooks: Vec::new(),
                 settings: Vec::new(),
                 appearance: None,
+                themes: Vec::new(),
                 online_search: true,
                 online_library,
             },
+            resolved_themes: Vec::new(),
         };
         // 扫描结果按 ID 升序：a-online 在前，b-online 在后
         let packs = vec![
@@ -2707,5 +3038,91 @@ mod tests {
         // 非法插件 ID 不得拼出越界缓存目录
         assert!(plugin_cache_dir_in(&root, "../escape").is_err());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manifest_themes_inline_file_variants_and_legacy_default() {
+        let root = unique_temp_dir("fm-themes-manifest");
+        fs::create_dir_all(root.join("themes")).unwrap();
+        fs::create_dir_all(root.join("previews")).unwrap();
+        fs::write(
+            root.join("themes/aurora.json"),
+            r##"{"base":"dark","accent":"#22d3ee"}"##,
+        )
+        .unwrap();
+        fs::write(root.join("previews/aurora.png"), [0u8; 32]).unwrap();
+
+        let raw = r##"{
+          "api_version":1,"id":"prism","name":"棱镜","permissions":["appearance"],
+          "themes":[
+            {"id":"inline","name":"内联","appearance":{"base":"light","accent":"#2f6b4f"}},
+            {"id":"from-file","name":"外部文件","file":"themes/aurora.json","preview":{"image":"previews/aurora.png","swatches":["#0b1120","#22d3ee"]}},
+            {"id":"adaptive","name":"自适应","variants":{"dark":{"base":"dark","accent":"#f59e0b"},"light":{"base":"light","accent":"#d97706"}}}
+          ]
+        }"##;
+        let manifest: PluginManifest = serde_json::from_str(raw).unwrap();
+        let themes = resolve_themes_for_pack(&manifest, &root);
+        assert_eq!(themes.len(), 3);
+        assert_eq!(themes[0].kind, ThemeKind::Light);
+        assert_eq!(
+            themes[0].resolve_patch(false).unwrap().accent.as_deref(),
+            Some("#2f6b4f")
+        );
+        assert_eq!(themes[1].kind, ThemeKind::Dark);
+        assert!(themes[1].image_path.is_some());
+        assert_eq!(themes[2].kind, ThemeKind::Adaptive);
+        assert_eq!(
+            themes[2].resolve_patch(true).unwrap().accent.as_deref(),
+            Some("#f59e0b")
+        );
+        assert_eq!(
+            themes[2].resolve_patch(false).unwrap().accent.as_deref(),
+            Some("#d97706")
+        );
+
+        let legacy: PluginManifest = serde_json::from_str(
+            r#"{"api_version":1,"id":"old","name":"旧主题","permissions":["appearance"],"appearance":{"base":"dark"}}"#,
+        )
+        .unwrap();
+        let legacy_themes = resolve_themes_for_pack(&legacy, &root);
+        assert_eq!(legacy_themes.len(), 1);
+        assert_eq!(legacy_themes[0].id, "default");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_safe_plugin_subfile_rejects_traversal_ext_and_oversize() {
+        let root = unique_temp_dir("fm-subfile-safe");
+        fs::create_dir_all(root.join("inner")).unwrap();
+        fs::write(root.join("inner/ok.json"), b"{}").unwrap();
+        fs::write(root.join("inner/bad.exe"), b"MZ").unwrap();
+        fs::write(root.join("outer.json"), b"{}").unwrap();
+        assert!(resolve_safe_plugin_subfile(&root, "inner/ok.json", &["json"], 1024).is_some());
+        assert!(resolve_safe_plugin_subfile(&root, "../outer.json", &["json"], 1024).is_none());
+        assert!(
+            resolve_safe_plugin_subfile(&root, "/abs/inner/ok.json", &["json"], 1024).is_none()
+        );
+        assert!(resolve_safe_plugin_subfile(&root, "inner/bad.exe", &["json"], 1024).is_none());
+        assert!(resolve_safe_plugin_subfile(&root, "inner/ok.json", &["json"], 1).is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_themes_for_pack_truncates_to_max_plugin_themes() {
+        let mut entries = Vec::new();
+        for i in 0..(MAX_PLUGIN_THEMES + 5) {
+            entries.push(serde_json::json!({
+                "id": format!("theme-{i}"),
+                "name": format!("主题 {i}"),
+                "appearance": {"base": "dark"}
+            }));
+        }
+        let manifest: PluginManifest = serde_json::from_value(serde_json::json!({
+            "api_version": 1, "id": "many", "name": "Many",
+            "permissions": ["appearance"], "themes": entries
+        }))
+        .unwrap();
+        let themes = resolve_themes_for_pack(&manifest, Path::new("."));
+        assert_eq!(themes.len(), MAX_PLUGIN_THEMES);
     }
 }

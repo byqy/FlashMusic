@@ -22,6 +22,7 @@ use crate::services::scanner;
 use crate::storage;
 use crate::ui::theme::UiPalette;
 use crate::ui::views::plugin_modal::MountedSlotItem;
+use crate::ui::views::settings_view::ThemeGalleryFilter;
 use crate::ui::{App, Message};
 use crate::utils::lyrics::{lyric_base_name, to_lrc_path};
 
@@ -240,13 +241,48 @@ pub struct PluginToast {
     pub expires_at: Instant,
 }
 
-/// 插件外观覆写层（按最近生效优先压栈）
+/// 插件外观覆写层（全局唯一静态主题 + 全局唯一动态临时覆写）
 #[derive(Debug, Clone)]
 pub struct AppearanceLayer {
     pub plugin_id: String,
+    pub theme_id: String,
     pub plugin_dir: PathBuf,
     pub patch: AppearancePatch,
     pub is_dynamic: bool,
+}
+
+/// 在后台线程异步缩略解码主题效果图（长边 <= 360px，零常驻原图内存）
+pub(super) fn load_theme_gallery_thumbs(
+    pack: PluginPack,
+    system_dark: bool,
+    gen: u64,
+) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let mut thumbs = HashMap::new();
+                for theme in &pack.resolved_themes {
+                    let Some(path) = theme.preview_image_for(system_dark) else {
+                        continue;
+                    };
+                    let Ok(img) = image::open(path) else {
+                        continue;
+                    };
+                    let resized = img.thumbnail(360, 360);
+                    let rgba = resized.to_rgba8();
+                    let (w, h) = rgba.dimensions();
+                    thumbs.insert(
+                        theme.id.clone(),
+                        iced_image::Handle::from_rgba(w, h, rgba.into_raw()),
+                    );
+                }
+                (gen, thumbs)
+            })
+            .await
+            .unwrap_or((gen, HashMap::new()))
+        },
+        |(gen, thumbs)| Message::ThemeGalleryThumbsLoaded(gen, thumbs),
+    )
 }
 
 /// 整窗线性渐变背景绘制器
@@ -293,9 +329,18 @@ impl canvas::Program<Message> for GradientBgCanvas {
 }
 
 impl App {
-    /// 当前栈顶外观覆写层
+    /// 当前生效的外观覆写层（动态临时覆写优先于全局静态主题）
     pub(super) fn active_appearance(&self) -> Option<&AppearanceLayer> {
-        self.appearance_layers.last()
+        self.dynamic_appearance_override
+            .as_ref()
+            .or(self.active_static_theme.as_ref())
+    }
+
+    /// 清空主题画廊状态与全部异步缩略图缓存（离开画廊任一路径均须调用）
+    pub(super) fn clear_theme_gallery(&mut self) {
+        self.theme_gallery_plugin_id = None;
+        self.theme_gallery_thumbs.clear();
+        self.theme_gallery_filter = ThemeGalleryFilter::All;
     }
 
     /// 按当前配置与栈顶外观覆写解析色板
@@ -317,40 +362,41 @@ impl App {
         self.cached_lyrics_ctx_slots = self.mounted_slots(SlotMount::LyricsContextMenu);
     }
 
-    /// 按 `enabled_ids` 顺序同步静态外观覆写层，并清理已禁用插件的动态外观层
+    /// 按全局唯一 `active_theme` 同步静态外观层，并清理失效的动态临时覆写
     pub(super) fn sync_appearance_layers(&mut self) {
         self.refresh_mounted_slots();
         let enabled = &self.state.plugins.enabled_ids;
-        // 先保留仍处于启用状态的动态覆写层
-        let dynamic_layers: Vec<AppearanceLayer> = self
-            .appearance_layers
-            .iter()
-            .filter(|l| {
-                l.is_dynamic
-                    && enabled.iter().any(|id| id == &l.plugin_id)
-                    && self.plugin_packs.iter().any(|p| p.id == l.plugin_id)
-            })
-            .cloned()
-            .collect();
-
-        let mut layers = Vec::new();
-        for eid in enabled {
-            if let Some(pack) = self.plugin_packs.iter().find(|p| &p.id == eid) {
-                if let Some(patch) = pack.static_appearance() {
-                    layers.push(AppearanceLayer {
-                        plugin_id: pack.id.clone(),
-                        plugin_dir: pack.dir.clone(),
-                        patch: patch.clone(),
-                        is_dynamic: false,
-                    });
-                }
+        if let Some(dyn_layer) = &self.dynamic_appearance_override {
+            let valid = enabled.iter().any(|id| id == &dyn_layer.plugin_id)
+                && self
+                    .plugin_packs
+                    .iter()
+                    .any(|p| p.id == dyn_layer.plugin_id);
+            if !valid {
+                self.dynamic_appearance_override = None;
             }
         }
-        for dyn_layer in dynamic_layers {
-            layers.retain(|l| l.plugin_id != dyn_layer.plugin_id);
-            layers.push(dyn_layer);
+
+        let active_ref = self.state.plugins.active_theme.clone();
+        let resolved = active_ref.and_then(|aref| {
+            if !enabled.iter().any(|id| id == &aref.plugin_id) {
+                return None;
+            }
+            let pack = self.plugin_packs.iter().find(|p| p.id == aref.plugin_id)?;
+            let patch = pack.resolve_theme_patch(&aref.theme_id, self.system_dark)?;
+            Some(AppearanceLayer {
+                plugin_id: pack.id.clone(),
+                theme_id: aref.theme_id,
+                plugin_dir: pack.dir.clone(),
+                patch,
+                is_dynamic: false,
+            })
+        });
+        // 引用已失效（插件禁用/卸载/主题被移除）时自动清空，便于调用方落盘
+        if resolved.is_none() && self.state.plugins.active_theme.is_some() {
+            self.state.plugins.active_theme = None;
         }
-        self.appearance_layers = layers;
+        self.active_static_theme = resolved;
         self.sync_active_bg_image();
     }
 
@@ -1014,9 +1060,9 @@ impl App {
                     outcome.toast_shown = true;
                 }
                 HostEffect::AppearanceApply { patch } => {
-                    self.appearance_layers.retain(|l| l.plugin_id != plugin_id);
-                    self.appearance_layers.push(AppearanceLayer {
+                    self.dynamic_appearance_override = Some(AppearanceLayer {
                         plugin_id: plugin_id.to_string(),
+                        theme_id: String::new(),
                         plugin_dir: pack.dir.clone(),
                         patch: *patch,
                         is_dynamic: true,
@@ -1026,7 +1072,13 @@ impl App {
                     self.push_desktop_lyrics_snapshot();
                 }
                 HostEffect::AppearanceReset => {
-                    self.appearance_layers.retain(|l| l.plugin_id != plugin_id);
+                    if self
+                        .dynamic_appearance_override
+                        .as_ref()
+                        .is_some_and(|l| l.plugin_id == plugin_id)
+                    {
+                        self.dynamic_appearance_override = None;
+                    }
                     self.sync_active_bg_image();
                     self.refresh_visuals();
                     self.push_desktop_lyrics_snapshot();

@@ -3699,6 +3699,105 @@ fn view_plugins<'a, M: Clone + 'a>(
                             .width(Length::Fill)
                             .into()
                         }
+                        "range" => {
+                            let raw_min = field.min.filter(|v| v.is_finite()).unwrap_or(0.0);
+                            let raw_max = field.max.filter(|v| v.is_finite()).unwrap_or(100.0);
+                            let min = raw_min;
+                            let max = if raw_max > min { raw_max } else { min + 100.0 };
+                            let step = field.step.filter(|v| v.is_finite() && *v > 0.0);
+                            let cur = current_val
+                                .parse::<f32>()
+                                .ok()
+                                .filter(|v| v.is_finite())
+                                .unwrap_or(min)
+                                .clamp(min, max);
+                            let mut s = slider(min..=max, cur, move |v: f32| {
+                                let snapped = step
+                                    .map(|st| (v / st).round() * st)
+                                    .unwrap_or(v)
+                                    .clamp(min, max);
+                                let text_val = format!("{snapped:.3}")
+                                    .trim_end_matches('0')
+                                    .trim_end_matches('.')
+                                    .to_string();
+                                on_cfg(
+                                    pid_f.clone(),
+                                    key_f.clone(),
+                                    if text_val.is_empty() {
+                                        "0".to_string()
+                                    } else {
+                                        text_val
+                                    },
+                                )
+                            })
+                            .width(160.0);
+                            if let Some(st) = step {
+                                s = s.step(st);
+                            }
+                            column![
+                                text(field_label)
+                                    .size(crate::ui::theme::fs(11.0))
+                                    .color(p.text_secondary),
+                                row![
+                                    s,
+                                    text(format!("{cur:.2}"))
+                                        .size(crate::ui::theme::fs(11.0))
+                                        .color(p.accent),
+                                ]
+                                .spacing(8)
+                                .align_y(Alignment::Center),
+                            ]
+                            .spacing(4)
+                            .width(Length::Fill)
+                            .into()
+                        }
+                        "color" => {
+                            let swatch = parse_hex_rgba(&current_val)
+                                .map(|(r, g, b, a)| Color::from_rgba8(r, g, b, a))
+                                .unwrap_or(p.accent);
+                            let preview = container(Space::new(18.0, 18.0))
+                                .width(18.0)
+                                .height(18.0)
+                                .style(move |_theme: &Theme| container::Style {
+                                    background: Some(Background::Color(swatch)),
+                                    border: Border {
+                                        color: p.border_strong,
+                                        width: 1.0,
+                                        radius: 4.0.into(),
+                                    },
+                                    ..Default::default()
+                                });
+                            let input = text_input("#rrggbb", &current_val)
+                                .on_input(move |v| on_cfg(pid_f.clone(), key_f.clone(), v))
+                                .font(crate::ui::theme::font_regular())
+                                .size(crate::ui::theme::fs(11.0))
+                                .padding([5, 8])
+                                .width(Length::Fill)
+                                .style(move |_theme: &Theme, status: text_input::Status| {
+                                    let focused = matches!(status, text_input::Status::Focused);
+                                    text_input::Style {
+                                        background: Background::Color(p.bg_primary),
+                                        border: Border {
+                                            color: if focused { p.accent } else { p.border },
+                                            width: 1.0,
+                                            radius: 5.0.into(),
+                                        },
+                                        icon: p.text_tertiary,
+                                        placeholder: p.text_tertiary,
+                                        value: p.text_primary,
+                                        selection: p.accent_soft,
+                                    }
+                                });
+                            column![
+                                text(field_label)
+                                    .size(crate::ui::theme::fs(11.0))
+                                    .color(p.text_secondary),
+                                row![preview, input].spacing(8).align_y(Alignment::Center),
+                            ]
+                            .spacing(4)
+                            .width(Length::Fill)
+                            .into()
+                        }
                         _ => {
                             let is_secret = field.field_type == "password";
                             let input = text_input("", &current_val)

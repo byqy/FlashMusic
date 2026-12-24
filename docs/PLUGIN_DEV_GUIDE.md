@@ -29,16 +29,16 @@
 - **安装目录**：`%APPDATA%\xyz.byqy.flashmusic\plugins\<plugin-id>\`
 - **插件 ID 规则**：仅允许 ASCII 字母、数字、`-`、`_`，长度 `1..=64`（同时作为目录名与 `plugin.json` 中的 `id`）。
 - **两种插件形态**：
-  1. **纯声明式插件（零代码、零进程）**：省略 `command`，通过 `plugin.json` 中的 `appearance` 静态覆写界面配色与整窗背景。
+  1. **纯声明式插件（零代码、零进程）**：省略 `command`，通过 `plugin.json` 中的 `themes[]` 提供一套或多套主题（旧版单套 `appearance` 自动兼容映射为 `id = "default"`），支持多色标渐变、Mesh 光斑、图片滤镜、几何圆角、组件专项样式与主题字体，零子进程开销。
   2. **跨语言可执行插件（任意语言）**：配置 `command`（推荐 Rust / Go 编译为独立单文件 `.exe` 免环境分发，或使用 Python / Node.js 等脚本）。宿主按需启动短生命周期子进程，通过 **`stdin` 单行 JSON → `stdout` NDJSON** 通信。
 - **硬性安全与资源红线**：
   - `stdout` **只能输出合法 JSON 行**（严禁 `print` 调试日志到 `stdout`，日志请写 `stderr` 或插件目录内的日志文件）。
   - 单次调用累计 `stdout` 上限 **`4 MB`**，超限会被宿主立即强杀。
   - `lyrics.save` 歌词文本上限 **`2 MB`**，禁止包含空字节 `\0`。
-  - 外观背景图仅允许位于插件自身目录内（严禁 `..` 路径穿越），单文件上限 **`10 MB`**，格式支持 `png / jpg / jpeg / webp / bmp`。
+  - 插件目录内所有资源（背景图、主题 JSON、效果图、字体）仅允许位于插件自身目录内（严禁 `..` 路径穿越、绝对路径与符号链接逃逸），体积与格式上限：背景图 **`10 MB`**（`png/jpg/jpeg/webp/bmp`）、主题 JSON **`256 KB`**、效果图 **`2 MB`**（`png/jpg/jpeg/webp`，推荐 16:10）、字体 **`15 MB`**（`ttf/otf`）。单个插件最多保留前 **`32`** 套主题。
 - `library.import_file` 仅允许导入位于「插件目录」、「插件 `dir` 类型配置目录」、「宿主监控音乐文件夹」或「该插件宿主缓存目录 `context.cache_dir`」之内的 `mp3 / flac / wav / m4a / ogg` 文件；`pending_download=true` 时还要求文件必须位于该插件缓存目录内；`player.preview_file` 复用同一套路径与格式校验，只试听文件、不导入曲库。
   - **Windows UTF-8 必做**：脚本语言（尤其是 Python）在 Windows 管道模式下默认可能使用系统代码页（GBK），入口处务必强制 `stdin`/`stdout` 使用 UTF-8。
-- **协议兼容性**：`api_version` 保持 `1`。列表项 `actions` / `role`、`library.import_file` 的 `reveal` / `pending_download` / `source_item_id` / `replaces_path`、`search_action` 的 `cache_path`、`player.preview_file` / `player.preview_stop` 与在线搜索（`online_search` / `online_library` 清单字段、`online_search` / `search_action` 事件、`search.results` 指令）均为向后兼容的可选新增能力，不新增权限/挂载点/钩子枚举，不使用时与旧版行为完全一致。旧插件不声明 `online_library` 时不出现搜索框在线入口，原插件弹窗照旧可用。
+- **协议兼容性**：`api_version` 保持 `1`。多主题 `themes[]`、富背景与组件样式、`settings` 的 `range` / `color` 控件、`appearance.select_theme` 指令、列表项 `actions` / `role`、`library.import_file` 的 `reveal` / `pending_download` / `source_item_id` / `replaces_path`、`search_action` 的 `cache_path`、`player.preview_file` / `player.preview_stop` 与在线搜索（`online_search` / `online_library` 清单字段、`online_search` / `search_action` 事件、`search.results` 指令）均为向后兼容的可选新增能力，不新增权限/挂载点/钩子枚举，不使用时与旧版行为完全一致。旧插件不声明 `themes` 时其顶层 `appearance` 自动映射为 `id = "default"` 的单套主题；不声明 `online_library` 时不出现搜索框在线入口，原插件弹窗照旧可用。
 
 ---
 
@@ -131,10 +131,22 @@
 ```
 
 ### 2.1 清单多语言支持（`LocalizedText`，完全向后兼容）
-- `plugin.json` 中所有展示给用户的文本字段——`name`、`description`、`slots[].label`、`slots[].tooltip`、`settings[].label` 以及 `settings[].option_labels` 的值——均支持**纯字符串**或**语言映射对象** `{"zh": "...", "en": "...", "ru": "..."}`。
+- `plugin.json` 中所有展示给用户的文本字段——`name`、`description`、`themes[].name`、`themes[].description`、`slots[].label`、`slots[].tooltip`、`settings[].label` 以及 `settings[].option_labels` 的值——均支持**纯字符串**或**语言映射对象** `{"zh": "...", "en": "...", "ru": "..."}`。
 - 用户在设置页切换界面语言（中文 / English / Русский / 跟随系统）时，插件卡片、槽位标题/提示与配置表单文案会**即时切换**，无需重启。
 - 缺失当前语言时的回退顺序：当前语言 → `en` → `zh` → `ru` → 首个非空值。
 - `settings[].options` 始终保存稳定的内部配置键值（如 `"lossless"` / `"all"`），如需多语言展示选项名称，请通过可选的 `option_labels` 提供映射，避免切换语言导致已保存配置失效。
+
+### 2.1.1 `settings` 控件类型与 `range` / `color`
+
+`settings[].type` 支持 `text`、`password`、`select`、`toggle`、`dir`、`range`、`color`：
+
+| `type` | 附加字段 | 渲染行为 |
+| --- | --- | --- |
+| `range` | `min`、`max`、`step`（均为可选数字，默认 `0` / `100` / `1`） | 滑块 + 实时数值显示，值以字符串形式持久化到 `config[key]` |
+| `color` | 无 | 预览色块 + `#rrggbb` 文本输入，值以字符串形式持久化 |
+| `select` | `options`、`option_labels` | 折叠式下拉选框，存储 `options` 中的稳定内部键值 |
+
+`range` 与 `color` 的配置值可通过 `${var.<key>}` 注入主题外观 JSON（详见第 6 章），实现纯声明式可调主题。
 
 ### 2.2 `command` 解析规则
 - 宿主先检查 `<plugin-dir>/<command[0]>` 是否为存在的文件；若存在则直接执行该相对路径可执行文件（例如 `["my-plugin.exe"]`），否则交由系统 `PATH` 查找（例如 `["python", "main.py"]`）。
@@ -151,7 +163,7 @@
 
 | 权限名 | 允许使用的能力 |
 | --- | --- |
-| `appearance` | 静态 `appearance` 声明，以及运行时 `appearance.apply` / `appearance.reset` |
+| `appearance` | 静态 `appearance` / `themes` 声明，以及运行时 `appearance.apply` / `appearance.reset` / `appearance.select_theme` |
 | `ui.modal` | `ui.open_modal` / `ui.update_modal` / `ui.close_modal` / `search.results`（联网搜索结果） |
 | `ui.toast` | `ui.toast` 底部轻提示 |
 | `library.import` | `library.import_file`（将本地音频文件导入曲库；含联网缓存入库 `pending_download`、正式下载迁移 `replaces_path` 与 `source_item_id`） |
@@ -303,6 +315,9 @@
 
 // 6. 撤销本插件的外观覆写（需 appearance）
 { "type": "appearance.reset" }
+
+// 6.1 声明式切换本插件自有主题（需 appearance；宿主校验 theme_id 归属，禁止跨插件切换）
+{ "type": "appearance.select_theme", "theme_id": "darkroom-gold" }
 
 // 7. 导入本地音频文件入库（需 library.import）
 // auto_play 默认 false；reveal 默认 false；pending_download 默认 false；source_item_id / replaces_path 可选。
@@ -489,56 +504,133 @@
 
 ---
 
-## 6. 零代码静态外观插件规范（`AppearancePatch`）
+## 6. 零代码多主题外观插件规范（`themes[]` / `AppearancePatch`）
 
-只需一个 `plugin.json`（+ 可选背景图）即可发布皮肤插件，无需 `command`：
+只需一个 `plugin.json`（+ 可选主题 JSON、效果图、背景图与字体）即可发布多主题插件，无需 `command`。全局同一时刻只允许**一个插件的一套主题**激活（存于 `PluginsState.active_theme`），用户在「设置 → 插件 → 主题画廊」单击卡片即可切换，彻底避免多插件叠栈串色。
+
+### 6.1 完整多主题示例
 
 ```json
 {
   "api_version": 1,
-  "id": "aurora-night",
-  "name": "极光夜空",
+  "id": "my-theme-pack",
+  "name": "我的主题包",
   "version": "1.0.0",
   "author": "your-name",
-  "description": "极光渐变与通透面板",
+  "description": "一套插件提供多套风格",
   "permissions": ["appearance"],
-  "appearance": {
-    "base": "dark",
-    "accent": "#22d3ee",
-    "background": {
-      "type": "gradient",
-      "from": "#0b1120",
-      "via": "#172554",
-      "to": "#1e1b4b",
-      "angle": 135
+  "settings": [
+    { "key": "accent", "label": "强调色", "type": "color", "default": "#22d3ee" },
+    { "key": "glow", "label": "光斑强度", "type": "range", "min": 16, "max": 160, "step": 16, "default": "85" }
+  ],
+  "themes": [
+    {
+      "id": "aurora-night",
+      "name": { "zh": "极光夜空", "en": "Aurora Night" },
+      "description": { "zh": "弥散光斑与通透悬浮面板", "en": "Mesh glow with floating panels" },
+      "preview": {
+        "swatches": ["#0b1120", "#172554", "#1e1b4b", "#22d3ee"],
+        "image": "previews/aurora-night.png",
+        "image_dark": "previews/aurora-night.png"
+      },
+      "appearance": {
+        "base": "dark",
+        "accent": "${var.accent}",
+        "accent_policy": "prefer_theme",
+        "background_layers": [
+          {
+            "type": "mesh",
+            "base_color": "#0b1120",
+            "blobs": [{ "x": 0.18, "y": 0.22, "radius": 0.65, "color": "#22d3ee${var.glow}" }]
+          },
+          {
+            "type": "gradient",
+            "stops": [
+              { "offset": 0.0, "color": "#0b112000" },
+              { "offset": 1.0, "color": "#1e1b4baa" }
+            ],
+            "angle": 135
+          }
+        ],
+        "surface": { "panel_opacity": 0.72, "chrome_style": "floating" },
+        "geometry": { "radius_md": 8, "radius_panel": 14, "shadow_strength": "subtle" },
+        "components": {
+          "song_list": { "density": "normal", "active_style": "pill" },
+          "controls": { "play_button_style": "gradient", "play_button_glow": 0.35 },
+          "lyrics": { "align": "center", "highlight_mode": "karaoke_sweep" },
+          "desktop_lyrics": { "follow_theme": true, "unplayed_color": "#ffffffc7" }
+        },
+        "typography": { "font_file": "fonts/MyFont.ttf", "font_policy": "prefer_theme" },
+        "colors": { "bg_primary": "#0e1525", "text_primary": "#f1f5f9", "glass_highlight": "#ffffff26" }
+      }
     },
-    "surface": {
-      "panel_opacity": 0.72,
-      "controls_opacity": 0.84,
-      "titlebar_opacity": 0.80
+    {
+      "id": "paper-dawn",
+      "name": { "zh": "雾白纸感", "en": "Paper Dawn" },
+      "preview": { "swatches": ["#f7f5f0", "#ebe7de", "#2f6b4f", "#2d2a26"] },
+      "file": "themes/paper-dawn.json"
     },
-    "colors": {
-      "bg_primary": "#0e1525",
-      "bg_secondary": "#131c31",
-      "bg_titlebar": "#0c1220",
-      "bg_controls": "#10182b",
-      "bg_elevated": "#1c2742",
-      "bg_input": "#162038",
-      "text_primary": "#f1f5f9",
-      "text_secondary": "#94a3b8",
-      "text_tertiary": "#64748b",
-      "border": "#ffffff1a",
-      "hover": "#ffffff14"
+    {
+      "id": "system-adaptive",
+      "name": { "zh": "随系统自适应", "en": "System Adaptive" },
+      "preview": {
+        "swatches": ["#181b19", "#6ee7a0", "#f7f5f0", "#2f6b4f"],
+        "image_dark": "previews/workshop-dark.png",
+        "image_light": "previews/paper-dawn.png"
+      },
+      "variants": {
+        "dark": { "base": "dark", "accent": "#6ee7a0", "colors": { "bg_primary": "#181b19" } },
+        "light": { "base": "light", "accent": "#2f6b4f", "colors": { "bg_primary": "#f7f5f0" } }
+      }
     }
-  }
+  ]
 }
 ```
 
-- `background.type` 三选一：
-  - `"solid"`：`{ "type": "solid", "color": "#101420" }`
-  - `"gradient"`：`{ "type": "gradient", "from": "#...", "via": "#...", "to": "#...", "angle": 135 }`
-  - `"image"`：`{ "type": "image", "image": "bg.jpg", "fit": "cover" | "contain" | "fill", "opacity": 0.92, "scrim": "#0d0f18a8" }`
-- `base`（`"dark"` / `"light"`）省略时跟随宿主当前深浅色；`accent` 仅在用户未手动改过自定义主题色时作为默认色生效。
+官方完整示范包见 [docs/examples/plugin-aurora-theme/plugin.json](examples/plugin-aurora-theme/plugin.json)（含 4 套主题：`aurora-night` 内联、`darkroom-gold` 多色标、`paper-dawn` 外部 `file`、`system-adaptive` 深浅 `variants`）。
+
+### 6.2 单套主题三种声明方式
+
+1. **内联 `appearance`**：直接写完整 `AppearancePatch`，适合中小型主题。
+2. **外部 `file`**：指向插件目录内 `<= 256 KB` 的 `.json` 文件（内容为单个 `AppearancePatch` 或含 `variants` 的包装对象）。扫描期预读，避免 `plugin.json` 臃肿。
+3. **深浅双态 `variants`**：`{ "dark": AppearancePatch, "light": AppearancePatch }`，按宿主当前深浅态择一（缺省态回退另一态），配合 `preview.image_dark` / `preview.image_light` 展示双态效果图。
+
+旧版顶层 `"appearance": { ... }` 自动映射为该插件下 `id = "default"` 的单套主题，旧插件无需改动。`preview.swatches` 最多 4 个代表色，缺图时主题画廊自动用代表色 Canvas 骨架兜底；效果图只在打开画廊时后台异步缩略解码（长边 `<= 360px`），关闭画廊立即释放。
+
+### 6.3 `AppearancePatch` 关键字段
+
+| 顶层字段 | 说明 |
+| --- | --- |
+| `base` | `"dark"` / `"light"`，省略时跟随宿主当前深浅色 |
+| `accent` / `accent_policy` | 强调色；`"respect_user"`（默认）用户手动选色优先，`"prefer_theme"` 主题色优先 |
+| `background` | 旧版单背景层，兼容保留 |
+| `background_layers` | 最多叠加 `3` 层（非空时优先于 `background`），支持 `solid` / `gradient` / `mesh` / `image` |
+| `surface` | 六区域不透明度（`panel_opacity`、`controls_opacity`、`titlebar_opacity`、`sidebar_opacity`、`lyrics_opacity`、`elevated_opacity`，均钳位 `0.15..=1.0`）、`modal_scrim`、`chrome_style`（`classic` / `floating`）、`divider_style`（`line` / `none` / `gap`） |
+| `geometry` | `radius_sm` / `radius_md` / `radius_lg` / `radius_pill` / `radius_panel`、`border_width`、`shadow_strength`（`none` / `subtle` / `medium` / `strong`）、`shadow_color` |
+| `components` | `song_list`（`density`: `compact`/`normal`/`comfortable`，`active_style`: `tint`/`pill`/`left_bar`/`border`，`zebra_stripe`）、`controls`（`play_button_style`、`play_button_radius`、`play_button_glow`、`progress_height`、`progress_thumb`）、`lyrics`（`align`、`highlight_mode`、`active_scale`、`inactive_opacity`、`fade_mask_ratio`、`line_height`、`active_color` 等）、`sidebar`（`active_style`、`item_radius`、`item_height`）、`titlebar`（`search_style`、`separator`）、`desktop_lyrics`（`follow_theme`、`played_from`、`played_to`、`unplayed_color`） |
+| `typography` | `font_family`（系统字体族名）、`font_file`（插件内 `.ttf`/`.otf`，`<= 15 MB`）、`font_policy`（`respect_user` / `prefer_theme`）、`font_scale_offset`（`-2..=2`） |
+| `colors` | `#rrggbb` / `#rrggbbaa` 语义色板，覆盖六区域背景、文字三级、边框、hover、强调色衍生、品牌渐变、Tooltip、滚动条、危险/成功色与 `glass_highlight` |
+
+#### 背景层类型
+
+- `solid`：`{ "type": "solid", "color": "#101420" }`
+- `gradient`：`{ "type": "gradient", "stops": [{ "offset": 0.0, "color": "#0b1120" }, { "offset": 1.0, "color": "#1e1b4b" }], "angle": 135, "kind": "linear" | "radial", "cx": 0.5, "cy": 0.5 }`；`stops`（2~6 个，offset 钳位 `0..=1`）优先于旧字段 `from` / `via` / `to`
+- `mesh`：`{ "type": "mesh", "base_color": "#0b1120", "blobs": [{ "x": 0.18, "y": 0.22, "radius": 0.65, "color": "#22d3ee55" }] }`；2~5 个柔和径向光斑，离屏生成 `320×180` RGBA 纹理缓存
+- `image`：`{ "type": "image", "image": "bg.jpg", "fit": "cover" | "contain" | "fill", "opacity": 0.92, "scrim": "#0d0f18a8", "blur": 12, "brightness": 0.95, "saturation": 1.1, "tint": "#1e1b4b33" }`；`blur` 钳位 `0..=40`、`brightness` `0.4..=1.6`、`saturation` `0..=2.0`，在后台线程预处理，通过代际号防并发乱序
+
+### 6.4 `${var.*}` 可调变量
+
+在 `settings` 中声明可调控件后，在主题 JSON 的任意字符串字段使用 `${var.<key>}` 引用：
+
+- 整串为 `${var.key}` 且配置值可解析为有限数字 → 自动作为 JSON 数字注入（适合 `radius_md` / `opacity` / `blur` / `line_height` 等数值字段）；
+- 作为子串嵌入 → 按字符串替换（例如 `"#22d3ee${var.glow}"` 拼出 `#22d3ee55` 半透明色）；
+- 未配置变量替换为空串；插值在反序列化与数值钳位**之前**完成，非法值安全回退默认，绝不导致崩溃。
+- 用户在插件配置区拖动 `range` 或修改 `color` 时，若当前激活主题属于该插件，立即实时预览并异步节流落盘。
+
+### 6.5 主题切换与桌面歌词约束
+
+- 逻辑插件可通过 `appearance.select_theme { "theme_id": "..." }` 切换**自身**主题，宿主拒绝跨插件 `theme_id`；`appearance.apply` 仅作单动态临时覆写，`appearance.reset` 清除临时覆写并回到激活主题。
+- `components.desktop_lyrics.follow_theme = true` 时桌面歌词跟随主题扫词色，但宿主**严禁添加描边或阴影、必须保持整像素字号**，以确保 Win32 分层透明窗口渲染清晰。
 
 ---
 
@@ -657,3 +749,10 @@ $req | python .\main.py
 5. **严禁污染 `stdout`**：第三方库或运行时若向 `stdout` 打印非 JSON 内容会被忽略，但若输出过大可能触发 `4 MB` 上限拦截；调试日志一律输出到 `stderr` 或文件。
 6. **试听与主播放器隔离（仅旧弹窗路径）**：`player.preview_file` 只试听、不入库不落盘，且试听期间主播放器会被暂停；插件弹窗关闭、清空/修改搜索词、发起新搜索、插件被禁用/卸载/重载时宿主都会停止该插件的试听，请勿依赖试听状态跨弹窗生命周期持久存在。联网歌曲融入列表的新流程不使用试听：双击联网行缓存后按普通播放起播；定位/下载后自动播放使用 `library.import_file` 的 `reveal=true` + `auto_play=true`（旧弹窗定位）或缓存流程的 `pending_download=true` + `auto_play=true`。
 7. **联网搜索响应与动作约定**：`online_search` 响应成功但没有任何 `search.results` 时，宿主会视为插件无响应并显示可重试错误；`search_action` 响应则恢复就绪并保留已有结果。网络请求请在 `timeout_ms` 内完成；失败时返回 `ok:false` 与人类可读的 `error`，宿主会 toast 并保留行/允许回车重试。`search.results` 需要 `ui.modal` 权限。联网列表流程请为条目提供 `role="cache"`（双击缓存到 `context.cache_dir`，成功后发 `library.import_file` 带 `pending_download:true` + `source_item_id`，并由 `auto_play:true` 驱动宿主播放）与 `role="download"`（直接正式下载，或带 `cache_path` 时转存缓存并回传 `replaces_path`）；下载流程一律 `auto_play:false` / `reveal:false`。宿主成功导入后不再额外追加成功 toast，请由插件用 `ui.toast` 提示成功；失败时返回 `ok:false` 即可。插件未返回对应 role 时宿主忽略该交互。
+8. **主题插件必查**：
+   - 主题数量上限 `32`、背景叠加层上限 `3`、单主题 JSON `<= 256 KB`、效果图 `<= 2 MB`、字体 `<= 15 MB`，所有路径必须相对插件目录且不得含 `..` 或绝对路径。
+   - 主题效果图与背景图仅在需要时由宿主后台异步解码；不要在 `plugin.json` 里塞入 Base64 图片，也不要假设画廊会常驻缩略图。
+   - 主题内含 `${var.*}` 时务必在 `settings` 中声明同 `key` 的 `range` / `color` 控件；数字型字段请用**整串** `${var.key}`（触发数值注入），颜色透明度拼接请用子串形式。
+   - 动态行高由 `components.song_list.density` 与 `components.lyrics.line_height` 驱动，宿主已全量同步虚拟滚动与点击命中，不要依赖固定的 `34px` / `50px` 硬编码坐标。
+   - 文字与主背景对比度过低时宿主对比度护栏会回退默认文字色，请保证 `text_primary` 与 `bg_primary` 有足够对比度。
+   - 桌面歌词仅同步主题配色，不支持描边、阴影或非整像素字号；`appearance.select_theme` 只能切换发送方插件自有主题。

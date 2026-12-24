@@ -206,7 +206,7 @@ impl PluginHook {
 }
 
 /// 插件声明的通用配置字段（由设置页「插件」分组统一渲染）
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PluginSettingField {
     pub key: String,
     pub label: LocalizedText,
@@ -219,6 +219,13 @@ pub struct PluginSettingField {
     pub option_labels: HashMap<String, LocalizedText>,
     #[serde(default)]
     pub default: String,
+    /// 仅 `type == "range"` 使用：最小值 / 最大值 / 步进
+    #[serde(default)]
+    pub min: Option<f32>,
+    #[serde(default)]
+    pub max: Option<f32>,
+    #[serde(default)]
+    pub step: Option<f32>,
 }
 
 fn default_setting_type() -> String {
@@ -679,6 +686,57 @@ pub fn read_font_family_name(bytes: &[u8]) -> Option<String> {
     best.map(|(_, f)| f)
 }
 
+/// 声明式变量 `${var.<key>}` 插值（先于反序列化与钳位，纯函数绝不 panic）
+///
+/// - 整串精确匹配：合法有限数字输出 `Value::Number`，否则输出字符串；
+/// - 局部包含：执行子串替换（如 `"${var.tint}44"`）；
+/// - 未命中的变量输出空串，交由反序列化默认逻辑或安全回退处理。
+pub fn interpolate_appearance_json(raw: &Value, vars: &HashMap<String, String>) -> Value {
+    match raw {
+        Value::String(s) => {
+            if let Some(inner) = s
+                .strip_prefix("${var.")
+                .and_then(|rest| rest.strip_suffix('}'))
+            {
+                let val = vars.get(inner.trim()).map(|v| v.trim()).unwrap_or("");
+                if let Ok(n) = val.parse::<f64>() {
+                    if n.is_finite() {
+                        if let Some(num) = serde_json::Number::from_f64(n) {
+                            return Value::Number(num);
+                        }
+                    }
+                }
+                return Value::String(val.to_string());
+            }
+            let mut out = s.clone();
+            let mut cursor = 0usize;
+            while let Some(rel) = out[cursor..].find("${var.") {
+                let start = cursor + rel;
+                let Some(end_rel) = out[start..].find('}') else {
+                    break;
+                };
+                let end = start + end_rel + 1;
+                let key = out[start + 6..end - 1].trim().to_string();
+                let replacement = vars.get(&key).cloned().unwrap_or_default();
+                out.replace_range(start..end, &replacement);
+                cursor = start + replacement.len();
+            }
+            Value::String(out)
+        }
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(|v| interpolate_appearance_json(v, vars))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), interpolate_appearance_json(v, vars)))
+                .collect(),
+        ),
+        _ => raw.clone(),
+    }
+}
+
 /// 主题效果图与代表色预览声明
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PluginThemePreview {
@@ -761,6 +819,12 @@ pub struct ResolvedPluginTheme {
 impl ResolvedPluginTheme {
     /// 按宿主当前深浅态解析出最终外观补丁（深浅自适应变体择一）
     pub fn resolve_patch(&self, system_dark: bool) -> Option<AppearancePatch> {
+        let raw = self.resolve_raw_json(system_dark)?;
+        serde_json::from_value(raw).ok()
+    }
+
+    /// 按当前深浅态选择原始主题 JSON（变量插值先于反序列化）
+    pub fn resolve_raw_json(&self, system_dark: bool) -> Option<Value> {
         if let Some(variants) = self.raw.get("variants").and_then(Value::as_object) {
             let chosen = if system_dark {
                 variants.get("dark")
@@ -774,9 +838,25 @@ impl ResolvedPluginTheme {
                     variants.get("dark")
                 }
             })?;
-            return serde_json::from_value(chosen.clone()).ok();
+            return Some(chosen.clone());
         }
-        serde_json::from_value(self.raw.clone()).ok()
+        Some(self.raw.clone())
+    }
+
+    /// 注入插件可调变量后解析主题（插值失败时安全回退未插值版本）
+    pub fn resolve_patch_with_vars(
+        &self,
+        system_dark: bool,
+        vars: &HashMap<String, String>,
+    ) -> Option<AppearancePatch> {
+        let raw = self.resolve_raw_json(system_dark)?;
+        if vars.is_empty() {
+            return serde_json::from_value(raw).ok();
+        }
+        let interpolated = interpolate_appearance_json(&raw, vars);
+        serde_json::from_value(interpolated)
+            .ok()
+            .or_else(|| serde_json::from_value(raw).ok())
     }
 
     /// 按当前深浅态选择对应的效果图路径（深浅图缺省回退通用图）
@@ -985,6 +1065,9 @@ pub enum HostEffect {
     AppearanceApply { patch: Box<AppearancePatch> },
     #[serde(rename = "appearance.reset")]
     AppearanceReset,
+    /// 声明式切换发送方插件自有主题（宿主校验 theme_id 归属，禁止跨插件切换）
+    #[serde(rename = "appearance.select_theme")]
+    AppearanceSelectTheme { theme_id: String },
     #[serde(rename = "library.import_file")]
     LibraryImportFile {
         file_path: String,
@@ -1058,7 +1141,9 @@ impl HostEffect {
                 Permission::UiModal
             }
             Self::UiToast { .. } => Permission::UiToast,
-            Self::AppearanceApply { .. } | Self::AppearanceReset => Permission::Appearance,
+            Self::AppearanceApply { .. }
+            | Self::AppearanceReset
+            | Self::AppearanceSelectTheme { .. } => Permission::Appearance,
             Self::LibraryImportFile { .. } => Permission::LibraryImport,
             Self::LyricsSave { .. } => Permission::LyricsWrite,
             Self::PlayerPlayTrack { .. }
@@ -1252,14 +1337,28 @@ impl PluginPack {
         theme_id: &str,
         system_dark: bool,
     ) -> Option<AppearancePatch> {
+        self.resolve_theme_patch_with_vars(theme_id, system_dark, &HashMap::new())
+    }
+
+    /// 带插件可调变量 `${var.*}` 插值的主题解析
+    pub fn resolve_theme_patch_with_vars(
+        &self,
+        theme_id: &str,
+        system_dark: bool,
+        vars: &HashMap<String, String>,
+    ) -> Option<AppearancePatch> {
         if !self.has_permission(Permission::Appearance) {
             return None;
         }
         if let Some(theme) = self.find_theme(theme_id) {
-            return theme.resolve_patch(system_dark);
+            return theme.resolve_patch_with_vars(system_dark, vars);
         }
         if theme_id == "default" {
-            return self.manifest.appearance.clone();
+            let raw = serde_json::to_value(self.manifest.appearance.clone()?).ok()?;
+            let interpolated = interpolate_appearance_json(&raw, vars);
+            return serde_json::from_value(interpolated)
+                .ok()
+                .or_else(|| serde_json::from_value(raw).ok());
         }
         None
     }
@@ -2812,6 +2911,9 @@ mod tests {
                     options: Vec::new(),
                     option_labels: HashMap::new(),
                     default: String::new(),
+                    min: None,
+                    max: None,
+                    step: None,
                 }],
                 appearance: None,
                 themes: Vec::new(),
@@ -2877,7 +2979,9 @@ mod tests {
 
         let aurora = packs.iter().find(|p| p.id == "aurora-night").unwrap();
         assert!(!aurora.has_command());
-        assert!(aurora.static_appearance().is_some());
+        assert!(aurora.has_themes());
+        assert_eq!(aurora.resolved_themes.len(), 4);
+        assert!(aurora.static_appearance().is_none());
 
         let sample = packs.iter().find(|p| p.id == "sample-python-tool").unwrap();
         assert!(sample.has_command());
@@ -3508,5 +3612,97 @@ mod tests {
         assert!(resolve_safe_plugin_font(&root, "/abs/fonts/ok.ttf").is_none());
         assert_eq!(read_font_family_name(b"not-a-font"), None);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn interpolate_appearance_json_handles_numeric_string_and_partial_vars() {
+        let raw = serde_json::json!({
+            "base": "dark",
+            "accent": "${var.accent}",
+            "surface": { "panel_opacity": "${var.opacity}" },
+            "background": { "type": "gradient", "from": "#101018", "to": "${var.tint}44" },
+            "unknown": "${var.missing}"
+        });
+        let mut vars = HashMap::new();
+        vars.insert("accent".to_string(), "#e8c268".to_string());
+        vars.insert("opacity".to_string(), "0.75".to_string());
+        vars.insert("tint".to_string(), "#2a1d4a".to_string());
+        let out = interpolate_appearance_json(&raw, &vars);
+        assert_eq!(out["accent"], serde_json::json!("#e8c268"));
+        assert_eq!(out["surface"]["panel_opacity"], serde_json::json!(0.75));
+        assert_eq!(out["background"]["to"], serde_json::json!("#2a1d4a44"));
+        assert_eq!(out["unknown"], serde_json::json!(""));
+        // 反序列化后得到正确数值与色值
+        let patch: AppearancePatch = serde_json::from_value(out).unwrap();
+        assert_eq!(patch.accent.as_deref(), Some("#e8c268"));
+        assert_eq!(patch.surface.panel_opacity, Some(0.75));
+
+        // 非法数字变量保持字符串，交由反序列化安全回退，严禁 panic
+        let mut bad = HashMap::new();
+        bad.insert("opacity".to_string(), "NaN".to_string());
+        let out_bad = interpolate_appearance_json(&raw, &bad);
+        assert_eq!(
+            out_bad["surface"]["panel_opacity"],
+            serde_json::json!("NaN")
+        );
+        assert!(serde_json::from_value::<AppearancePatch>(out_bad).is_err());
+    }
+
+    #[test]
+    fn appearance_select_theme_requires_appearance_permission_and_range_bounds_parse() {
+        let effect: HostEffect =
+            serde_json::from_str(r##"{"type": "appearance.select_theme", "theme_id": "aurora"}"##)
+                .unwrap();
+        assert_eq!(effect.required_permission(), Permission::Appearance);
+        let field: PluginSettingField = serde_json::from_str(
+            r##"{"key":"blur","label":"模糊","type":"range","min":0,"max":40,"step":2,"default":"8"}"##,
+        )
+        .unwrap();
+        assert_eq!(field.field_type, "range");
+        assert_eq!(field.min, Some(0.0));
+        assert_eq!(field.max, Some(40.0));
+        assert_eq!(field.step, Some(2.0));
+    }
+
+    #[test]
+    fn official_example_theme_pack_resolves_all_four_themes() {
+        let dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs/examples/plugin-aurora-theme");
+        let raw = fs::read_to_string(dir.join("plugin.json")).unwrap();
+        let manifest: PluginManifest = serde_json::from_str(&raw).unwrap();
+        let themes = resolve_themes_for_pack(&manifest, &dir);
+        assert_eq!(themes.len(), 4);
+        assert_eq!(themes[0].id, "aurora-night");
+        assert_eq!(themes[0].kind, ThemeKind::Dark);
+        assert_eq!(themes[1].id, "darkroom-gold");
+        assert_eq!(themes[2].id, "paper-dawn");
+        assert_eq!(themes[2].kind, ThemeKind::Light);
+        assert_eq!(themes[3].id, "system-adaptive");
+        assert_eq!(themes[3].kind, ThemeKind::Adaptive);
+        // file 引用的外部主题 JSON 必须存在且可解析
+        let patch = themes
+            .iter()
+            .find(|t| t.id == "paper-dawn")
+            .unwrap()
+            .resolve_patch(false)
+            .unwrap();
+        assert_eq!(patch.base.as_deref(), Some("light"));
+
+        // ${var.*} 可调变量按插件配置注入后生效
+        let mut vars = HashMap::new();
+        vars.insert("accent".to_string(), "#ffaa00".to_string());
+        vars.insert("glow".to_string(), "aa".to_string());
+        let resolved = themes
+            .iter()
+            .find(|t| t.id == "aurora-night")
+            .unwrap()
+            .resolve_patch_with_vars(true, &vars)
+            .unwrap();
+        assert_eq!(resolved.accent.as_deref(), Some("#ffaa00"));
+        let AppearanceBackground::Mesh { blobs, .. } = &resolved.effective_background_layers()[0]
+        else {
+            panic!("首个背景层应为 Mesh");
+        };
+        assert_eq!(blobs[0].color, "#22d3eeaa");
     }
 }

@@ -614,7 +614,15 @@ impl App {
                 return None;
             }
             let pack = self.plugin_packs.iter().find(|p| p.id == aref.plugin_id)?;
-            let patch = pack.resolve_theme_patch(&aref.theme_id, self.system_dark)?;
+            let vars = self
+                .state
+                .plugins
+                .configs
+                .get(&aref.plugin_id)
+                .cloned()
+                .unwrap_or_default();
+            let patch =
+                pack.resolve_theme_patch_with_vars(&aref.theme_id, self.system_dark, &vars)?;
             Some(AppearanceLayer {
                 plugin_id: pack.id.clone(),
                 theme_id: aref.theme_id,
@@ -1558,6 +1566,28 @@ impl App {
                     tasks.push(bg_task);
                     self.refresh_visuals();
                     self.push_desktop_lyrics_snapshot();
+                }
+                HostEffect::AppearanceSelectTheme { theme_id } => {
+                    // 严格校验 theme_id 属于发送方插件自有主题，禁止跨插件切换
+                    if pack.find_theme(&theme_id).is_none() {
+                        self.show_toast(
+                            format!("主题不存在或不属于插件「{}」：{theme_id}", pack.id),
+                            "error",
+                        );
+                        continue;
+                    }
+                    self.dynamic_appearance_override = None;
+                    self.state.plugins.active_theme = Some(crate::models::ActiveThemeRef {
+                        plugin_id: plugin_id.to_string(),
+                        theme_id,
+                    });
+                    self.sync_appearance_layers();
+                    if let Some(bg_task) = self.pending_bg_task.take() {
+                        tasks.push(bg_task);
+                    }
+                    self.refresh_visuals();
+                    self.push_desktop_lyrics_snapshot();
+                    storage::save_state_async(self.state.to_persisted());
                 }
                 HostEffect::LibraryImportFile {
                     file_path,

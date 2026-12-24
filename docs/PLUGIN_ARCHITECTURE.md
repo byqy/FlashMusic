@@ -31,15 +31,19 @@
 
 ```text
 %APPDATA%\xyz.byqy.flashmusic\plugins\
-├── aurora-night\                # 示例 A：纯声明式外观插件（无需代码/进程）
-│   ├── plugin.json
-│   └── bg.jpg
+├── aurora-night\                # 示例 A：纯声明式多主题外观插件（无需代码/进程）
+│   ├── plugin.json              # themes[] 声明、可调变量 settings
+│   ├── bg.jpg                   # 背景图（可选）
+│   ├── themes\                  # 外部主题 JSON（file 引用，可选）
+│   ├── previews\                # 主题效果图（可选，推荐 16:10）
+│   └── fonts\                   # 主题字体 .ttf / .otf（可选）
 └── sample-tool\                 # 示例 B：跨语言交互插件（Python / Node / Go / Rust 皆可）
     ├── plugin.json
     └── main.py
 ```
 
 - 扫描规则：单个插件的 `plugin.json` 缺失或解析失败时静默跳过并记录日志，不影响其他插件与主程序启动。
+- 插件目录内任意资源文件（主题 JSON、效果图、字体、背景图）均通过 `resolve_safe_plugin_subfile` 统一安全校验：禁止 `..` 路径穿越、绝对路径与符号链接逃逸，限定扩展名白名单与单文件体积上限；扫描期仅预读主题 JSON 与记录图片路径，**绝不解码效果图像素**。
 
 ### 2.2 `plugin.json` 清单规范
 
@@ -100,8 +104,24 @@
       "label": "自动执行",
       "type": "toggle",
       "default": "false"
+    },
+    {
+      "key": "glow",
+      "label": "光斑强度",
+      "type": "range",
+      "min": 16,
+      "max": 160,
+      "step": 16,
+      "default": "85"
+    },
+    {
+      "key": "accent",
+      "label": "主题强调色",
+      "type": "color",
+      "default": "#22d3ee"
     }
   ],
+  "themes": [],
   "online_search": true,
   "online_library": true,
   "appearance": null
@@ -121,8 +141,9 @@
 | `timeout_ms` | 否（默认 `30000`） | 单次调用超时上限（范围钳制 `1_000..=300_000`） |
 | `slots` | 否（默认 `[]`） | 声明挂载到宿主匿名槽位的入口按钮 |
 | `hooks` | 否（默认 `[]`） | 声明订阅的宿主事件钩子（需同时具备 `command`） |
-| `settings` | 否（默认 `[]`） | 通用配置项声明，支持 `text` / `password` / `select` / `toggle` / `dir` |
-| `appearance` | 否 | 可选静态外观覆写声明（需具备 `appearance` 权限），启用插件即生效、禁用即撤销，**零子进程启动** |
+| `settings` | 否（默认 `[]`） | 通用配置项声明，支持 `text` / `password` / `select` / `toggle` / `dir` / `range` / `color`；`range` 支持 `min` / `max` / `step`（滑块 + 实时数值） |
+| `themes` | 否（默认 `[]`） | 多主题清单（每个插件最多保留前 `32` 套；需具备 `appearance` 权限）；每套主题可内联 `appearance`、通过 `file` 引用外部主题 JSON、或通过 `variants.dark` / `variants.light` 深浅自适应，详见第六章 |
+| `appearance` | 否 | 旧版单主题静态外观覆写声明（需具备 `appearance` 权限），自动兼容映射为 `id = "default"` 的单套主题；启用插件即生效、禁用即撤销，**零子进程启动** |
 | `online_search` | 否（默认 `false`） | 声明该插件为在线搜索提供者（布尔）。仅当插件已启用、存在 `command` 且 `online_search == true` 时生效；多个提供者按扫描顺序（插件 ID 升序）取第一个；不新增权限/挂载点/钩子枚举，旧宿主忽略该字段 |
 | `online_library` | 否（默认 `false`） | 声明该插件支持把联网结果直接融入主歌曲列表（缓存入库 + 正式下载）。只有已启用、`online_search == true`、`online_library == true` 且存在 `command` 的插件才提供搜索框在线搜索入口；旧插件（缺省 `false`）不出现该入口，原有标题栏下载图标打开的插件弹窗照旧可用 |
 
@@ -130,7 +151,7 @@
 
 | 权限名 | 允许调用的能力 |
 | --- | --- |
-| `appearance` | 静态 `appearance` 声明，以及运行时 `appearance.apply` / `appearance.reset` 指令 |
+| `appearance` | 静态 `appearance` / `themes` 声明，以及运行时 `appearance.apply` / `appearance.reset` / `appearance.select_theme` 指令 |
 | `ui.modal` | `ui.open_modal` / `ui.update_modal` / `ui.close_modal` / `search.results`（联网搜索结果复用权限） |
 | `ui.toast` | `ui.toast` 轻提示 |
 | `library.import` | `library.import_file`（将本地音频文件安全导入曲库，含联网缓存入库 `pending_download`、正式下载迁移 `replaces_path` 与 `source_item_id` 移除联网行） |
@@ -173,12 +194,16 @@
 - **300ms 尾随防抖**：`on_track_change` 与 `on_play_state_change` 经过 300ms 防抖后再派发，避免用户连续快切歌曲时瞬间拉起大量子进程。
 - **可取消替换与并发限制**：对于 `on_track_change` / `on_play_state_change`，当新的防抖事件到期而同一插件旧钩子仍在运行时，宿主**立即中止旧子进程（`abort`）并派发最新事件**，确保快速连切歌曲后绝不丢失最终目标曲目；其他钩子保持单插件互斥；所有后台钩子超时上限 `5_000ms`、全局并发上限 `<= 4`。
 
-### 3.3 多插件外观覆写冲突策略
+### 3.3 全局单激活主题与外观覆写冲突策略
 
-当多个已启用插件同时提供 `appearance`（静态声明或动态 `appearance.apply`）时：
-- **确定性栈覆盖语义**：启动时先按 `enabled_ids` 顺序加载所有静态 `appearance` 插件（后启用者优先级更高，位于栈顶）；运行时插件启用或调用 `appearance.apply` 时将其压入栈顶。
-- **干净撤销**：当某个插件被禁用、卸载或调用 `appearance.reset` 时，从栈中移除该 `plugin_id` 对应的层，自动回退到下一层；若栈空，100% 还原宿主内置主题并立即释放背景图片内存句柄。
-- **与内置深浅色 / 强调色协同**：`AppearancePatch.base` 省略时跟随宿主当前深浅色；`accent` 仅在用户未手动覆写自定义主题色（仍为默认紫）时作为默认强调色生效，用户手动选色始终优先。
+主题采用**全局单激活**（`PluginsState.active_theme: Option<ActiveThemeRef>`），同一时刻只允许一个插件的一套主题生效，彻底消除多静态外观插件叠栈造成的配色串扰：
+
+- **静态主题激活**：用户在「设置 → 插件 → 主题画廊」中单击某套主题卡片，即写入 `active_theme = { pluginId, themeId }` 并立即生效；旧版仅有 `appearance` 的插件自动映射为 `id = "default"`。
+- **旧配置兼容迁移**：若旧 `state.json` 中 `active_theme` 为空且存在已启用的旧式静态外观插件，启动时自动迁移到最后一个启用的外观插件的第一套主题。
+- **动态临时覆写**：运行时 `appearance.apply` 作为单动态覆写层（拥有最高优先级，仅作用于发送方插件）；`appearance.reset` 清除该临时覆写并回到已激活的静态主题。
+- **干净撤销**：当激活主题所属插件被禁用、卸载或重载时清空 `active_theme`；无动态覆写、无激活主题时 100% 还原宿主内置主题并立即释放背景图与主题字体句柄。
+- **主题画廊零常驻内存**：打开画廊时递增 `theme_gallery_gen`，后台 `spawn_blocking` 异步生成长边 `<= 360px` 的缩略图；返回插件列表、切设置分组、关闭设置、卸载/重载插件、关闭主窗口到托盘时全部清空 `theme_gallery_thumbs`。
+- **与内置深浅色 / 强调色协同**：`AppearancePatch.base` 省略时跟随宿主当前深浅色；`accent_policy = "respect_user"`（默认）时用户手动选色优先，`"prefer_theme"` 时主题强调色优先；文字与主背景对比度低于 `2.2` 时由对比度护栏自动回退可读默认文字色。
 
 ---
 
@@ -270,8 +295,9 @@
 | `ui.update_modal` | `ui.modal` | `modal: PluginModalSchema` | 仅当当前弹窗属于该插件时更新内容 |
 | `ui.close_modal` | `ui.modal` | 无 | 关闭当前由该插件打开的弹窗 |
 | `ui.toast` | `ui.toast` | `message: String`, `level?: "info" \| "success" \| "error"` | 在主窗口底部展示轻量自动消失提示条（3.5s） |
-| `appearance.apply` | `appearance` | `patch: AppearancePatch` | 校验图片路径在插件目录内且 `<= 10 MB`，压入外观覆写栈并立即重绘 |
-| `appearance.reset` | `appearance` | 无 | 移除该插件的外观覆写层并释放图片句柄 |
+| `appearance.apply` | `appearance` | `patch: AppearancePatch` | 校验图片路径在插件目录内且 `<= 10 MB`，设置为单动态临时覆写并立即重绘；不改写 `active_theme` |
+| `appearance.reset` | `appearance` | 无 | 仅清除发送方插件的动态临时覆写，回到单激活静态主题并释放多余图片句柄 |
+| `appearance.select_theme` | `appearance` | `theme_id: String` | 声明式切换发送方插件**自有**主题（宿主校验 `theme_id` 归属，禁止跨插件切换），写入全局 `active_theme` 并刷新画廊选中态、背景纹理与桌面歌词 |
 | `library.import_file` | `library.import` | `file_path: String`, `auto_play?: bool`（默认 `false`）, `reveal?: bool`（默认 `false`）, `pending_download?: bool`（默认 `false`）, `source_item_id?: String \| null`, `replaces_path?: String \| null` | `canonicalize` 校验文件存在、扩展名为 `mp3/flac/wav/m4a/ogg`，且位于该插件 `dir`、插件 `dir` 类型配置项、宿主 `watched_folders` 或该插件宿主缓存目录（`context.cache_dir`）之一内；`pending_download=true` 时还要求文件位于该插件缓存目录内。读取 `lofty` 时长、生成 FNV-1a ID、文件名去扩展名作标题，按现有去重合并规则（不破坏原序、补填时长）入库并原子落盘；若同一 `source_item_id` 的 pending 曲目或同路径曲目已存在则复用而不重复添加。`pending_download=true` 时记录 pending 元信息（插件 ID、`item_id`、`query`、最近一次 `search.results` 的 `state`、role=download 动作 ID、缓存路径）并持久化；`source_item_id` 在成功导入后从当前联网结果移除对应行。`replaces_path` 非空时按原缓存路径把 pending 曲目迁移到新 `file_path`（更新路径/FNV ID/标题及歌单、收藏、历史、当前曲、待播放队列等全部引用，保持列表顺序与当前播放，清除 pending 标记；不自动播放、不清搜索、不切视图）。处理时若当前有应用内试听会先停止试听。仅当 `reveal=true && auto_play=true` 时，导入完成后额外切到「全部歌曲」、清空搜索词与搜索焦点/相关动画状态、关闭设置页、重建列表缓存、按原逻辑起播并滚动定位到刚导入曲目（来源保持全部歌曲）；`reveal=true && auto_play=false` 视为仅导入（不切视图），`reveal=false` 时完全保持旧行为（`auto_play` 仅起播，不换视图、不清搜索、不滚动）。缓存入库的 `auto_play=true` 为普通起播（不是试听）；若当前浏览视图不含新曲，播放队列来源回退为「全部歌曲」以保持队列与当前曲一致 |
 | `lyrics.save` | `lyrics.write` | `track_id?: String`（默认当前曲）, `lrc: String` | 校验 `lrc.len() <= 2 MB` 且曲目存在，UTF-8 写入音频同目录同名 `.lrc`（若不可写回退首个 `lyric_folders`），若为当前播放曲则立即刷新主歌词与桌面歌词 |
 | `player.play_track` | `player.control` | `track_id: String` | 若曲目存在于曲库，显式起播该曲 |
@@ -343,59 +369,171 @@
 
 ---
 
-## 六、静态与动态外观覆写协议（`AppearancePatch`）
+## 六、多主题与外观覆写协议（`AppearancePatch`）
 
-宿主在渲染层仅保留一个极薄的通用样式覆盖通道（`Option<AppearancePatch>`），不附带任何皮肤管理 UI：
+宿主在渲染层仅保留一个通用样式覆盖通道（`active_theme` 对应单一 `AppearancePatch` + 单动态临时覆写），不附带任何具体皮肤业务硬编码；用户通过「设置 → 插件 → 主题画廊」选主题。
+
+### 6.1 清单 `themes[]` 多主题声明
+
+每个插件最多保留前 `32` 套主题，单套 `PluginThemeEntry` 支持三种声明方式（可混用）：
+
+| 字段 | 说明 |
+| --- | --- |
+| `id` / `name` / `description` | 插件内唯一主题 ID（复用 `is_valid_plugin_id`）、支持 `LocalizedText` 的名称与简介 |
+| `preview` | 效果图声明：`swatches`（最多 4 个代表色）、`image`、`image_dark`、`image_light`（`png/jpg/jpeg/webp`，`<= 2 MB`，推荐 16:10）；缺图时画廊自动用代表色 Canvas 骨架兜底 |
+| `appearance` | **内联**完整 `AppearancePatch` |
+| `file` | **外部主题 JSON** 相对路径（插件目录内，`<= 256 KB`），内容为单个 `AppearancePatch` 或含 `variants` 的包装对象；扫描期预读，避免 `plugin.json` 臃肿 |
+| `variants` | **深浅双态自适应** `{ "dark": AppearancePatch, "light": AppearancePatch }`，按宿主当前深浅态择一（缺省态回退另一态） |
+
+旧版顶层 `appearance` 自动映射为该插件下 `id = "default"` 的单套主题，旧插件无需修改即可出现在主题画廊。
+
+### 6.2 `AppearancePatch` 完整 Schema
 
 ```json
 {
   "base": "dark",
-  "accent": "#22d3ee",
-  "background": {
-    "type": "image",
-    "image": "bg.jpg",
-    "fit": "cover",
-    "opacity": 0.92,
-    "scrim": "#0d0f18a8"
-  },
+  "accent": "${var.accent}",
+  "accent_policy": "prefer_theme",
+  "background_layers": [
+    {
+      "type": "mesh",
+      "base_color": "#0b1120",
+      "blobs": [
+        { "x": 0.18, "y": 0.22, "radius": 0.65, "color": "#22d3ee${var.glow}" }
+      ]
+    },
+    {
+      "type": "gradient",
+      "stops": [
+        { "offset": 0.0, "color": "#0b112000" },
+        { "offset": 1.0, "color": "#1e1b4baa" }
+      ],
+      "angle": 135,
+      "kind": "linear",
+      "cx": 0.5,
+      "cy": 0.5
+    },
+    {
+      "type": "image",
+      "image": "bg.jpg",
+      "fit": "cover",
+      "opacity": 0.92,
+      "scrim": "#0d0f18a8",
+      "blur": 12,
+      "brightness": 0.95,
+      "saturation": 1.1,
+      "tint": "#1e1b4b33"
+    }
+  ],
   "surface": {
     "panel_opacity": 0.72,
-    "controls_opacity": 0.82,
-    "titlebar_opacity": 0.78
+    "controls_opacity": 0.84,
+    "titlebar_opacity": 0.80,
+    "sidebar_opacity": 0.86,
+    "lyrics_opacity": 0.78,
+    "elevated_opacity": 0.95,
+    "modal_scrim": "#00000073",
+    "chrome_style": "floating",
+    "divider_style": "line"
+  },
+  "geometry": {
+    "radius_sm": 4,
+    "radius_md": 6,
+    "radius_lg": 10,
+    "radius_pill": 999,
+    "radius_panel": 12,
+    "border_width": 1,
+    "shadow_strength": "subtle",
+    "shadow_color": "#00000040"
+  },
+  "components": {
+    "song_list": { "density": "normal", "active_style": "pill", "zebra_stripe": null },
+    "controls": { "play_button_style": "gradient", "play_button_radius": 24, "play_button_glow": 0.35, "progress_height": 4, "progress_thumb": "circle" },
+    "lyrics": { "align": "center", "highlight_mode": "karaoke_sweep", "active_scale": 1.25, "inactive_opacity": 0.32, "fade_mask_ratio": 0.18, "line_height": 50 },
+    "sidebar": { "active_style": "tint", "item_radius": 6, "item_height": 30 },
+    "titlebar": { "search_style": "rounded", "separator": true },
+    "desktop_lyrics": { "follow_theme": true, "played_from": "#a78bfa", "played_to": "#6366f1", "unplayed_color": "#ffffffc7" }
+  },
+  "typography": {
+    "font_family": "MyFont",
+    "font_file": "fonts/MyFont.ttf",
+    "font_policy": "prefer_theme",
+    "font_scale_offset": 0
   },
   "colors": {
-    "bg_primary": "#0e1118",
-    "bg_secondary": "#151924",
-    "bg_elevated": "#1e2433",
-    "text_primary": "#f3f4f8",
-    "text_secondary": "#a9b1c6",
-    "text_tertiary": "#6f778c",
-    "border": "#ffffff18",
-    "hover": "#ffffff14"
+    "bg_primary": "#0e1525",
+    "bg_secondary": "#131c31",
+    "bg_sidebar": "#101728",
+    "bg_lyrics": "#0e1525",
+    "bg_titlebar": "#0c1220",
+    "bg_controls": "#10182b",
+    "bg_elevated": "#1c2742",
+    "bg_input": "#162038",
+    "text_primary": "#f1f5f9",
+    "text_secondary": "#94a3b8",
+    "text_tertiary": "#64748b",
+    "border": "#ffffff1a",
+    "hover": "#ffffff14",
+    "accent_soft": "#22d3ee1f",
+    "brand_from": "#8b5cf6",
+    "brand_to": "#6366f1",
+    "glass_highlight": "#ffffff26"
   }
 }
 ```
 
-- `background.type` 支持 `solid` / `gradient` / `image`。
-- 只有当存在有效 `AppearancePatch` 且包含 `image` 时，宿主才按需加载唯一一张解码图句柄；无外观插件或禁用插件时句柄为 `None`，面板透明度保持 `1.0`，零额外内存与渲染开销。
-- 最小化到托盘关闭主窗口时释放窗口渲染缓冲，维持 `10~15 MB` 后台驻留指标。
+#### 字段要点
+
+- **背景层 `background` / `background_layers`**：旧版单 `background` 兼容保留；`background_layers` 最多叠加 `3` 层（非空时优先于旧字段）。支持 `solid`、`gradient`（`stops` 2~6 个多色标优先于 `from`/`via`/`to`，`kind` 支持 `linear` / `radial`，`cx`/`cy` 为归一化中心）、`mesh`（`base_color` + 2~5 个柔和径向光斑，离屏生成 `320×180` RGBA 缓存）、`image`（`blur` 0..=40、`brightness` 0.4..=1.6、`saturation` 0..=2.0、`tint` 叠色；图片在后台线程预处理，通过 `bg_load_gen` 代际号与缓存键防并发乱序）。
+- **`surface`**：六区域不透明度（面板/控制栏/标题栏/侧栏/歌词/浮层）均钳位 `0.15..=1.0`；`chrome_style = "floating"` 仅在面板内部添加留白与圆角卡片，不改变五态面板宽度恒等式；`divider_style` 支持 `line` / `none` / `gap`。
+- **`geometry`**：圆角、边框宽、阴影强度与阴影色；所有数值经 `is_finite()` 与范围钳位，非法值回退默认，绝不污染渲染。
+- **`components`**：歌曲行密度（`compact` / `normal` / `comfortable`）与选中态（`tint` / `pill` / `left_bar` / `border`）、播放按钮四态与光晕、进度条高度与拇指形态、歌词对齐/扫词/整句高亮/缩放/渐隐/行高、侧栏项高度与圆角、标题栏搜索与分隔线、桌面歌词颜色跟随（`follow_theme` 时同步扫词色，且**严禁添加描边或阴影、保持整像素字号**）。
+- **`typography`**：`font_family` 指定系统字体族名，`font_file` 指向插件目录内 `.ttf` / `.otf`（`<= 15 MB`，防路径逃逸），宿主解析 SFNT 族名后异步 `iced::font::load`；`font_policy = "prefer_theme"` 时主题字体优先于用户字体，默认 `"respect_user"` 尊重用户选字。
+- **`colors`**：支持 `#rrggbb` / `#rrggbbaa`，覆盖语义色槽（含六区域背景、悬浮卡片高光、Tooltip、滚动条、危险/成功色等）；`accent_policy = "prefer_theme"` 时主题强调色优先于用户自定义色。
+
+### 6.3 声明式可调变量 `${var.*}`
+
+在 `settings` 中声明 `range` / `color` 等控件后，可在 `appearance` 任意字符串字段中插入 `${var.<key>}`；宿主在**反序列化为 `AppearancePatch` 之前**先递归插值，随后统一做数值钳位：
+
+- 整串为 `${var.key}` 且配置值可解析为有限数字时，自动转成 JSON 数字（适合 `radius_md`、`opacity`、`blur` 等数值字段）；
+- 作为子串嵌入时按字符串替换（如 `"#22d3ee${var.glow}"` 拼出 `#22d3ee55`）；
+- 未配置变量替换为空串，若导致颜色/数值非法则安全回退默认值。
+- 修改 `range` / `color` 配置时，若当前激活主题属于该插件，立即重算插值并实时刷新界面与桌面歌词，随后异步节流落盘。
+
+### 6.4 资源与内存约束
+
+- 主题 JSON `<= 256 KB`、效果图 `<= 2 MB`、字体 `<= 15 MB`、背景图 `<= 10 MB`，全部限制在插件目录内且仅允许白名单扩展名。
+- 仅在存在有效 `AppearancePatch` 且包含富背景时按需生成离屏纹理/解码图句柄；无外观插件或禁用插件时句柄为 `None`，面板透明度保持 `1.0`，零额外内存与渲染开销。
+- 最小化到托盘关闭主窗口时释放窗口渲染缓冲与画廊缩略图，维持 `10~15 MB` 后台驻留指标。
 
 ---
 
 ## 七、持久化与状态边界
 
-`PersistedState`（[src/models.rs](../src/models.rs)）新增插件通用状态与联网缓存 pending 映射（均带 `#[serde(default)]` 向后兼容，`version` 仍为 `1`）：
+`PersistedState`（[src/models.rs](../src/models.rs)）新增插件通用状态、全局单激活主题引用与联网缓存 pending 映射（均带 `#[serde(default)]` 向后兼容，`version` 仍为 `1`、`PLUGIN_API_VERSION` 仍为 `1`）：
 
 ```rust
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct ActiveThemeRef {
+    #[serde(default)]
+    pub plugin_id: String,
+    #[serde(default)]
+    pub theme_id: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct PluginsState {
-    /// 已启用的插件 ID 列表（顺序即优先级与槽位顺序）
+    /// 已启用的插件 ID 列表（顺序即槽位顺序）
     #[serde(default)]
     pub enabled_ids: Vec<String>,
     /// 各插件的通用配置键值：plugin_id -> (key -> value)
     #[serde(default)]
     pub configs: HashMap<String, HashMap<String, String>>,
+    /// 全局唯一激活的插件主题（同一时刻只允许一套生效）
+    #[serde(default)]
+    pub active_theme: Option<ActiveThemeRef>,
 }
 
 /// 联网缓存但尚未正式下载的曲目元信息（键为曲目 ID）
@@ -412,7 +550,7 @@ pub struct PendingDownload {
 ```
 
 - 宿主为每个插件管理独立持久缓存目录 `%LOCALAPPDATA%\xyz.byqy.flashmusic\online_cache\<plugin_id>`（注入 `context.cache_dir`，并加入该插件允许导入根目录）；该目录不随插件卸载删除。缓存入库的曲目是普通 `Track`（标题=文件名去扩展名），可参与播放、歌单、收藏、历史与队列；pending 标记仅在存在有效曲目且缓存文件存在时保留，曲库清理、移除、重命名、路径迁移与正式下载迁移时同步维护映射。
-- 严格禁止在 `PersistedState` 中写入任何 `active_theme_pack`、`download_dir` 等具体业务字段。
+- 严格禁止在 `PersistedState` 中写入任何 `active_theme_pack`（具体皮肤包名）、`download_dir` 等具体业务字段；通用声明式引用 `active_theme = { pluginId, themeId }` 是唯一允许的主题状态。
 - 所有保存继续走现有的 `storage::save_state` 临时文件原子替换与备份机制。
 
 ---
@@ -427,3 +565,5 @@ pub struct PendingDownload {
 | **Phase 2：设置页「插件」管理与外观覆写通道** | 在设置页新增第 6 分组「插件」（发现、启停、权限展示、动态配置表单、打开插件目录、刷新）；在 `UiPalette` 与主窗底层接入纯通用的 `AppearancePatch` 渲染通道（支持 `solid`/`gradient`/`image`，仅需启用 `iced` 的 `image` feature） | `Cargo.toml`、`src/i18n.rs`、`src/ui/theme.rs`、`src/ui/views/settings_view.rs`、`src/ui/mod.rs` | 零插件时 UI 与内存 0 回归；放入纯静态主题插件并启用后实时换肤，关闭后彻底还原 |
 | **Phase 3：匿名挂载点、事件钩子与通用 UI 渲染器** | 实现 `titlebar.action`、`sidebar.footer`、`track.action`、`lyrics.empty` 匿名槽位；实现通用原生 `plugin_modal.rs` 渲染器、底部 Toast 提示与全部 `HostEffect` 调度器；接入 `on_enable`/`on_disable`/`on_track_change`/`on_play_state_change` | `src/ui/views/plugin_modal.rs`、`src/ui/views/title_bar.rs`、`src/ui/views/playlist_sidebar.rs`、`src/ui/views/song_list.rs`、`src/ui/views/lyrics_panel.rs`、`src/ui/mod.rs` | 宿主不含任何具体业务弹窗，任意插件可通过通用 UI 原语与 Effects 完成完整交互 |
 | **Phase 4：解耦验证示例插件与开发文档** | 提供 2 个不同类型示例插件验证低耦合：<br>1. `docs/examples/plugin-aurora-theme/`（纯声明式静态皮肤插件，0 行代码）<br>2. `docs/examples/plugin-sample-python/`（演示多挂载点 + 通用弹窗搜索/列表 + `library.import_file` / `lyrics.save` / `ui.toast`） | `docs/examples/...`、`README.md` | 实测两个完全不同类型的插件在同一套通用协议下无缝运行，禁用后软件完全干净 |
+
+> 上述 4 阶段为基础插件体系的历史实施记录。后续多主题升级按 [THEME_PLUGIN_UPGRADE_PLAN.md](THEME_PLUGIN_UPGRADE_PLAN.md) 分 4 个独立阶段落地：Phase 1 多主题协议与主题画廊页 → Phase 2 富背景引擎与玻璃悬浮卡片材质 → Phase 3 几何形状、核心组件专项定制与主题字体 → Phase 4 声明式可调变量、动态选主题指令与示例文档。各阶段均保持 `api_version = 1` 与 `PersistedState.version = 1` 完全向后兼容，未启用任何外观插件时与 `v1.5.0` 基线 100% 一致。

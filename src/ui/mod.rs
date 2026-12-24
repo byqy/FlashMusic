@@ -741,7 +741,13 @@ impl App {
                 return None;
             }
             let pack = plugin_packs.iter().find(|p| p.id == aref.plugin_id)?;
-            let patch = pack.resolve_theme_patch(&aref.theme_id, system_dark)?;
+            let vars = state
+                .plugins
+                .configs
+                .get(&aref.plugin_id)
+                .cloned()
+                .unwrap_or_default();
+            let patch = pack.resolve_theme_patch_with_vars(&aref.theme_id, system_dark, &vars)?;
             Some(AppearanceLayer {
                 plugin_id: pack.id.clone(),
                 theme_id: aref.theme_id.clone(),
@@ -3976,11 +3982,23 @@ impl App {
                 self.state
                     .plugins
                     .configs
-                    .entry(plugin_id)
+                    .entry(plugin_id.clone())
                     .or_default()
                     .insert(key, value);
+                let active_matches = self
+                    .state
+                    .plugins
+                    .active_theme
+                    .as_ref()
+                    .is_some_and(|a| a.plugin_id == plugin_id);
+                if active_matches {
+                    // `${var.*}` 插值实时预览：立即重算色板、富背景与主题字体
+                    self.sync_appearance_layers();
+                    self.refresh_visuals();
+                    self.push_desktop_lyrics_snapshot();
+                }
                 storage::save_state_async(self.state.to_persisted());
-                Task::none()
+                self.pending_bg_task.take().unwrap_or(Task::none())
             }
             Message::SettingsPickPluginDir(plugin_id, key) => Task::perform(
                 async move {

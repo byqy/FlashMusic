@@ -380,6 +380,8 @@ pub enum Message {
     SettingsThemeGalleryFilterChanged(ThemeGalleryFilter),
     /// 主题选择页：异步缩略图批量解码完成（代际号防乱序）
     ThemeGalleryThumbsLoaded(u64, HashMap<String, iced_image::Handle>),
+    /// 富背景图片预处理完成（代际号 + 缓存键，过期结果直接丢弃）
+    AppearanceBgReady(u64, String, Option<iced_image::Handle>),
     /// 主题选择页：选中并激活指定插件的指定主题
     SettingsSelectPluginTheme(String, String),
     /// 插件卡片或主题选择页：恢复原生默认主题
@@ -619,6 +621,12 @@ pub struct App {
     /// 全局唯一运行时临时外观覆写（优先级高于静态主题）
     pub dynamic_appearance_override: Option<AppearanceLayer>,
     pub active_bg_image: Option<(PathBuf, iced_image::Handle)>,
+    /// Mesh / 径向渐变 / 滤镜背景纹理缓存（按 cache_key 索引，无背景时立即清空）
+    pub active_bg_textures: HashMap<String, iced_image::Handle>,
+    /// 背景图预处理代际号（防并发切主题乱序覆写）
+    pub bg_load_gen: u64,
+    /// 待合并到 `App::update` 返回值的富背景异步预处理任务
+    pub pending_bg_task: Option<Task<Message>>,
     pub cached_titlebar_slots: Vec<MountedSlotItem>,
     pub cached_sidebar_slots: Vec<MountedSlotItem>,
     pub cached_track_slots: Vec<MountedSlotItem>,
@@ -915,6 +923,9 @@ impl App {
             active_static_theme,
             dynamic_appearance_override: None,
             active_bg_image,
+            active_bg_textures: HashMap::new(),
+            bg_load_gen: 0,
+            pending_bg_task: None,
             cached_titlebar_slots: Vec::new(),
             cached_sidebar_slots: Vec::new(),
             cached_track_slots: Vec::new(),
@@ -963,6 +974,8 @@ impl App {
         app.refresh_mounted_slots();
         app.rebuild_list_cache();
         let mut init_tasks = vec![open_task.map(Message::MainWindowOpened)];
+        // 启动即同步当前主题的富背景（Mesh / 径向渐变 / 图片滤镜预处理）
+        init_tasks.push(app.sync_active_bg_image());
         // 异步检查曲库磁盘存在性，避免启动首帧同步遍历数千个路径阻塞 UI
         if !app.state.tracks.is_empty() {
             let paths: Vec<String> = app.state.tracks.iter().map(|t| t.path.clone()).collect();
@@ -1911,6 +1924,7 @@ impl App {
                 | Message::SettingsColorHueChanged(..)
                 | Message::SettingsUiFontScaleChanged(_)
                 | Message::SettingsDesktopLyricsFontChanged(_)
+                | Message::AppearanceBgReady(..)
                 | Message::LyricsWheelScrolled(_)
                 | Message::TogglePlay
                 | Message::ToggleMainSidebar
@@ -1929,6 +1943,10 @@ impl App {
                 | Message::Noop
         );
         let task = self.handle_message(message);
+        let task = match self.pending_bg_task.take() {
+            Some(bg_task) => Task::batch([task, bg_task]),
+            None => task,
+        };
         win::set_window_ime_active(self.should_enable_ime());
         if !skip_cache_refresh {
             self.rebuild_list_cache();
@@ -4114,6 +4132,15 @@ impl App {
                 // 过期代际或已离开画廊时直接丢弃，立即释放缩略图内存
                 if gen == self.theme_gallery_gen && self.theme_gallery_plugin_id.is_some() {
                     self.theme_gallery_thumbs = thumbs;
+                }
+                Task::none()
+            }
+            Message::AppearanceBgReady(gen, key, handle) => {
+                // 过期代际直接丢弃；空 handle 表示解码失败，不占用缓存
+                if gen == self.bg_load_gen {
+                    if let Some(h) = handle {
+                        self.active_bg_textures.insert(key, h);
+                    }
                 }
                 Task::none()
             }

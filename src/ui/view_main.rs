@@ -7,11 +7,12 @@ use iced::keyboard;
 use iced::mouse;
 use iced::touch;
 use iced::widget::{column, container, mouse_area, row, stack, Space};
-use iced::{window, Alignment, Background, Element, Length, Subscription, Task, Theme};
+use iced::{window, Alignment, Background, Border, Element, Length, Subscription, Task, Theme};
 
 use crate::services::scanner;
 use crate::state::SideContent;
 use crate::ui::anim::{HandleSlot, PanelKind};
+use crate::ui::theme::ChromeStyle;
 use crate::ui::views::lyrics_panel;
 use crate::ui::views::mini_player;
 use crate::ui::views::player_controls;
@@ -182,6 +183,9 @@ impl App {
             },
         );
 
+        let is_floating = p.tokens.chrome_style == ChromeStyle::Floating;
+        let panel_radius = p.tokens.radius_panel;
+        let glass_highlight = p.glass_highlight;
         let main_layout = column![
             titlebar,
             container(body_clickable)
@@ -189,6 +193,15 @@ impl App {
                 .height(Length::Fill)
                 .style(move |_theme: &Theme| container::Style {
                     background: Some(Background::Color(p.bg_primary)),
+                    border: if is_floating {
+                        Border {
+                            radius: panel_radius.into(),
+                            width: 1.0,
+                            color: glass_highlight,
+                        }
+                    } else {
+                        Border::default()
+                    },
                     ..Default::default()
                 }),
             controls,
@@ -205,6 +218,29 @@ impl App {
             main_layout,
             modal_blocking,
         ));
+
+        // 悬浮卡片形态：6px 轻量留白高光描边覆盖层（纯视觉，不改变三面板轨道与命中坐标）
+        if is_floating {
+            root_layers.push(
+                container(
+                    container(Space::new(Length::Fill, Length::Fill))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .style(move |_theme: &Theme| container::Style {
+                            border: Border {
+                                radius: panel_radius.into(),
+                                width: 1.0,
+                                color: glass_highlight,
+                            },
+                            ..Default::default()
+                        }),
+                )
+                .padding(6.0)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+            );
+        }
 
         // 紧凑模式行外纵向悬浮操作条（严格右缘对齐所悬停行右缘，拖拽或弹窗打开期间隐藏）
         if !self.show_settings

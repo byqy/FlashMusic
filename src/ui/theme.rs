@@ -367,20 +367,26 @@ impl UiPalette {
                 palette.bg_lyrics = palette.bg_primary;
             }
 
-            // 存在图片或渐变背景时，按 surface 叠层透明度柔化面板底色以透出底层背景
-            let (panel_op, ctrl_op, title_op) = p.effective_opacities();
-            if panel_op < 0.999 {
-                palette.bg_primary = scale_alpha(palette.bg_primary, panel_op);
-                palette.bg_secondary = scale_alpha(palette.bg_secondary, panel_op);
-                palette.bg_sidebar = scale_alpha(palette.bg_sidebar, panel_op);
-                palette.bg_lyrics = scale_alpha(palette.bg_lyrics, panel_op);
-            }
-            if ctrl_op < 0.999 {
-                palette.bg_controls = scale_alpha(palette.bg_controls, ctrl_op);
-            }
-            if title_op < 0.999 {
-                palette.bg_titlebar = scale_alpha(palette.bg_titlebar, title_op);
-            }
+            // 按 surface 六区域透明度柔化面板底色以透出底层富背景
+            let (panel_op, sidebar_op, lyrics_op, ctrl_op, title_op, elevated_op) =
+                p.effective_all_opacities();
+            palette.bg_primary = scale_alpha(palette.bg_primary, panel_op);
+            palette.bg_secondary = scale_alpha(palette.bg_secondary, panel_op);
+            palette.bg_sidebar = scale_alpha(palette.bg_sidebar, sidebar_op);
+            palette.bg_lyrics = scale_alpha(palette.bg_lyrics, lyrics_op);
+            palette.bg_controls = scale_alpha(palette.bg_controls, ctrl_op);
+            palette.bg_titlebar = scale_alpha(palette.bg_titlebar, title_op);
+            palette.bg_elevated = scale_alpha(palette.bg_elevated, elevated_op);
+            apply_opt(&mut palette.modal_scrim, &p.surface.modal_scrim);
+            palette.tokens.chrome_style = match p.surface.chrome_style.as_deref() {
+                Some(s) if s.eq_ignore_ascii_case("floating") => ChromeStyle::Floating,
+                _ => ChromeStyle::Classic,
+            };
+            palette.tokens.divider_style = match p.surface.divider_style.as_deref() {
+                Some(s) if s.eq_ignore_ascii_case("none") => DividerStyle::None,
+                Some(s) if s.eq_ignore_ascii_case("gap") => DividerStyle::Gap,
+                _ => DividerStyle::Line,
+            };
         }
 
         // 对比度护栏：防止主题误配黑底黑字或白底白字导致完全不可读
@@ -660,10 +666,14 @@ mod tests {
             base: Some("dark".to_string()),
             accent: Some("#22d3ee".to_string()),
             background: Some(AppearanceBackground::Gradient {
-                from: "#0f172a".to_string(),
-                to: "#1e1b4b".to_string(),
+                from: Some("#0f172a".to_string()),
+                to: Some("#1e1b4b".to_string()),
                 via: None,
+                stops: Vec::new(),
                 angle: 135.0,
+                kind: None,
+                cx: None,
+                cy: None,
             }),
             surface: AppearanceSurface {
                 panel_opacity: Some(0.65),

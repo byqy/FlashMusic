@@ -229,7 +229,23 @@ fn default_setting_type() -> String {
 // 2. 通用外观覆写协议（AppearancePatch）
 // ============================================================================
 
-/// 整窗底层背景覆写（纯色、渐变或插件目录内图片 + 遮罩）
+/// 渐变色标（offset 钳位 0.0..=1.0）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GradientStop {
+    pub offset: f32,
+    pub color: String,
+}
+
+/// Mesh 弥散光斑（坐标为 0.0..=1.0 归一化值，radius 钳位 0.1..=1.5）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MeshBlob {
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
+    pub color: String,
+}
+
+/// 整窗底层背景覆写（纯色、线性/径向渐变、Mesh 光斑或插件目录内图片 + 滤镜）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum AppearanceBackground {
@@ -237,12 +253,33 @@ pub enum AppearanceBackground {
         color: String,
     },
     Gradient {
-        from: String,
-        to: String,
+        #[serde(default)]
+        from: Option<String>,
+        #[serde(default)]
+        to: Option<String>,
         #[serde(default)]
         via: Option<String>,
+        /// 多色标（2..=6 个），提供时优先于 from/via/to
+        #[serde(default)]
+        stops: Vec<GradientStop>,
         #[serde(default = "default_gradient_angle")]
         angle: f32,
+        /// "linear"（默认）| "radial"
+        #[serde(default)]
+        kind: Option<String>,
+        /// radial 中心点（默认 0.5, 0.5）
+        #[serde(default)]
+        cx: Option<f32>,
+        #[serde(default)]
+        cy: Option<f32>,
+    },
+    Mesh {
+        /// 底色（可选，缺省取 bg_primary）
+        #[serde(default)]
+        base_color: Option<String>,
+        /// 2..=5 个柔和径向光斑
+        #[serde(default)]
+        blobs: Vec<MeshBlob>,
     },
     Image {
         image: String,
@@ -252,6 +289,18 @@ pub enum AppearanceBackground {
         opacity: f32,
         #[serde(default)]
         scrim: Option<String>,
+        /// 预计算高斯模糊半径（0..=40，默认 0）
+        #[serde(default)]
+        blur: f32,
+        /// 亮度倍率（0.4..=1.6，默认 1.0）
+        #[serde(default)]
+        brightness: Option<f32>,
+        /// 饱和度倍率（0.0..=2.0，默认 1.0）
+        #[serde(default)]
+        saturation: Option<f32>,
+        /// 叠色滤镜（如 "#1e1b4b33"）
+        #[serde(default)]
+        tint: Option<String>,
     },
 }
 
@@ -265,8 +314,8 @@ fn default_bg_opacity() -> f32 {
     0.92
 }
 
-/// 各面板叠层不透明度覆写
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+/// 各面板叠层不透明度与材质覆写
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct AppearanceSurface {
     #[serde(default)]
     pub panel_opacity: Option<f32>,
@@ -274,6 +323,20 @@ pub struct AppearanceSurface {
     pub controls_opacity: Option<f32>,
     #[serde(default)]
     pub titlebar_opacity: Option<f32>,
+    #[serde(default)]
+    pub sidebar_opacity: Option<f32>,
+    #[serde(default)]
+    pub lyrics_opacity: Option<f32>,
+    #[serde(default)]
+    pub elevated_opacity: Option<f32>,
+    #[serde(default)]
+    pub modal_scrim: Option<String>,
+    /// "classic"（默认贴边）| "floating"（微留白圆角悬浮卡片）
+    #[serde(default)]
+    pub chrome_style: Option<String>,
+    /// "line"（默认 1px 分隔线）| "none" | "gap"
+    #[serde(default)]
+    pub divider_style: Option<String>,
 }
 
 /// 语义色板覆写（支持 `#rrggbb` 与 `#rrggbbaa`）
@@ -325,6 +388,9 @@ pub struct AppearancePatch {
     pub accent_policy: Option<String>,
     #[serde(default)]
     pub background: Option<AppearanceBackground>,
+    /// 最多叠加 3 层背景；非空时优先于旧单 background 字段
+    #[serde(default)]
+    pub background_layers: Vec<AppearanceBackground>,
     #[serde(default)]
     pub surface: AppearanceSurface,
     #[serde(default)]
@@ -332,31 +398,63 @@ pub struct AppearancePatch {
 }
 
 impl AppearancePatch {
-    /// 若配置了图片背景且路径合法、体积合规，则返回其绝对路径
-    pub fn resolved_bg_image(&self, plugin_dir: &Path) -> Option<PathBuf> {
-        let Some(AppearanceBackground::Image { ref image, .. }) = self.background else {
-            return None;
-        };
-        resolve_safe_plugin_image(plugin_dir, image)
+    /// 返回有效背景层列表（最多 3 层；兼容旧单 background 写法）
+    pub fn effective_background_layers(&self) -> &[AppearanceBackground] {
+        if self.background_layers.is_empty() {
+            self.background.as_slice()
+        } else {
+            &self.background_layers[..self.background_layers.len().min(3)]
+        }
     }
 
-    /// 计算有效的面板 / 控制栏 / 标题栏不透明度
+    /// 背景是否包含渐变、Mesh 或图片等富材质
+    pub fn has_rich_background(&self) -> bool {
+        self.effective_background_layers().iter().any(|b| {
+            matches!(
+                b,
+                AppearanceBackground::Gradient { .. }
+                    | AppearanceBackground::Mesh { .. }
+                    | AppearanceBackground::Image { .. }
+            )
+        })
+    }
+
+    /// 若配置了图片背景且路径合法、体积合规，则返回其绝对路径
+    pub fn resolved_bg_image(&self, plugin_dir: &Path) -> Option<PathBuf> {
+        self.effective_background_layers()
+            .iter()
+            .find_map(|layer| match layer {
+                AppearanceBackground::Image { ref image, .. } => {
+                    resolve_safe_plugin_image(plugin_dir, image)
+                }
+                _ => None,
+            })
+    }
+
+    /// 计算有效的面板 / 控制栏 / 标题栏不透明度（兼容旧调用）
     pub fn effective_opacities(&self) -> (f32, f32, f32) {
-        let has_rich_bg = matches!(
-            self.background,
-            Some(AppearanceBackground::Gradient { .. } | AppearanceBackground::Image { .. })
-        );
-        let def_panel = if has_rich_bg { 0.72 } else { 1.0 };
-        let def_ctrl = if has_rich_bg { 0.82 } else { 1.0 };
-        let def_title = if has_rich_bg { 0.78 } else { 1.0 };
+        let (panel, _, _, controls, titlebar, _) = self.effective_all_opacities();
+        (panel, controls, titlebar)
+    }
+
+    /// 计算六区域有效不透明度：(主面板, 侧栏, 歌词, 控制栏, 标题栏, 悬浮层)
+    pub fn effective_all_opacities(&self) -> (f32, f32, f32, f32, f32, f32) {
+        let rich = self.has_rich_background();
+        let def_panel = if rich { 0.72 } else { 1.0 };
+        let def_ctrl = if rich { 0.82 } else { 1.0 };
+        let def_title = if rich { 0.78 } else { 1.0 };
+        let def_elevated = if rich { 0.88 } else { 1.0 };
         let clamp_finite = |val: Option<f32>, def: f32, lo: f32, hi: f32| {
             let v = val.filter(|x| x.is_finite()).unwrap_or(def);
             v.clamp(lo, hi)
         };
         (
             clamp_finite(self.surface.panel_opacity, def_panel, 0.15, 1.0),
+            clamp_finite(self.surface.sidebar_opacity, def_panel, 0.15, 1.0),
+            clamp_finite(self.surface.lyrics_opacity, def_panel, 0.15, 1.0),
             clamp_finite(self.surface.controls_opacity, def_ctrl, 0.25, 1.0),
             clamp_finite(self.surface.titlebar_opacity, def_title, 0.25, 1.0),
+            clamp_finite(self.surface.elevated_opacity, def_elevated, 0.15, 1.0),
         )
     }
 }
@@ -3124,5 +3222,54 @@ mod tests {
         .unwrap();
         let themes = resolve_themes_for_pack(&manifest, Path::new("."));
         assert_eq!(themes.len(), MAX_PLUGIN_THEMES);
+    }
+
+    #[test]
+    fn appearance_background_layers_truncate_to_three_and_parse_rich_surface() {
+        let patch: AppearancePatch = serde_json::from_str(
+            r##"{
+                "base": "dark",
+                "background": {"type": "solid", "color": "#101018"},
+                "background_layers": [
+                    {"type": "solid", "color": "#101018"},
+                    {"type": "gradient", "stops": [{"offset": 0.0, "color": "#101018"}, {"offset": 1.0, "color": "#2a1d4a"}], "angle": 135.0},
+                    {"type": "mesh", "base_color": "#101018", "blobs": [{"x": 0.2, "y": 0.3, "radius": 0.5, "color": "#6ee7a066"}]},
+                    {"type": "image", "image": "bg.png", "blur": 12.0, "brightness": 0.8, "saturation": 1.2, "tint": "#1e1b4b33"}
+                ],
+                "surface": {
+                    "panel_opacity": 0.9,
+                    "sidebar_opacity": 0.8,
+                    "lyrics_opacity": 0.7,
+                    "elevated_opacity": 0.95,
+                    "modal_scrim": "#000000aa",
+                    "chrome_style": "floating",
+                    "divider_style": "gap"
+                }
+            }"##,
+        )
+        .unwrap();
+        assert_eq!(patch.effective_background_layers().len(), 3);
+        assert!(patch.has_rich_background());
+        assert_eq!(patch.surface.modal_scrim.as_deref(), Some("#000000aa"));
+        assert_eq!(patch.surface.chrome_style.as_deref(), Some("floating"));
+        assert_eq!(patch.surface.divider_style.as_deref(), Some("gap"));
+        let (panel, sidebar, lyrics, ctrl, title, elevated) = patch.effective_all_opacities();
+        assert!((panel - 0.9).abs() < 1e-6);
+        assert!((sidebar - 0.8).abs() < 1e-6);
+        assert!((lyrics - 0.7).abs() < 1e-6);
+        assert!((ctrl - 0.82).abs() < 1e-6);
+        assert!((title - 0.78).abs() < 1e-6);
+        assert!((elevated - 0.95).abs() < 1e-6);
+
+        // 无 background_layers 时回退旧单 background 字段
+        let legacy: AppearancePatch = serde_json::from_str(
+            r##"{"base": "dark", "background": {"type": "gradient", "from": "#111111", "to": "#222222"}}"##,
+        )
+        .unwrap();
+        assert_eq!(legacy.effective_background_layers().len(), 1);
+        assert!(legacy.has_rich_background());
+        let plain: AppearancePatch = serde_json::from_str(r##"{"base": "dark"}"##).unwrap();
+        assert!(plain.effective_background_layers().is_empty());
+        assert!(!plain.has_rich_background());
     }
 }

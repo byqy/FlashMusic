@@ -1,7 +1,7 @@
 //! 插件宿主运行时：外观覆写层、匿名槽位收集、前台流式弹窗、后台钩子与 HostEffect 调度
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use iced::mouse;
@@ -13,10 +13,11 @@ use iced::{
 
 use crate::i18n::{resolve_language, texts};
 use crate::services::plugins::{
-    self, parse_hex_rgba, resolve_plugin_config, validate_import_audio_path,
-    validate_lyric_content, validate_pending_download_path, AppearanceBackground, AppearancePatch,
-    HostEffect, PluginHook, PluginHostContext, PluginModalSchema, PluginPack, PluginRequest,
-    PluginTrackContext, SlotMount, UiNode, PLUGIN_API_VERSION,
+    self, parse_hex_rgba, resolve_plugin_config, resolve_safe_plugin_image,
+    validate_import_audio_path, validate_lyric_content, validate_pending_download_path,
+    AppearanceBackground, AppearancePatch, GradientStop, HostEffect, MeshBlob, PluginHook,
+    PluginHostContext, PluginModalSchema, PluginPack, PluginRequest, PluginTrackContext, SlotMount,
+    UiNode, PLUGIN_API_VERSION,
 };
 use crate::services::scanner;
 use crate::storage;
@@ -285,11 +286,239 @@ pub(super) fn load_theme_gallery_thumbs(
     )
 }
 
-/// 整窗线性渐变背景绘制器
+/// 多色标排序与非法 offset 钳位（最多 6 个，少于 2 个返回空）
+pub(super) fn clamp_gradient_stops(
+    stops: &[GradientStop],
+    fallback: impl Fn(&str) -> Color,
+) -> Vec<(f32, Color)> {
+    let mut out: Vec<(f32, Color)> = stops
+        .iter()
+        .take(6)
+        .filter(|s| s.offset.is_finite())
+        .map(|s| (s.offset.clamp(0.0, 1.0), fallback(&s.color)))
+        .collect();
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if out.len() < 2 {
+        Vec::new()
+    } else {
+        out
+    }
+}
+
+/// 图片滤镜参数钳位（非法值回退默认，防 NaN/Infinity 污染渲染）
+pub(super) fn clamp_image_fx(
+    blur: f32,
+    brightness: Option<f32>,
+    saturation: Option<f32>,
+) -> (f32, f32, f32) {
+    let clamp = |val: Option<f32>, def: f32, lo: f32, hi: f32| {
+        val.filter(|x| x.is_finite()).unwrap_or(def).clamp(lo, hi)
+    };
+    (
+        clamp(Some(blur), 0.0, 0.0, 40.0),
+        clamp(brightness, 1.0, 0.4, 1.6),
+        clamp(saturation, 1.0, 0.0, 2.0),
+    )
+}
+
+/// 生成稳定的图片背景纹理缓存键（量化滤镜参数，避免浮点抖动导致重复解码）
+pub(super) fn bg_cache_key(
+    path: &Path,
+    blur: f32,
+    brightness: f32,
+    saturation: f32,
+    tint: Option<&str>,
+) -> String {
+    format!(
+        "{}|{}|{}|{}|{}",
+        path.display(),
+        (blur * 10.0).round() as u32,
+        (brightness * 100.0).round() as u32,
+        (saturation * 100.0).round() as u32,
+        tint.unwrap_or("").trim()
+    )
+}
+
+/// 离屏 320×180 合成 Mesh 多光斑 RGBA 纹理（高斯衰减，零每帧开销）
+pub(super) fn render_mesh_texture(base: Color, blobs: &[MeshBlob]) -> iced_image::Handle {
+    const W: u32 = 320;
+    const H: u32 = 180;
+    let mut pixels = vec![0u8; (W as usize) * (H as usize) * 4];
+    let base_rgb = [base.r, base.g, base.b];
+    let parsed: Vec<(f32, f32, f32, [f32; 3], f32)> = blobs
+        .iter()
+        .take(5)
+        .filter_map(|b| {
+            let (r, g, b_ch, a) = parse_hex_rgba(&b.color)?;
+            let x = if b.x.is_finite() {
+                b.x.clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            let y = if b.y.is_finite() {
+                b.y.clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            let radius = if b.radius.is_finite() {
+                b.radius.clamp(0.1, 1.5)
+            } else {
+                0.5
+            };
+            Some((
+                x,
+                y,
+                radius,
+                [r as f32 / 255.0, g as f32 / 255.0, b_ch as f32 / 255.0],
+                a,
+            ))
+        })
+        .collect();
+
+    for py in 0..H {
+        let ny = (py as f32 + 0.5) / H as f32;
+        for px in 0..W {
+            let nx = (px as f32 + 0.5) / W as f32;
+            let mut rgb = base_rgb;
+            for &(bx, by, radius, col, alpha) in &parsed {
+                let dx = (nx - bx) / radius;
+                let dy = (ny - by) / radius;
+                let weight = (-2.2 * (dx * dx + dy * dy)).exp() * alpha;
+                for c in 0..3 {
+                    rgb[c] = rgb[c] * (1.0 - weight) + col[c] * weight;
+                }
+            }
+            let idx = ((py as usize * W as usize) + px as usize) * 4;
+            pixels[idx] = (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+            pixels[idx + 1] = (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+            pixels[idx + 2] = (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+            pixels[idx + 3] = 255;
+        }
+    }
+    iced_image::Handle::from_rgba(W, H, pixels)
+}
+
+/// 后台解码并预处理背景图片（长边下采样 <= 1280px + 高斯模糊 + 亮度/饱和度 + 叠色）
+pub(super) fn process_bg_image(
+    path: &Path,
+    blur: f32,
+    brightness: f32,
+    saturation: f32,
+    tint: Option<&str>,
+) -> Option<iced_image::Handle> {
+    let img = image::open(path).ok()?;
+    let mut rgba = img.to_rgba8();
+    if rgba.width().max(rgba.height()) > 1280 {
+        rgba = image::imageops::thumbnail(&rgba, 1280, 1280);
+    }
+    let tint_rgba = tint.and_then(parse_hex_rgba);
+    for p in rgba.pixels_mut() {
+        let mut r = p[0] as f32 / 255.0;
+        let mut g = p[1] as f32 / 255.0;
+        let mut b = p[2] as f32 / 255.0;
+        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        r = (luma + (r - luma) * saturation) * brightness;
+        g = (luma + (g - luma) * saturation) * brightness;
+        b = (luma + (b - luma) * saturation) * brightness;
+        if let Some((tr, tg, tb, ta)) = tint_rgba {
+            let tr = tr as f32 / 255.0;
+            let tg = tg as f32 / 255.0;
+            let tb = tb as f32 / 255.0;
+            r = r * (1.0 - ta) + tr * ta;
+            g = g * (1.0 - ta) + tg * ta;
+            b = b * (1.0 - ta) + tb * ta;
+        }
+        p[0] = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
+        p[1] = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
+        p[2] = (b.clamp(0.0, 1.0) * 255.0).round() as u8;
+    }
+    if blur > 0.01 {
+        rgba = image::imageops::blur(&rgba, blur * 0.4);
+    }
+    Some(iced_image::Handle::from_rgba(
+        rgba.width(),
+        rgba.height(),
+        rgba.into_raw(),
+    ))
+}
+
+/// Mesh 纹理缓存键（含全部光斑参数，确保不同主题不复用同一纹理）
+fn mesh_cache_key(base_color: Option<&str>, blobs: &[MeshBlob]) -> String {
+    let mut key = format!("mesh|{}", base_color.unwrap_or(""));
+    for b in blobs.iter().take(5) {
+        key.push_str(&format!(
+            "|{:.3},{:.3},{:.3},{}",
+            b.x, b.y, b.radius, b.color
+        ));
+    }
+    key
+}
+
+/// 径向渐变纹理缓存键
+fn radial_cache_key(stops: &[(f32, Color)], cx: f32, cy: f32) -> String {
+    let mut key = format!("radial|{cx:.3}|{cy:.3}");
+    for (offset, color) in stops {
+        key.push_str(&format!("|{offset:.3}:{color:?}"));
+    }
+    key
+}
+
+/// 离屏 320×180 合成径向多色标渐变纹理（iced canvas 无 Radial 原语，零每帧开销）
+pub(super) fn render_radial_texture(
+    stops: &[(f32, Color)],
+    cx: f32,
+    cy: f32,
+) -> iced_image::Handle {
+    const W: u32 = 320;
+    const H: u32 = 180;
+    let mut pixels = vec![0u8; (W as usize) * (H as usize) * 4];
+    let sample = |t: f32| -> Color {
+        if stops.is_empty() {
+            return Color::TRANSPARENT;
+        }
+        if t <= stops[0].0 {
+            return stops[0].1;
+        }
+        for pair in stops.windows(2) {
+            let (o0, c0) = pair[0];
+            let (o1, c1) = pair[1];
+            if t <= o1 {
+                let k = if (o1 - o0).abs() > f32::EPSILON {
+                    ((t - o0) / (o1 - o0)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                return Color {
+                    r: c0.r + (c1.r - c0.r) * k,
+                    g: c0.g + (c1.g - c0.g) * k,
+                    b: c0.b + (c1.b - c0.b) * k,
+                    a: c0.a + (c1.a - c0.a) * k,
+                };
+            }
+        }
+        stops[stops.len() - 1].1
+    };
+    for py in 0..H {
+        let ny = (py as f32 + 0.5) / H as f32;
+        for px in 0..W {
+            let nx = (px as f32 + 0.5) / W as f32;
+            let dx = nx - cx;
+            let dy = ny - cy;
+            let d = (dx * dx + dy * dy).sqrt() / 2.0_f32.sqrt();
+            let c = sample(d.clamp(0.0, 1.0));
+            let idx = ((py as usize * W as usize) + px as usize) * 4;
+            pixels[idx] = (c.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+            pixels[idx + 1] = (c.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+            pixels[idx + 2] = (c.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+            pixels[idx + 3] = (c.a.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+    iced_image::Handle::from_rgba(W, H, pixels)
+}
+
+/// 整窗多色标线性渐变背景绘制器
 struct GradientBgCanvas {
-    from: Color,
-    via: Option<Color>,
-    to: Color,
+    stops: Vec<(f32, Color)>,
     angle_deg: f32,
 }
 
@@ -318,11 +547,10 @@ impl canvas::Program<Message> for GradientBgCanvas {
         let half = (bounds.width * dx.abs() + bounds.height * dy.abs()) * 0.5;
         let start = Point::new(cx - dx * half, cy - dy * half);
         let end = Point::new(cx + dx * half, cy + dy * half);
-        let mut linear = canvas::gradient::Linear::new(start, end).add_stop(0.0, self.from);
-        if let Some(mid) = self.via {
-            linear = linear.add_stop(0.5, mid);
+        let mut linear = canvas::gradient::Linear::new(start, end);
+        for &(offset, color) in &self.stops {
+            linear = linear.add_stop(offset, color);
         }
-        linear = linear.add_stop(1.0, self.to);
         frame.fill_rectangle(Point::ORIGIN, bounds.size(), Gradient::Linear(linear));
         vec![frame.into_geometry()]
     }
@@ -363,6 +591,9 @@ impl App {
     }
 
     /// 按全局唯一 `active_theme` 同步静态外观层，并清理失效的动态临时覆写
+    ///
+    /// 需要后台预处理的富背景任务暂存于 `pending_bg_task`，由 `App::update` 合并返回，
+    /// 避免异步滤镜解码任务因调用点丢弃返回值而永不执行。
     pub(super) fn sync_appearance_layers(&mut self) {
         self.refresh_mounted_slots();
         let enabled = &self.state.plugins.enabled_ids;
@@ -397,110 +628,275 @@ impl App {
             self.state.plugins.active_theme = None;
         }
         self.active_static_theme = resolved;
-        self.sync_active_bg_image();
+        let bg_task = self.sync_active_bg_image();
+        self.pending_bg_task = Some(bg_task);
     }
 
-    /// 同步当前栈顶外观覆写的背景图句柄（无图片背景时立即释放旧句柄）
-    pub(super) fn sync_active_bg_image(&mut self) {
-        let wanted = self
-            .active_appearance()
-            .and_then(|layer| layer.patch.resolved_bg_image(&layer.plugin_dir));
-        match wanted {
-            Some(path) => {
-                let same = self
-                    .active_bg_image
-                    .as_ref()
-                    .map(|(p, _)| p == &path)
-                    .unwrap_or(false);
-                if !same {
-                    self.active_bg_image =
-                        Some((path.clone(), iced_image::Handle::from_path(path)));
-                }
-            }
-            None => {
-                self.active_bg_image = None;
-            }
-        }
-    }
-
-    /// 渲染当前外观覆写的底层整窗背景（无外观覆写时返回 None，零额外层级）
-    pub(super) fn render_appearance_background(&self) -> Option<Element<'_, Message>> {
-        let layer = self.active_appearance()?;
-        let bg = layer.patch.background.as_ref()?;
+    /// 同步当前外观的背景纹理（Mesh / 径向渐变离屏合成，图片滤镜后台预处理）
+    pub(super) fn sync_active_bg_image(&mut self) -> Task<Message> {
+        self.bg_load_gen = self.bg_load_gen.wrapping_add(1);
+        let gen = self.bg_load_gen;
+        self.active_bg_image = None;
+        self.active_bg_textures.clear();
+        let Some(layer) = self.active_appearance().cloned() else {
+            return Task::none();
+        };
+        let fallback = self.palette.bg_primary;
         let to_color = |hex: &str| {
             parse_hex_rgba(hex)
                 .map(|(r, g, b, a)| Color::from_rgba8(r, g, b, a))
-                .unwrap_or(self.palette.bg_primary)
+                .unwrap_or(fallback)
         };
-        match bg {
-            AppearanceBackground::Solid { color } => {
-                let c = to_color(color);
-                Some(
-                    container(Space::new(Length::Fill, Length::Fill))
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .style(move |_theme: &Theme| container::Style {
-                            background: Some(Background::Color(c)),
-                            ..Default::default()
-                        })
-                        .into(),
-                )
-            }
-            AppearanceBackground::Gradient {
-                from,
-                to,
-                via,
-                angle,
-            } => {
-                let canvas_widget = Canvas::new(GradientBgCanvas {
-                    from: to_color(from),
-                    via: via.as_deref().map(to_color),
-                    to: to_color(to),
-                    angle_deg: *angle,
-                })
-                .width(Length::Fill)
-                .height(Length::Fill);
-                Some(canvas_widget.into())
-            }
-            AppearanceBackground::Image {
-                fit,
-                opacity,
-                scrim,
-                ..
-            } => {
-                let (_, handle) = self.active_bg_image.as_ref()?;
-                let content_fit = match fit.as_str() {
-                    "contain" => ContentFit::Contain,
-                    "fill" => ContentFit::Fill,
-                    _ => ContentFit::Cover,
-                };
-                let img = iced_image::Image::new(handle.clone())
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .content_fit(content_fit)
-                    .opacity(if opacity.is_finite() {
-                        opacity.clamp(0.05, 1.0)
+        let mut tasks = Vec::new();
+        for bg in layer.patch.effective_background_layers().iter().take(3) {
+            match bg {
+                AppearanceBackground::Solid { .. } => {}
+                AppearanceBackground::Gradient {
+                    stops,
+                    from,
+                    to,
+                    via,
+                    cx,
+                    cy,
+                    kind,
+                    ..
+                } if kind
+                    .as_deref()
+                    .is_some_and(|k| k.eq_ignore_ascii_case("radial")) =>
+                {
+                    let mut resolved = clamp_gradient_stops(stops, to_color);
+                    if resolved.is_empty() {
+                        let a = from.as_deref().or(via.as_deref()).map(to_color);
+                        let b = to.as_deref().map(to_color);
+                        if let (Some(a), Some(b)) = (a, b) {
+                            resolved = vec![(0.0, a), (1.0, b)];
+                        }
+                    }
+                    if !resolved.is_empty() {
+                        let x = cx.filter(|v| v.is_finite()).unwrap_or(0.5).clamp(0.0, 1.0);
+                        let y = cy.filter(|v| v.is_finite()).unwrap_or(0.5).clamp(0.0, 1.0);
+                        self.active_bg_textures.insert(
+                            radial_cache_key(&resolved, x, y),
+                            render_radial_texture(&resolved, x, y),
+                        );
+                    }
+                }
+                AppearanceBackground::Gradient { .. } => {}
+                AppearanceBackground::Mesh { base_color, blobs } => {
+                    let base = base_color.as_deref().map(to_color).unwrap_or(fallback);
+                    self.active_bg_textures.insert(
+                        mesh_cache_key(base_color.as_deref(), blobs),
+                        render_mesh_texture(base, blobs),
+                    );
+                }
+                AppearanceBackground::Image {
+                    image,
+                    blur,
+                    brightness,
+                    saturation,
+                    tint,
+                    ..
+                } => {
+                    let Some(path) = resolve_safe_plugin_image(&layer.plugin_dir, image) else {
+                        continue;
+                    };
+                    let (blur, brightness, saturation) =
+                        clamp_image_fx(*blur, *brightness, *saturation);
+                    let needs_fx = blur > 0.01
+                        || (brightness - 1.0).abs() > 0.001
+                        || (saturation - 1.0).abs() > 0.001
+                        || tint.is_some();
+                    if needs_fx {
+                        let key =
+                            bg_cache_key(&path, blur, brightness, saturation, tint.as_deref());
+                        if !self.active_bg_textures.contains_key(&key) {
+                            let key_for_task = key.clone();
+                            let tint_owned = tint.clone();
+                            tasks.push(Task::perform(
+                                async move {
+                                    tokio::task::spawn_blocking(move || {
+                                        process_bg_image(
+                                            &path,
+                                            blur,
+                                            brightness,
+                                            saturation,
+                                            tint_owned.as_deref(),
+                                        )
+                                    })
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                },
+                                move |handle| {
+                                    Message::AppearanceBgReady(gen, key_for_task.clone(), handle)
+                                },
+                            ));
+                        }
                     } else {
-                        1.0
-                    });
-                if let Some(scrim_hex) = scrim.as_deref() {
-                    let scrim_col = to_color(scrim_hex);
-                    let overlay = container(Space::new(Length::Fill, Length::Fill))
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .style(move |_theme: &Theme| container::Style {
-                            background: Some(Background::Color(scrim_col)),
-                            ..Default::default()
-                        });
+                        self.active_bg_image =
+                            Some((path.clone(), iced_image::Handle::from_path(path)));
+                    }
+                }
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    /// 渲染当前外观覆写的底层整窗背景（最多 3 层叠加；无外观覆写时返回 None，零额外层级）
+    pub(super) fn render_appearance_background(&self) -> Option<Element<'_, Message>> {
+        let layer = self.active_appearance()?;
+        let fallback = self.palette.bg_primary;
+        let to_color = |hex: &str| {
+            parse_hex_rgba(hex)
+                .map(|(r, g, b, a)| Color::from_rgba8(r, g, b, a))
+                .unwrap_or(fallback)
+        };
+        let mut elements: Vec<Element<'_, Message>> = Vec::new();
+        for bg in layer.patch.effective_background_layers().iter().take(3) {
+            let el: Option<Element<'_, Message>> = match bg {
+                AppearanceBackground::Solid { color } => {
+                    let c = to_color(color);
                     Some(
-                        stack![img, overlay]
+                        container(Space::new(Length::Fill, Length::Fill))
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .style(move |_theme: &Theme| container::Style {
+                                background: Some(Background::Color(c)),
+                                ..Default::default()
+                            })
+                            .into(),
+                    )
+                }
+                AppearanceBackground::Gradient {
+                    stops,
+                    from,
+                    to,
+                    via,
+                    angle,
+                    kind,
+                    cx,
+                    cy,
+                } => {
+                    let mut resolved = clamp_gradient_stops(stops, to_color);
+                    if resolved.is_empty() {
+                        let a = from.as_deref().or(via.as_deref()).map(to_color);
+                        let b = to.as_deref().map(to_color);
+                        if let (Some(a), Some(b)) = (a, b) {
+                            resolved = vec![(0.0, a), (1.0, b)];
+                        }
+                    }
+                    if resolved.is_empty() {
+                        None
+                    } else if kind
+                        .as_deref()
+                        .is_some_and(|k| k.eq_ignore_ascii_case("radial"))
+                    {
+                        let x = cx.filter(|v| v.is_finite()).unwrap_or(0.5).clamp(0.0, 1.0);
+                        let y = cy.filter(|v| v.is_finite()).unwrap_or(0.5).clamp(0.0, 1.0);
+                        self.active_bg_textures
+                            .get(&radial_cache_key(&resolved, x, y))
+                            .map(|h| {
+                                iced_image::Image::new(h.clone())
+                                    .width(Length::Fill)
+                                    .height(Length::Fill)
+                                    .content_fit(ContentFit::Fill)
+                                    .into()
+                            })
+                    } else {
+                        Some(
+                            Canvas::new(GradientBgCanvas {
+                                stops: resolved,
+                                angle_deg: *angle,
+                            })
                             .width(Length::Fill)
                             .height(Length::Fill)
                             .into(),
-                    )
-                } else {
-                    Some(img.into())
+                        )
+                    }
                 }
+                AppearanceBackground::Mesh { base_color, blobs } => self
+                    .active_bg_textures
+                    .get(&mesh_cache_key(base_color.as_deref(), blobs))
+                    .map(|h| {
+                        iced_image::Image::new(h.clone())
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .content_fit(ContentFit::Fill)
+                            .into()
+                    }),
+                AppearanceBackground::Image {
+                    image,
+                    fit,
+                    opacity,
+                    scrim,
+                    blur,
+                    brightness,
+                    saturation,
+                    tint,
+                } => {
+                    let handle = {
+                        let (blur, brightness, saturation) =
+                            clamp_image_fx(*blur, *brightness, *saturation);
+                        let needs_fx = blur > 0.01
+                            || (brightness - 1.0).abs() > 0.001
+                            || (saturation - 1.0).abs() > 0.001
+                            || tint.is_some();
+                        if needs_fx {
+                            let path = resolve_safe_plugin_image(&layer.plugin_dir, image)?;
+                            let key =
+                                bg_cache_key(&path, blur, brightness, saturation, tint.as_deref());
+                            self.active_bg_textures
+                                .get(&key)
+                                .or_else(|| self.active_bg_image.as_ref().map(|(_, h)| h))?
+                        } else {
+                            &self.active_bg_image.as_ref()?.1
+                        }
+                    };
+                    let content_fit = match fit.as_str() {
+                        "contain" => ContentFit::Contain,
+                        "fill" => ContentFit::Fill,
+                        _ => ContentFit::Cover,
+                    };
+                    let img = iced_image::Image::new(handle.clone())
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .content_fit(content_fit)
+                        .opacity(if opacity.is_finite() {
+                            opacity.clamp(0.05, 1.0)
+                        } else {
+                            1.0
+                        });
+                    if let Some(scrim_hex) = scrim.as_deref() {
+                        let scrim_col = to_color(scrim_hex);
+                        let overlay = container(Space::new(Length::Fill, Length::Fill))
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .style(move |_theme: &Theme| container::Style {
+                                background: Some(Background::Color(scrim_col)),
+                                ..Default::default()
+                            });
+                        Some(stack![img, overlay].into())
+                    } else {
+                        Some(img.into())
+                    }
+                }
+            };
+            if let Some(el) = el {
+                elements.push(el);
+            }
+        }
+        match elements.len() {
+            0 => None,
+            1 => elements.pop(),
+            _ => {
+                let mut iter = elements.into_iter();
+                let first = iter.next()?;
+                let second = iter.next()?;
+                let mut s = stack![first, second];
+                for el in iter {
+                    s = s.push(el);
+                }
+                Some(s.width(Length::Fill).height(Length::Fill).into())
             }
         }
     }
@@ -1067,7 +1463,8 @@ impl App {
                         patch: *patch,
                         is_dynamic: true,
                     });
-                    self.sync_active_bg_image();
+                    let bg_task = self.sync_active_bg_image();
+                    tasks.push(bg_task);
                     self.refresh_visuals();
                     self.push_desktop_lyrics_snapshot();
                 }
@@ -1079,7 +1476,8 @@ impl App {
                     {
                         self.dynamic_appearance_override = None;
                     }
-                    self.sync_active_bg_image();
+                    let bg_task = self.sync_active_bg_image();
+                    tasks.push(bg_task);
                     self.refresh_visuals();
                     self.push_desktop_lyrics_snapshot();
                 }
@@ -1861,5 +2259,111 @@ mod tests {
             vec!["song-2"]
         );
         assert!(!panel.remove_item("song-1"));
+    }
+
+    #[test]
+    fn clamp_gradient_stops_sorts_and_clamps_offsets() {
+        let stops = vec![
+            GradientStop {
+                offset: 1.8,
+                color: "#ff0000".into(),
+            },
+            GradientStop {
+                offset: f32::NAN,
+                color: "#00ff00".into(),
+            },
+            GradientStop {
+                offset: -0.5,
+                color: "#0000ff".into(),
+            },
+            GradientStop {
+                offset: 0.4,
+                color: "#ffffff".into(),
+            },
+        ];
+        let resolved = clamp_gradient_stops(&stops, |hex| {
+            parse_hex_rgba(hex)
+                .map(|(r, g, b, a)| Color::from_rgba8(r, g, b, a))
+                .unwrap_or(Color::TRANSPARENT)
+        });
+        assert_eq!(resolved.len(), 3);
+        assert!((resolved[0].0 - 0.0).abs() < 1e-6);
+        assert!((resolved[1].0 - 0.4).abs() < 1e-6);
+        assert!((resolved[2].0 - 1.0).abs() < 1e-6);
+        assert_eq!(resolved[0].1, Color::from_rgba8(0, 0, 255, 1.0));
+        assert_eq!(resolved[2].1, Color::from_rgba8(255, 0, 0, 1.0));
+        // 少于 2 个有效色标或超过 6 个时按协议返回空 / 截断
+        let single = vec![GradientStop {
+            offset: 0.5,
+            color: "#ffffff".into(),
+        }];
+        assert!(clamp_gradient_stops(&single, |_| Color::WHITE).is_empty());
+        let many: Vec<GradientStop> = (0..9)
+            .map(|i| GradientStop {
+                offset: i as f32 / 8.0,
+                color: "#ffffff".into(),
+            })
+            .collect();
+        assert_eq!(clamp_gradient_stops(&many, |_| Color::WHITE).len(), 6);
+    }
+
+    #[test]
+    fn render_mesh_texture_outputs_320x180_opaque_pixels_and_handles_invalid_blobs() {
+        let blobs = vec![
+            MeshBlob {
+                x: -2.0,
+                y: 3.0,
+                radius: f32::NAN,
+                color: "#ff8800".into(),
+            },
+            MeshBlob {
+                x: 0.25,
+                y: 0.5,
+                radius: 0.6,
+                color: "#22d3ee80".into(),
+            },
+        ];
+        let handle = render_mesh_texture(Color::from_rgba8(16, 16, 24, 1.0), &blobs);
+        let iced_image::Handle::Rgba {
+            width,
+            height,
+            pixels,
+            ..
+        } = handle
+        else {
+            panic!("Mesh 纹理必须为离屏 RGBA");
+        };
+        assert_eq!((width, height), (320, 180));
+        assert_eq!(pixels.len(), 320 * 180 * 4);
+        assert!(pixels.chunks_exact(4).all(|px| px[3] == 255));
+        // 光斑区域的像素与纯底色不同，说明确实合成了非零衰减
+        assert!(pixels
+            .chunks_exact(4)
+            .any(|px| { px[0] != 16 || px[1] != 16 || px[2] != 24 }));
+        // 极端非法输入亦不得 panic 或越界
+        let empty = render_mesh_texture(Color::BLACK, &[]);
+        assert!(matches!(empty, iced_image::Handle::Rgba { .. }));
+    }
+
+    #[test]
+    fn clamp_image_fx_handles_nan_infinity_and_out_of_range() {
+        assert_eq!(
+            clamp_image_fx(f32::NAN, Some(f32::INFINITY), Some(f32::NEG_INFINITY)),
+            (0.0, 1.0, 1.0)
+        );
+        let (blur, brightness, saturation) = clamp_image_fx(999.0, Some(-5.0), Some(99.0));
+        assert!((blur - 40.0).abs() < 1e-6);
+        assert!((brightness - 0.4).abs() < 1e-6);
+        assert!((saturation - 2.0).abs() < 1e-6);
+        // 缓存键对量化后相等的浮点参数保持稳定
+        let p = Path::new("C:/theme/aurora/bg.png");
+        assert_eq!(
+            bg_cache_key(p, 12.001, 0.8001, 1.1999, Some("#1e1b4b33")),
+            bg_cache_key(p, 12.004, 0.7996, 1.2004, Some("#1e1b4b33"))
+        );
+        assert_ne!(
+            bg_cache_key(p, 12.0, 0.8, 1.2, None),
+            bg_cache_key(p, 12.0, 0.8, 1.2, Some("#1e1b4b33"))
+        );
     }
 }

@@ -10,7 +10,8 @@ use iced::widget::canvas::{
 };
 use iced::widget::text::Wrapping;
 use iced::widget::{
-    button, column, container, image as iced_image, row, slider, stack, text_input, tooltip, Space,
+    button, column, container, image as iced_image, mouse_area, row, scrollable, slider, stack,
+    text_input, tooltip, Space,
 };
 use iced::{
     Alignment, Background, Border, Color, ContentFit, Element, Font, Length, Padding, Point,
@@ -27,7 +28,8 @@ use crate::services::plugins::{
 use crate::services::updater::{ReleaseInfo, CURRENT_VERSION};
 use crate::ui::icons::{icon_svg, IconKind};
 use crate::ui::theme::{
-    font_regular, font_semibold, hex_to_color, scale_alpha, ui_text as text, with_alpha, UiPalette,
+    auto_hide_scrollable_style, font_regular, font_semibold, hex_to_color, scale_alpha,
+    ui_text as text, with_alpha, UiPalette,
 };
 use crate::ui::widgets::{
     app_tooltip, auto_hide_scroll, gradient_text, inline_confirm, nav_item_button, pointer_blocker,
@@ -3109,16 +3111,6 @@ fn view_theme_gallery<'a, M: Clone + 'a>(
                 .color(if selected { accent } else { p.text_primary }),]
             .spacing(4)
             .width(Length::Fill);
-            if let Some(ref desc) = th.description {
-                let d = desc.resolve(lang);
-                if !d.trim().is_empty() {
-                    meta = meta.push(
-                        text(d.to_string())
-                            .size(crate::ui::theme::fs(10.0))
-                            .color(p.text_tertiary),
-                    );
-                }
-            }
             if !th.preview.swatches.is_empty() {
                 let mut dots = row![].spacing(5).align_y(Alignment::Center);
                 for hex in th.preview.swatches.iter().take(4) {
@@ -3138,7 +3130,8 @@ fn view_theme_gallery<'a, M: Clone + 'a>(
                 meta = meta.push(dots);
             }
 
-            let card_select: Element<'a, M> = button(
+            // 卡片上半部分负责选择主题；描述区独立放置以支持鼠标滚轮滚动
+            let card_select: Element<'a, M> = mouse_area(
                 column![
                     container(preview_overlay)
                         .width(Length::Fill)
@@ -3148,27 +3141,45 @@ fn view_theme_gallery<'a, M: Clone + 'a>(
                 .spacing(0)
                 .width(Length::Fill),
             )
-            .padding(0)
-            .style(move |_theme: &Theme, status: button::Status| {
-                let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
-                button::Style {
-                    background: Some(Background::Color(if h {
-                        p.bg_elevated
-                    } else {
-                        p.bg_secondary
-                    })),
-                    text_color: p.text_primary,
-                    border: Border::default(),
-                    shadow: Shadow::default(),
-                }
-            })
+            .interaction(mouse::Interaction::Pointer)
             .on_press((cb.on_select_plugin_theme)(
                 plugin_id.to_string(),
                 th.id.clone(),
             ))
             .into();
 
-            let mut card_col = column![card_select].width(Length::Fill);
+            // 描述固定高度，超出部分由鼠标滚轮滚动，保证同排卡片等高
+            const DESC_MAX_H: f32 = 42.0;
+            let desc_text = th
+                .description
+                .as_ref()
+                .map(|d| d.resolve(lang))
+                .filter(|d| !d.trim().is_empty())
+                .map(|d| d.to_string())
+                .unwrap_or_default();
+            let description_block: Element<'a, M> = container(
+                scrollable(
+                    text(desc_text)
+                        .size(crate::ui::theme::fs(10.0))
+                        .color(p.text_tertiary)
+                        .width(Length::Fill),
+                )
+                .direction(scrollable::Direction::Vertical(
+                    scrollable::Scrollbar::new()
+                        .width(3.0)
+                        .scroller_width(3.0)
+                        .margin(2.0),
+                ))
+                .style(auto_hide_scrollable_style(p, true))
+                .width(Length::Fill)
+                .height(Length::Fill),
+            )
+            .width(Length::Fill)
+            .height(DESC_MAX_H)
+            .padding([0, 10])
+            .into();
+
+            let mut card_col = column![card_select, description_block].width(Length::Fill);
             if let Some(accent_key) = theme_accent_setting(pack, th) {
                 let user_val = props
                     .plugins_state
@@ -3724,6 +3735,10 @@ fn view_plugins<'a, M: Clone + 'a>(
                     resolve_plugin_config(pack, props.plugins_state.configs.get(&pack.id));
                 let mut form_col = column![].spacing(8).width(Length::Fill);
                 for field in &pack.manifest.settings {
+                    // color 类强调色统一在主题画廊卡片中调整，插件页不再重复展示
+                    if field.field_type == "color" {
+                        continue;
+                    }
                     let current_val = resolved.get(&field.key).cloned().unwrap_or_default();
                     let pid_f = pack.id.clone();
                     let key_f = field.key.clone();
@@ -3897,111 +3912,6 @@ fn view_plugins<'a, M: Clone + 'a>(
                                 ]
                                 .spacing(8)
                                 .align_y(Alignment::Center),
-                            ]
-                            .spacing(4)
-                            .width(Length::Fill)
-                            .into()
-                        }
-                        "color" => {
-                            let swatch = parse_hex_rgba(&current_val)
-                                .map(|(r, g, b, a)| Color::from_rgba8(r, g, b, a))
-                                .unwrap_or(p.accent);
-                            let preview = container(Space::new(18.0, 18.0))
-                                .width(18.0)
-                                .height(18.0)
-                                .style(move |_theme: &Theme| container::Style {
-                                    background: Some(Background::Color(swatch)),
-                                    border: Border {
-                                        color: p.border_strong,
-                                        width: 1.0,
-                                        radius: 4.0.into(),
-                                    },
-                                    ..Default::default()
-                                });
-                            let input = text_input("#rrggbb", &current_val)
-                                .on_input(move |v| on_cfg(pid_f.clone(), key_f.clone(), v))
-                                .font(crate::ui::theme::font_regular())
-                                .size(crate::ui::theme::fs(11.0))
-                                .padding([5, 8])
-                                .width(Length::Fill)
-                                .style(move |_theme: &Theme, status: text_input::Status| {
-                                    let focused = matches!(status, text_input::Status::Focused);
-                                    text_input::Style {
-                                        background: Background::Color(p.bg_primary),
-                                        border: Border {
-                                            color: if focused { p.accent } else { p.border },
-                                            width: 1.0,
-                                            radius: 5.0.into(),
-                                        },
-                                        icon: p.text_tertiary,
-                                        placeholder: p.text_tertiary,
-                                        value: p.text_primary,
-                                        selection: p.accent_soft,
-                                    }
-                                });
-                            let color_pick_pid = pack.id.clone();
-                            let color_pick_key = field.key.clone();
-                            let swatch_btn = button(preview)
-                                .padding(0)
-                                .style(move |_theme: &Theme, _status: button::Status| button::Style {
-                                    background: None,
-                                    text_color: p.text_primary,
-                                    border: Border::default(),
-                                    shadow: Shadow::default(),
-                                })
-                                .on_press((cb.on_pick_plugin_accent)(
-                                    color_pick_pid,
-                                    color_pick_key,
-                                ));
-                            let mut color_row = row![swatch_btn, input]
-                                .spacing(8)
-                                .align_y(Alignment::Center);
-                            if props
-                                .plugins_state
-                                .configs
-                                .get(&pack.id)
-                                .is_some_and(|m| m.contains_key(&field.key))
-                            {
-                                let reset_pid = pack.id.clone();
-                                let reset_key = field.key.clone();
-                                color_row = color_row.push(
-                                    button(
-                                        text(t.reset_color)
-                                            .size(crate::ui::theme::fs(10.0))
-                                            .color(p.text_secondary),
-                                    )
-                                    .padding([4, 7])
-                                    .style(move |_theme: &Theme, status: button::Status| {
-                                        let hovered = matches!(
-                                            status,
-                                            button::Status::Hovered | button::Status::Pressed
-                                        );
-                                        button::Style {
-                                            background: if hovered {
-                                                Some(Background::Color(p.hover))
-                                            } else {
-                                                None
-                                            },
-                                            text_color: if hovered {
-                                                p.accent
-                                            } else {
-                                                p.text_secondary
-                                            },
-                                            border: Border {
-                                                radius: 5.0.into(),
-                                                ..Default::default()
-                                            },
-                                            shadow: Shadow::default(),
-                                        }
-                                    })
-                                    .on_press((cb.on_reset_plugin_accent)(reset_pid, reset_key)),
-                                );
-                            }
-                            column![
-                                text(field_label)
-                                    .size(crate::ui::theme::fs(11.0))
-                                    .color(p.text_secondary),
-                                color_row,
                             ]
                             .spacing(4)
                             .width(Length::Fill)

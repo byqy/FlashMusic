@@ -236,6 +236,8 @@ pub struct SettingsViewCallbacks<M> {
     pub on_close_theme_gallery: M,
     pub on_theme_gallery_filter_changed: fn(ThemeGalleryFilter) -> M,
     pub on_select_plugin_theme: fn(String, String) -> M,
+    pub on_pick_plugin_accent: fn(String, String) -> M,
+    pub on_reset_plugin_accent: fn(String, String) -> M,
     pub on_reset_plugin_theme: M,
     pub on_open_plugins_dir: M,
     pub on_refresh_plugins: M,
@@ -2789,6 +2791,59 @@ impl<M> canvas::Program<M> for ThemeSkeletonCanvas {
     }
 }
 
+/// 递归收集主题 JSON 中的 `${var.*}` 变量引用
+fn collect_theme_var_refs<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+    match value {
+        serde_json::Value::String(s) => {
+            let mut cursor = 0usize;
+            while let Some(rel) = s[cursor..].find("${var.") {
+                let start = cursor + rel;
+                let Some(end_rel) = s[start..].find('}') else {
+                    break;
+                };
+                let end = start + end_rel + 1;
+                out.push(s[start + 6..end - 1].trim());
+                cursor = end;
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_theme_var_refs(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for val in map.values() {
+                collect_theme_var_refs(val, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 找出某套主题实际引用的插件 color 设置键（优先 accent 字段），用于在主题卡片上直接调强调色
+fn theme_accent_setting<'a>(
+    pack: &'a PluginPack,
+    th: &'a ResolvedPluginTheme,
+) -> Option<&'a str> {
+    let color_keys: Vec<&'a str> = pack
+        .manifest
+        .settings
+        .iter()
+        .filter(|f| f.field_type == "color")
+        .map(|f| f.key.as_str())
+        .collect();
+    if let Some(acc) = th.raw.get("accent").and_then(|v| v.as_str()) {
+        for key in &color_keys {
+            if acc.trim() == format!("${{var.{key}}}") {
+                return Some(key);
+            }
+        }
+    }
+    let mut refs = Vec::new();
+    collect_theme_var_refs(&th.raw, &mut refs);
+    refs.into_iter().find(|k| color_keys.contains(k))
+}
+
 /// 独立主题选择页（16:10 响应式卡片画廊、深浅筛选、实时热生效）
 fn view_theme_gallery<'a, M: Clone + 'a>(
     props: &SettingsViewProps<'a>,
@@ -3083,7 +3138,7 @@ fn view_theme_gallery<'a, M: Clone + 'a>(
                 meta = meta.push(dots);
             }
 
-            let card = button(
+            let card_select: Element<'a, M> = button(
                 column![
                     container(preview_overlay)
                         .width(Length::Fill)
@@ -3091,7 +3146,7 @@ fn view_theme_gallery<'a, M: Clone + 'a>(
                     container(meta).width(Length::Fill).padding([8, 10]),
                 ]
                 .spacing(0)
-                .width(card_w),
+                .width(Length::Fill),
             )
             .padding(0)
             .style(move |_theme: &Theme, status: button::Status| {
@@ -3103,18 +3158,115 @@ fn view_theme_gallery<'a, M: Clone + 'a>(
                         p.bg_secondary
                     })),
                     text_color: p.text_primary,
-                    border: Border {
-                        color: if selected { accent } else { p.border },
-                        width: if selected { 2.0 } else { 1.0 },
-                        radius: 8.0.into(),
-                    },
+                    border: Border::default(),
                     shadow: Shadow::default(),
                 }
             })
             .on_press((cb.on_select_plugin_theme)(
                 plugin_id.to_string(),
                 th.id.clone(),
-            ));
+            ))
+            .into();
+
+            let mut card_col = column![card_select].width(Length::Fill);
+            if let Some(accent_key) = theme_accent_setting(pack, th) {
+                let user_val = props
+                    .plugins_state
+                    .configs
+                    .get(plugin_id)
+                    .and_then(|m| m.get(accent_key))
+                    .filter(|s| crate::services::plugins::parse_hex_rgba(s).is_some())
+                    .cloned();
+                let default_val = pack
+                    .manifest
+                    .settings
+                    .iter()
+                    .find(|f| f.key == accent_key)
+                    .map(|f| f.default.clone())
+                    .unwrap_or_else(|| "#8b5cf6".to_string());
+                let current_hex = user_val.clone().unwrap_or(default_val);
+                let dot_color = hex_to_color(&current_hex);
+                let is_custom = user_val.is_some();
+                let pick_pid = plugin_id.to_string();
+                let pick_key = accent_key.to_string();
+                let reset_pid = plugin_id.to_string();
+                let reset_key = accent_key.to_string();
+                let accent_row = row![
+                    text(t.accent_color)
+                        .size(crate::ui::theme::fs(10.0))
+                        .color(p.text_secondary),
+                    button(
+                        container(Space::new(14.0, 14.0))
+                            .width(14.0)
+                            .height(14.0)
+                            .style(move |_theme: &Theme| container::Style {
+                                background: Some(Background::Color(dot_color)),
+                                border: Border {
+                                    color: p.border_strong,
+                                    width: 1.0,
+                                    radius: 7.0.into(),
+                                },
+                                ..Default::default()
+                            })
+                    )
+                    .padding(0)
+                    .style(move |_theme: &Theme, _status: button::Status| button::Style {
+                        background: None,
+                        text_color: p.text_primary,
+                        border: Border::default(),
+                        shadow: Shadow::default(),
+                    })
+                    .on_press((cb.on_pick_plugin_accent)(pick_pid, pick_key)),
+                    Space::with_width(Length::Fill),
+                    button(
+                        text(t.reset_color)
+                            .size(crate::ui::theme::fs(10.0))
+                            .color(if is_custom { p.accent } else { p.text_tertiary }),
+                    )
+                    .padding([2, 6])
+                    .style(move |_theme: &Theme, status: button::Status| {
+                        let hovered =
+                            matches!(status, button::Status::Hovered | button::Status::Pressed);
+                        button::Style {
+                            background: if hovered {
+                                Some(Background::Color(p.hover))
+                            } else {
+                                None
+                            },
+                            text_color: if hovered { p.accent } else { p.text_tertiary },
+                            border: Border {
+                                radius: 4.0.into(),
+                                ..Default::default()
+                            },
+                            shadow: Shadow::default(),
+                        }
+                    })
+                    .on_press((cb.on_reset_plugin_accent)(reset_pid, reset_key)),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .width(Length::Fill);
+                card_col = card_col.push(
+                    container(accent_row)
+                        .width(Length::Fill)
+                        .padding([6, 10])
+                        .style(move |_theme: &Theme| container::Style {
+                            background: Some(Background::Color(p.bg_primary)),
+                            ..Default::default()
+                        }),
+                );
+            }
+            let card = container(card_col)
+                .width(card_w)
+                .style(move |_theme: &Theme| container::Style {
+                    background: Some(Background::Color(p.bg_secondary)),
+                    border: Border {
+                        color: if selected { accent } else { p.border },
+                        width: if selected { 2.0 } else { 1.0 },
+                        radius: 8.0.into(),
+                    },
+                    ..Default::default()
+                });
             grid_row = grid_row.push(card);
         }
         col = col.push(grid_row);
@@ -3787,11 +3939,69 @@ fn view_plugins<'a, M: Clone + 'a>(
                                         selection: p.accent_soft,
                                     }
                                 });
+                            let color_pick_pid = pack.id.clone();
+                            let color_pick_key = field.key.clone();
+                            let swatch_btn = button(preview)
+                                .padding(0)
+                                .style(move |_theme: &Theme, _status: button::Status| button::Style {
+                                    background: None,
+                                    text_color: p.text_primary,
+                                    border: Border::default(),
+                                    shadow: Shadow::default(),
+                                })
+                                .on_press((cb.on_pick_plugin_accent)(
+                                    color_pick_pid,
+                                    color_pick_key,
+                                ));
+                            let mut color_row = row![swatch_btn, input]
+                                .spacing(8)
+                                .align_y(Alignment::Center);
+                            if props
+                                .plugins_state
+                                .configs
+                                .get(&pack.id)
+                                .is_some_and(|m| m.contains_key(&field.key))
+                            {
+                                let reset_pid = pack.id.clone();
+                                let reset_key = field.key.clone();
+                                color_row = color_row.push(
+                                    button(
+                                        text(t.reset_color)
+                                            .size(crate::ui::theme::fs(10.0))
+                                            .color(p.text_secondary),
+                                    )
+                                    .padding([4, 7])
+                                    .style(move |_theme: &Theme, status: button::Status| {
+                                        let hovered = matches!(
+                                            status,
+                                            button::Status::Hovered | button::Status::Pressed
+                                        );
+                                        button::Style {
+                                            background: if hovered {
+                                                Some(Background::Color(p.hover))
+                                            } else {
+                                                None
+                                            },
+                                            text_color: if hovered {
+                                                p.accent
+                                            } else {
+                                                p.text_secondary
+                                            },
+                                            border: Border {
+                                                radius: 5.0.into(),
+                                                ..Default::default()
+                                            },
+                                            shadow: Shadow::default(),
+                                        }
+                                    })
+                                    .on_press((cb.on_reset_plugin_accent)(reset_pid, reset_key)),
+                                );
+                            }
                             column![
                                 text(field_label)
                                     .size(crate::ui::theme::fs(11.0))
                                     .color(p.text_secondary),
-                                row![preview, input].spacing(8).align_y(Alignment::Center),
+                                color_row,
                             ]
                             .spacing(4)
                             .width(Length::Fill)
@@ -4336,4 +4546,35 @@ fn view_shortcuts<'a, M: Clone + 'a>(
         .spacing(14)
         .width(Length::Fill)
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::plugins::{resolve_themes_for_pack, PluginManifest};
+    use std::path::PathBuf;
+
+    #[test]
+    fn theme_accent_setting_resolves_color_var_for_all_theme_kinds() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("docs/examples/plugin-aurora-theme");
+        let raw = std::fs::read_to_string(dir.join("plugin.json")).unwrap();
+        let manifest: PluginManifest = serde_json::from_str(&raw).unwrap();
+        let resolved_themes = resolve_themes_for_pack(&manifest, &dir);
+        let pack = PluginPack {
+            id: manifest.id.clone(),
+            dir: dir.clone(),
+            manifest,
+            resolved_themes,
+        };
+        assert_eq!(pack.resolved_themes.len(), 4);
+        let by_id = |id: &str| pack.resolved_themes.iter().find(|t| t.id == id).unwrap();
+        // 引用 ${var.accent} 的主题应关联到 color 设置键
+        assert_eq!(
+            theme_accent_setting(&pack, by_id("aurora-night")),
+            Some("accent")
+        );
+        // 硬编码色值、未引用变量的主题不应误显示强调色控件
+        assert_eq!(theme_accent_setting(&pack, by_id("darkroom-gold")), None);
+    }
 }

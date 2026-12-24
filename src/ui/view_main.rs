@@ -869,6 +869,8 @@ impl App {
                 on_close_theme_gallery: Message::SettingsCloseThemeGallery,
                 on_theme_gallery_filter_changed: Message::SettingsThemeGalleryFilterChanged,
                 on_select_plugin_theme: Message::SettingsSelectPluginTheme,
+                on_pick_plugin_accent: Message::SettingsPickPluginAccent,
+                on_reset_plugin_accent: Message::SettingsResetPluginAccent,
                 on_reset_plugin_theme: Message::SettingsResetPluginTheme,
                 on_install_preset_plugin: Message::SettingsInstallPresetPlugin,
                 on_check_preset_plugin_update: Message::SettingsCheckPresetPluginUpdate,

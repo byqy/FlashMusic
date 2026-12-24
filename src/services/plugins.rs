@@ -1341,6 +1341,9 @@ impl PluginPack {
     }
 
     /// 带插件可调变量 `${var.*}` 插值的主题解析
+    ///
+    /// 始终以 manifest 中声明的 setting 默认值兜底，调用方传入的已保存配置优先；
+    /// 这样即便某处调用漏传 vars，新装主题也不会因变量为空而丢失强调色等外观。
     pub fn resolve_theme_patch_with_vars(
         &self,
         theme_id: &str,
@@ -1350,12 +1353,16 @@ impl PluginPack {
         if !self.has_permission(Permission::Appearance) {
             return None;
         }
+        let mut merged = resolve_plugin_config(self, None);
+        for (k, v) in vars {
+            merged.insert(k.clone(), v.clone());
+        }
         if let Some(theme) = self.find_theme(theme_id) {
-            return theme.resolve_patch_with_vars(system_dark, vars);
+            return theme.resolve_patch_with_vars(system_dark, &merged);
         }
         if theme_id == "default" {
             let raw = serde_json::to_value(self.manifest.appearance.clone()?).ok()?;
-            let interpolated = interpolate_appearance_json(&raw, vars);
+            let interpolated = interpolate_appearance_json(&raw, &merged);
             return serde_json::from_value(interpolated)
                 .ok()
                 .or_else(|| serde_json::from_value(raw).ok());
@@ -3770,6 +3777,27 @@ mod tests {
             panic!("首个背景层应为 Mesh");
         };
         assert_eq!(blobs[0].color, "#6ee7a080");
+
+        // 即便调用方漏传 vars，解析入口自身也必须回退设置默认值，避免主题色被清空
+        let patch3 = pack
+            .resolve_theme_patch_with_vars("gold", true, &HashMap::new())
+            .unwrap();
+        assert_eq!(patch3.accent.as_deref(), Some("#e8c268"));
+        assert_eq!(patch3.colors.accent_soft.as_deref(), Some("#e8c2681a"));
+        let AppearanceBackground::Mesh { blobs, .. } = &patch3.effective_background_layers()[0]
+        else {
+            panic!("首个背景层应为 Mesh");
+        };
+        assert_eq!(blobs[0].color, "#6ee7a032");
+
+        // 用户显式覆盖 accent 时优先于默认值
+        let mut user_accent = HashMap::new();
+        user_accent.insert("accent".to_string(), "#6ee7a0".to_string());
+        let patch4 = pack
+            .resolve_theme_patch_with_vars("gold", true, &user_accent)
+            .unwrap();
+        assert_eq!(patch4.accent.as_deref(), Some("#6ee7a0"));
+        assert_eq!(patch4.colors.accent_soft.as_deref(), Some("#6ee7a01a"));
         let _ = fs::remove_dir_all(&root);
     }
 }

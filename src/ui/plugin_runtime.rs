@@ -581,6 +581,21 @@ impl App {
         )
     }
 
+    /// 当前实际生效的强调色十六进制值；主题声明 `accent_policy: prefer_theme` 时优先取主题色，
+    /// 供设置页主题色选中态、取色器初值与任务栏缩略图按钮共用，避免残留宿主的旧主题色。
+    pub(super) fn effective_accent_hex(&self) -> String {
+        if let Some(patch) = self.active_appearance().map(|l| &l.patch) {
+            if patch.accent_policy.as_deref() == Some("prefer_theme") {
+                if let Some(hex) = patch.accent.as_deref() {
+                    if crate::services::plugins::parse_hex_rgba(hex).is_some() {
+                        return hex.to_string();
+                    }
+                }
+            }
+        }
+        self.state.accent_color.clone()
+    }
+
     /// 刷新 4 个匿名挂载点的缓存列表（仅在启动、启停、刷新插件时调用，渲染零分配）
     pub(super) fn refresh_mounted_slots(&mut self) {
         self.cached_titlebar_slots = self.mounted_slots(SlotMount::TitlebarAction);

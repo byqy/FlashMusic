@@ -137,7 +137,7 @@ pub struct SettingsViewProps<'a> {
     pub font_search: &'a str,
     pub filtered_font_indices: &'a [usize],
     pub default_font_matches: bool,
-    pub accent_color: &'a str,
+    pub accent_color: String,
     pub color_picker_open: bool,
     pub color_picker_hsv: (f32, f32, f32),
     pub color_picker_hex: &'a str,
@@ -1667,13 +1667,13 @@ fn view_general<'a, M: Clone + 'a>(
         t.accent_amber,
         t.accent_rose,
     ];
-    let mut is_preset_match = false;
+    let selected_preset_idx = ACCENT_PRESETS
+        .iter()
+        .position(|(_, hex)| props.accent_color.eq_ignore_ascii_case(hex))
+        .or_else(|| (props.accent_color == "default").then_some(0));
+    let is_custom = selected_preset_idx.is_none() && props.accent_color != "default";
     for (idx, (_, hex)) in ACCENT_PRESETS.iter().enumerate() {
-        let selected = props.accent_color.eq_ignore_ascii_case(hex)
-            || (idx == 0 && props.accent_color == "default");
-        if selected {
-            is_preset_match = true;
-        }
+        let selected = selected_preset_idx == Some(idx);
         let dot_color = hex_to_color(hex);
         let dot_inner: Element<'a, M> = if selected {
             icon_svg(IconKind::Check, 13.0, Color::WHITE).into()
@@ -1727,7 +1727,6 @@ fn view_general<'a, M: Clone + 'a>(
         ));
     }
 
-    let is_custom = !is_preset_match && props.accent_color != "default";
     let custom_ring = app_tooltip(
         p,
         button(

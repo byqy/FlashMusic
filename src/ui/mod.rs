@@ -1150,6 +1150,7 @@ impl App {
 
     /// 同步托盘菜单文案/勾选态、任务栏缩略图三键与桌面歌词快照
     pub fn sync_tray_and_taskbar(&mut self, rebuild_icons: bool) {
+        let effective_accent = self.effective_accent_hex();
         if let Some(ref tr) = self.tray {
             tr.sync_menu(
                 self.texts,
@@ -1161,7 +1162,7 @@ impl App {
         if let Some(ref mut tb) = self.taskbar {
             tb.update(
                 self.state.is_playing,
-                &self.state.accent_color,
+                &effective_accent,
                 self.taskbar_is_dark,
                 rebuild_icons,
                 self.texts.previous,
@@ -2028,7 +2029,7 @@ impl App {
                     self.taskbar = TaskbarToolbar::attach(
                         h,
                         self.state.is_playing,
-                        &self.state.accent_color,
+                        &self.effective_accent_hex(),
                         self.taskbar_is_dark,
                         self.texts.previous,
                         self.texts.play,
@@ -3449,7 +3450,7 @@ impl App {
                 let init_hex = if self.state.accent_color == "default" {
                     "#8b5cf6".to_string()
                 } else {
-                    self.state.accent_color.clone()
+                    self.effective_accent_hex()
                 };
                 self.color_picker_hsv = settings_view::hex_to_hsv(&init_hex);
                 self.color_picker_hex = init_hex;

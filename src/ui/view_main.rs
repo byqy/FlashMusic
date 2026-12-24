@@ -760,6 +760,7 @@ impl App {
             .as_ref()
             .filter(|(_, deadline)| Instant::now() < *deadline)
             .map(|(id, _)| id.as_str());
+        let effective_accent = self.effective_accent_hex();
         settings_view::view(
             settings_view::SettingsViewProps {
                 palette: self.palette,
@@ -773,7 +774,7 @@ impl App {
                 font_search: &self.font_search,
                 filtered_font_indices: &self.cached_filtered_fonts,
                 default_font_matches: self.cached_default_font_matches,
-                accent_color: &self.state.accent_color,
+                accent_color: effective_accent,
                 color_picker_open: self.color_picker_open,
                 color_picker_hsv: self.color_picker_hsv,
                 color_picker_hex: &self.color_picker_hex,

@@ -339,11 +339,11 @@ pub(super) fn bg_cache_key(
     )
 }
 
-/// 按当前窗口尺寸推导离屏背景纹理分辨率：尽量接近 1:1，避免 tiny-skia 每帧大倍率放大整窗图像
+/// 按当前窗口尺寸推导离屏背景纹理分辨率（长边封顶 640）：低频光斑无需高分辨率，兼顾生成开销与清晰度
 fn bg_texture_size(window: iced::Size) -> (u32, u32) {
     let w = window.width.max(320.0);
     let h = window.height.max(180.0);
-    let scale = (960.0 / w.max(h)).clamp(0.35, 1.0);
+    let scale = (640.0 / w.max(h)).clamp(0.35, 1.0);
     ((w * scale).round() as u32, (h * scale).round() as u32)
 }
 
@@ -2441,9 +2441,9 @@ mod tests {
 
     #[test]
     fn bg_texture_size_scales_with_window_and_caps_long_edge() {
-        assert_eq!(bg_texture_size(iced::Size::new(800.0, 600.0)), (800, 600));
-        assert_eq!(bg_texture_size(iced::Size::new(1280.0, 800.0)), (960, 600));
-        assert_eq!(bg_texture_size(iced::Size::new(1920.0, 1080.0)), (960, 540));
+        assert_eq!(bg_texture_size(iced::Size::new(800.0, 600.0)), (640, 480));
+        assert_eq!(bg_texture_size(iced::Size::new(1280.0, 800.0)), (640, 400));
+        assert_eq!(bg_texture_size(iced::Size::new(1920.0, 1080.0)), (672, 378));
         assert_eq!(bg_texture_size(iced::Size::new(100.0, 100.0)), (320, 180));
     }
 

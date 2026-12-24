@@ -11,3 +11,6 @@
 Thumbs.db
 .vscode/
 .idea/
+
+# 本地 AI 会话记忆与协作数据（非项目源码）
+.workbuddy/

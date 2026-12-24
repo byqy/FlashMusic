@@ -614,13 +614,7 @@ impl App {
                 return None;
             }
             let pack = self.plugin_packs.iter().find(|p| p.id == aref.plugin_id)?;
-            let vars = self
-                .state
-                .plugins
-                .configs
-                .get(&aref.plugin_id)
-                .cloned()
-                .unwrap_or_default();
+            let vars = resolve_plugin_config(pack, self.state.plugins.configs.get(&aref.plugin_id));
             let patch =
                 pack.resolve_theme_patch_with_vars(&aref.theme_id, self.system_dark, &vars)?;
             Some(AppearanceLayer {

@@ -3705,4 +3705,71 @@ mod tests {
         };
         assert_eq!(blobs[0].color, "#22d3eeaa");
     }
+
+    #[test]
+    fn theme_vars_must_merge_setting_defaults_before_interpolation() {
+        let root = unique_temp_dir("fm-plugin-default-vars");
+        let dir = root.join("vars-theme");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("plugin.json"),
+            r##"{
+                "api_version": 1,
+                "id": "vars-theme",
+                "name": "默认变量主题",
+                "version": "1.0.0",
+                "author": "test",
+                "permissions": ["appearance"],
+                "settings": [
+                    { "key": "accent", "label": "强调色", "type": "color", "default": "#e8c268" },
+                    { "key": "glow", "label": "光斑", "type": "range", "min": 0, "max": 120, "step": 8, "default": "32" }
+                ],
+                "themes": [{
+                    "id": "gold",
+                    "name": "金",
+                    "appearance": {
+                        "base": "dark",
+                        "accent": "${var.accent}",
+                        "colors": { "accent_soft": "${var.accent}1a" },
+                        "background": {
+                            "type": "mesh",
+                            "base_color": "#0f0e0e",
+                            "blobs": [{ "x": 0.2, "y": 0.3, "radius": 0.7, "color": "#6ee7a0${var.glow}" }]
+                        }
+                    }
+                }]
+            }"##,
+        )
+        .unwrap();
+        let packs = scan_plugins_in(&root);
+        let pack = packs.iter().find(|p| p.id == "vars-theme").unwrap();
+
+        // 新安装插件尚未写入用户配置时，必须使用设置默认值完成插值
+        let vars = resolve_plugin_config(pack, None);
+        let patch = pack
+            .resolve_theme_patch_with_vars("gold", true, &vars)
+            .unwrap();
+        assert_eq!(patch.accent.as_deref(), Some("#e8c268"));
+        assert_eq!(patch.colors.accent_soft.as_deref(), Some("#e8c2681a"));
+        let AppearanceBackground::Mesh { blobs, .. } = &patch.effective_background_layers()[0]
+        else {
+            panic!("首个背景层应为 Mesh");
+        };
+        assert_eq!(blobs[0].color, "#6ee7a032");
+
+        // 用户覆盖仅影响对应键，其他键仍取默认值
+        let mut custom = HashMap::new();
+        custom.insert("glow".to_string(), "80".to_string());
+        let merged = resolve_plugin_config(pack, Some(&custom));
+        let patch2 = pack
+            .resolve_theme_patch_with_vars("gold", true, &merged)
+            .unwrap();
+        assert_eq!(patch2.accent.as_deref(), Some("#e8c268"));
+        let AppearanceBackground::Mesh { blobs, .. } = &patch2.effective_background_layers()[0]
+        else {
+            panic!("首个背景层应为 Mesh");
+        };
+        assert_eq!(blobs[0].color, "#6ee7a080");
+        let _ = fs::remove_dir_all(&root);
+    }
 }

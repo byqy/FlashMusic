@@ -741,12 +741,10 @@ impl App {
                 return None;
             }
             let pack = plugin_packs.iter().find(|p| p.id == aref.plugin_id)?;
-            let vars = state
-                .plugins
-                .configs
-                .get(&aref.plugin_id)
-                .cloned()
-                .unwrap_or_default();
+            let vars = crate::services::plugins::resolve_plugin_config(
+                pack,
+                state.plugins.configs.get(&aref.plugin_id),
+            );
             let patch = pack.resolve_theme_patch_with_vars(&aref.theme_id, system_dark, &vars)?;
             Some(AppearanceLayer {
                 plugin_id: pack.id.clone(),

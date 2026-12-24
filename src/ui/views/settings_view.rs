@@ -3179,7 +3179,9 @@ fn view_theme_gallery<'a, M: Clone + 'a>(
             .padding([0, 10])
             .into();
 
-            let mut card_col = column![card_select, description_block].width(Length::Fill);
+            let mut card_col = column![card_select, description_block]
+                .width(Length::Fill)
+                .padding(1);
             if let Some(accent_key) = theme_accent_setting(pack, th) {
                 let user_val = props
                     .plugins_state
@@ -3267,17 +3269,27 @@ fn view_theme_gallery<'a, M: Clone + 'a>(
                         }),
                 );
             }
-            let card = container(card_col)
-                .width(card_w)
-                .style(move |_theme: &Theme| container::Style {
-                    background: Some(Background::Color(p.bg_secondary)),
-                    border: Border {
-                        color: if selected { accent } else { p.border },
-                        width: if selected { 2.0 } else { 1.0 },
-                        radius: 8.0.into(),
-                    },
-                    ..Default::default()
-                });
+            // 边框以最上层叠加绘制，避免预览图覆盖卡片描边
+            let card = container(stack![
+                card_col,
+                container(Space::new(0.0, 0.0))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(move |_theme: &Theme| container::Style {
+                        background: None,
+                        border: Border {
+                            color: if selected { accent } else { p.border },
+                            width: if selected { 2.0 } else { 1.0 },
+                            radius: 8.0.into(),
+                        },
+                        ..Default::default()
+                    }),
+            ])
+            .width(card_w)
+            .style(move |_theme: &Theme| container::Style {
+                background: Some(Background::Color(p.bg_secondary)),
+                ..Default::default()
+            });
             grid_row = grid_row.push(card);
         }
         col = col.push(grid_row);

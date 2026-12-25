@@ -3,7 +3,7 @@
 use iced::widget::{container, scrollable};
 use iced::{Background, Border, Color, Shadow, Theme};
 
-use crate::services::plugins::{parse_hex_rgba, AppearanceBackground, AppearancePatch};
+use crate::services::plugins::{parse_hex_rgba, AppearancePatch};
 use crate::utils::accent::{derive_accent_palette, Rgb, Rgba};
 
 /// 阴影强度档位
@@ -386,32 +386,16 @@ impl UiPalette {
                 palette.bg_lyrics = palette.bg_primary;
             }
 
-            // 按 surface 六区域透明度与底层富背景预混合为不透明色：
-            // tiny-skia 对不透明色块走 memset 快路径，避免大面板每帧逐像素 SourceOver 混合。
+            // 按 surface 六区域透明度柔化面板底色以透出底层富背景
             let (panel_op, sidebar_op, lyrics_op, ctrl_op, title_op, elevated_op) =
                 p.effective_all_opacities();
-            let fallback_bg = palette.bg_primary;
-            let rich_bg = p.effective_background_layers().first();
-            let blend_surface = |c: Color, op: f32, (x, y): (f32, f32)| -> Color {
-                if op >= 0.999 {
-                    return c;
-                }
-                match rich_bg {
-                    // 图片壁纸保留半透明面板以透出底层图像；纯色/渐变/Mesh 按区域预合成为不透明色
-                    Some(AppearanceBackground::Image { .. }) | None => scale_alpha(c, op),
-                    Some(bg) => {
-                        let under = sample_rich_background(bg, x, y, fallback_bg);
-                        blend_opaque(under, c, op)
-                    }
-                }
-            };
-            palette.bg_primary = blend_surface(palette.bg_primary, panel_op, (0.50, 0.50));
-            palette.bg_secondary = blend_surface(palette.bg_secondary, panel_op, (0.50, 0.50));
-            palette.bg_sidebar = blend_surface(palette.bg_sidebar, sidebar_op, (0.08, 0.50));
-            palette.bg_lyrics = blend_surface(palette.bg_lyrics, lyrics_op, (0.68, 0.42));
-            palette.bg_controls = blend_surface(palette.bg_controls, ctrl_op, (0.50, 0.92));
-            palette.bg_titlebar = blend_surface(palette.bg_titlebar, title_op, (0.50, 0.04));
-            palette.bg_elevated = blend_surface(palette.bg_elevated, elevated_op, (0.50, 0.50));
+            palette.bg_primary = scale_alpha(palette.bg_primary, panel_op);
+            palette.bg_secondary = scale_alpha(palette.bg_secondary, panel_op);
+            palette.bg_sidebar = scale_alpha(palette.bg_sidebar, sidebar_op);
+            palette.bg_lyrics = scale_alpha(palette.bg_lyrics, lyrics_op);
+            palette.bg_controls = scale_alpha(palette.bg_controls, ctrl_op);
+            palette.bg_titlebar = scale_alpha(palette.bg_titlebar, title_op);
+            palette.bg_elevated = scale_alpha(palette.bg_elevated, elevated_op);
             apply_opt(&mut palette.modal_scrim, &p.surface.modal_scrim);
             let color_of = |hex: &Option<String>| -> Option<Color> {
                 hex.as_deref()
@@ -436,15 +420,6 @@ impl UiPalette {
         palette.text_primary =
             ensure_readable_contrast(palette.bg_primary, palette.text_primary, is_dark);
         palette
-    }
-
-    /// 判断五个铺满窗口的主面板底色是否均已不透明（此时底层 bg_layer 被 100% 遮挡，可直接跳过绘制）
-    pub fn is_background_fully_occluded(&self) -> bool {
-        self.bg_primary.a >= 0.999
-            && self.bg_titlebar.a >= 0.999
-            && self.bg_controls.a >= 0.999
-            && self.bg_sidebar.a >= 0.999
-            && self.bg_lyrics.a >= 0.999
     }
 
     /// 构造对应的 Iced 0.13.1 Theme
@@ -637,131 +612,6 @@ pub fn scale_alpha(color: Color, factor: f32) -> Color {
     Color {
         a: (color.a * factor).clamp(0.0, 1.0),
         ..color
-    }
-}
-
-/// 将半透明面板色与底层背景色预混合，输出不透明合成色（底层不透明时 alpha 恒为 1.0）
-fn blend_opaque(under: Color, top: Color, opacity: f32) -> Color {
-    let a = (top.a * opacity.clamp(0.0, 1.0)).clamp(0.0, 1.0);
-    let out_a = a + under.a * (1.0 - a);
-    if out_a <= 0.0 {
-        return Color::TRANSPARENT;
-    }
-    Color {
-        r: (top.r * a + under.r * under.a * (1.0 - a)) / out_a,
-        g: (top.g * a + under.g * under.a * (1.0 - a)) / out_a,
-        b: (top.b * a + under.b * under.a * (1.0 - a)) / out_a,
-        a: out_a,
-    }
-}
-
-/// 在有序色标中按 t 线性插值
-fn sample_stops(stops: &[(f32, Color)], t: f32) -> Color {
-    if stops.is_empty() {
-        return Color::BLACK;
-    }
-    if t <= stops[0].0 {
-        return stops[0].1;
-    }
-    for w in stops.windows(2) {
-        if t <= w[1].0 {
-            let span = (w[1].0 - w[0].0).max(1e-5);
-            let k = (t - w[0].0) / span;
-            let (a, b) = (w[0].1, w[1].1);
-            return Color {
-                r: a.r + (b.r - a.r) * k,
-                g: a.g + (b.g - a.g) * k,
-                b: a.b + (b.b - a.b) * k,
-                a: a.a + (b.a - a.a) * k,
-            };
-        }
-    }
-    stops[stops.len() - 1].1
-}
-
-/// 按归一化坐标 (x, y) 采样底层富背景色，用于把半透明面板烘焙为不透明分层色
-fn sample_rich_background(bg: &AppearanceBackground, x: f32, y: f32, fallback: Color) -> Color {
-    let parse = |hex: &str| -> Option<Color> {
-        parse_hex_rgba(hex).map(|(r, g, b, a)| Color::from_rgba8(r, g, b, a))
-    };
-    match bg {
-        AppearanceBackground::Solid { color } => parse(color).unwrap_or(fallback),
-        AppearanceBackground::Gradient {
-            stops,
-            from,
-            to,
-            via,
-            angle,
-            kind,
-            cx,
-            cy,
-        } => {
-            let mut resolved: Vec<(f32, Color)> = stops
-                .iter()
-                .filter_map(|s| parse(&s.color).map(|c| (s.offset.clamp(0.0, 1.0), c)))
-                .collect();
-            if resolved.is_empty() {
-                let first = from.as_deref().or(via.as_deref()).and_then(parse);
-                let last = to.as_deref().and_then(parse);
-                if let (Some(a), Some(b)) = (first, last) {
-                    resolved = vec![(0.0, a), (1.0, b)];
-                }
-            }
-            if resolved.is_empty() {
-                return fallback;
-            }
-            resolved.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let t = if kind
-                .as_deref()
-                .is_some_and(|k| k.eq_ignore_ascii_case("radial"))
-            {
-                let cx = cx.filter(|v| v.is_finite()).unwrap_or(0.5).clamp(0.0, 1.0);
-                let cy = cy.filter(|v| v.is_finite()).unwrap_or(0.5).clamp(0.0, 1.0);
-                let dx = x - cx;
-                let dy = y - cy;
-                (dx * dx + dy * dy).sqrt() / 2.0_f32.sqrt()
-            } else {
-                let rad = (if angle.is_finite() { *angle } else { 135.0 } - 90.0).to_radians();
-                let (dx, dy) = (rad.cos(), rad.sin());
-                let half = (dx.abs() + dy.abs()) * 0.5;
-                ((x - 0.5) * dx + (y - 0.5) * dy + half).clamp(0.0, 1.0)
-            };
-            sample_stops(&resolved, t.clamp(0.0, 1.0))
-        }
-        AppearanceBackground::Mesh { base_color, blobs } => {
-            let mut col = base_color.as_deref().and_then(parse).unwrap_or(fallback);
-            for b in blobs.iter().take(5) {
-                let Some((br, bg, bb, ba)) = parse_hex_rgba(&b.color) else {
-                    continue;
-                };
-                let bx = if b.x.is_finite() {
-                    b.x.clamp(0.0, 1.0)
-                } else {
-                    0.5
-                };
-                let by = if b.y.is_finite() {
-                    b.y.clamp(0.0, 1.0)
-                } else {
-                    0.5
-                };
-                let radius = if b.radius.is_finite() {
-                    b.radius.clamp(0.1, 1.5)
-                } else {
-                    0.5
-                };
-                let dx = (x - bx) / radius;
-                let dy = (y - by) / radius;
-                let w = (-2.2 * (dx * dx + dy * dy)).exp() * ba;
-                col = Color {
-                    r: col.r * (1.0 - w) + (br as f32 / 255.0) * w,
-                    g: col.g * (1.0 - w) + (bg as f32 / 255.0) * w,
-                    b: col.b * (1.0 - w) + (bb as f32 / 255.0) * w,
-                    a: 1.0,
-                };
-            }
-            col
-        }
-        AppearanceBackground::Image { .. } => fallback,
     }
 }
 
@@ -969,12 +819,12 @@ mod tests {
             ..Default::default()
         };
 
-        // 用户使用默认强调色时，采纳外观覆写中的 accent；半透明面板已与底层渐变预混合为不透明色
+        // 用户使用默认强调色时，采纳外观覆写中的 accent，且面板底色保留半透明度
         let p_default = UiPalette::resolve_with_appearance("light", false, "default", Some(&patch));
         assert!(p_default.is_dark);
         assert_eq!(p_default.accent, hex_to_color("#22d3ee"));
-        assert_eq!(p_default.bg_primary.a, 1.0);
-        assert!(p_default.bg_primary.r > hex_to_color("#101420").r);
+        assert!((p_default.bg_primary.a - 0.65).abs() < 0.01);
+        assert_eq!(p_default.bg_primary.r, hex_to_color("#101420").r);
 
         // 用户手动选定了强调色时，用户颜色优先
         let p_custom = UiPalette::resolve_with_appearance("light", false, "#f43f5e", Some(&patch));
@@ -982,7 +832,7 @@ mod tests {
     }
 
     #[test]
-    fn translucent_surface_is_preblended_opaque_against_mesh_background() {
+    fn mesh_background_preserves_translucent_surface_alpha_and_rgb() {
         let patch: AppearancePatch = serde_json::from_str(
             r##"{
                 "background_layers": [{
@@ -994,30 +844,40 @@ mod tests {
                     ]
                 }],
                 "surface": {
-                    "panel_opacity": 0.5,
-                    "sidebar_opacity": 0.5,
-                    "controls_opacity": 0.5
+                    "panel_opacity": 0.50,
+                    "sidebar_opacity": 0.52,
+                    "lyrics_opacity": 0.51,
+                    "controls_opacity": 0.54,
+                    "titlebar_opacity": 0.56,
+                    "elevated_opacity": 0.55
                 },
                 "colors": {
                     "bg_primary": "#2c2548",
+                    "bg_secondary": "#2c2548",
                     "bg_sidebar": "#26203e",
-                    "bg_controls": "#2a2346"
+                    "bg_lyrics": "#2c2548",
+                    "bg_controls": "#2a2346",
+                    "bg_titlebar": "#241e3a",
+                    "bg_elevated": "#312a52"
                 }
             }"##,
         )
         .unwrap();
         let p = UiPalette::resolve_with_appearance("dark", false, "#8b5cf6", Some(&patch));
-        assert_eq!(p.bg_primary.a, 1.0);
-        assert_eq!(p.bg_sidebar.a, 1.0);
-        assert_eq!(p.bg_controls.a, 1.0);
-        // 左侧栏采样到紫色光斑，播放控制条采样到蓝色光斑，二者色调应不同
-        assert!(p.bg_sidebar.r > p.bg_controls.r);
-        assert!(p.bg_controls.g > p.bg_sidebar.g);
-        assert!(p.is_background_fully_occluded());
+        assert!((p.bg_primary.a - 0.50).abs() < 0.01);
+        assert!((p.bg_secondary.a - 0.50).abs() < 0.01);
+        assert!((p.bg_sidebar.a - 0.52).abs() < 0.01);
+        assert!((p.bg_lyrics.a - 0.51).abs() < 0.01);
+        assert!((p.bg_controls.a - 0.54).abs() < 0.01);
+        assert!((p.bg_titlebar.a - 0.56).abs() < 0.01);
+        assert!((p.bg_elevated.a - 0.55).abs() < 0.01);
+        // RGB 不得被底层光斑预混合篡改，保持原本面板色以透出底层真实柔光
+        assert_eq!(p.bg_sidebar.r, hex_to_color("#26203e").r);
+        assert_eq!(p.bg_controls.g, hex_to_color("#2a2346").g);
     }
 
     #[test]
-    fn image_wallpaper_keeps_panels_translucent_and_not_occluded() {
+    fn image_wallpaper_keeps_panels_translucent() {
         let patch: AppearancePatch = serde_json::from_str(
             r##"{
                 "background": {
@@ -1033,9 +893,9 @@ mod tests {
         )
         .unwrap();
         let p = UiPalette::resolve_with_appearance("dark", false, "#8b5cf6", Some(&patch));
-        assert!(p.bg_primary.a < 0.999);
-        assert!(p.bg_controls.a < 0.999);
-        assert!(!p.is_background_fully_occluded());
+        assert!((p.bg_primary.a - 0.72).abs() < 0.01);
+        assert!((p.bg_controls.a - 0.85).abs() < 0.01);
+        assert!((p.bg_titlebar.a - 0.80).abs() < 0.01);
     }
 
     #[test]

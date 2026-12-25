@@ -155,8 +155,6 @@ impl Engine {
 
         let skip_fill = matches!(background, Background::Color(color) if color.a <= 0.0);
         if !skip_fill {
-            let is_opaque_rect = fill_border_radius == [0.0; 4]
-                && matches!(background, Background::Color(color) if color.a >= 1.0);
             pixels.fill_path(
                 &path,
                 &tiny_skia::Paint {
@@ -206,12 +204,9 @@ impl Engine {
                             .expect("Create linear gradient")
                         }
                     },
-                    anti_alias: !is_opaque_rect,
-                    blend_mode: if is_opaque_rect {
-                        tiny_skia::BlendMode::Source
-                    } else {
-                        tiny_skia::BlendMode::SourceOver
-                    },
+                    // 严禁对带 clip_mask 的填充使用 BlendMode::Source：tiny-skia 会把遮罩外像素清零成纯黑；
+                    // 默认 SourceOver 对不透明颜色本身即为覆盖写且严格遵守 clip_mask。
+                    anti_alias: true,
                     ..tiny_skia::Paint::default()
                 },
                 tiny_skia::FillRule::EvenOdd,
@@ -871,4 +866,57 @@ pub fn adjust_clip_mask(clip_mask: &mut tiny_skia::Mask, bounds: Rectangle) {
         false,
         tiny_skia::Transform::default(),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{Border, Point, Shadow};
+
+    #[test]
+    fn draw_quad_with_clip_mask_preserves_pixels_outside_clip() {
+        let mut engine = Engine::new();
+        let mut pixmap = tiny_skia::Pixmap::new(64, 20).unwrap();
+        let mut pixmap_mut = pixmap.as_mut();
+        // 预填紫色背景（BGRA = [200, 80, 120, 255]）
+        for px in pixmap_mut.data_mut().chunks_exact_mut(4) {
+            px.copy_from_slice(&[200, 80, 120, 255]);
+        }
+
+        // 非 8 像素对齐的裁剪区，覆盖 tiny-skia SIMD 跨度边界
+        let clip_bounds = Rectangle::new(Point::new(5.0, 4.0), Size::new(17.0, 8.0));
+        let mut clip_mask = tiny_skia::Mask::new(64, 20).unwrap();
+        adjust_clip_mask(&mut clip_mask, clip_bounds);
+
+        let quad = Quad {
+            bounds: Rectangle::new(Point::ORIGIN, Size::new(64.0, 20.0)),
+            border: Border::default(),
+            shadow: Shadow::default(),
+        };
+        let fill_color = Color::from_rgb8(30, 180, 60);
+        engine.draw_quad(
+            &quad,
+            &Background::Color(fill_color),
+            Transformation::IDENTITY,
+            &mut pixmap_mut,
+            &mut clip_mask,
+            clip_bounds,
+        );
+
+        let data = pixmap.data();
+        for y in 0..20usize {
+            for x in 0..64usize {
+                let i = (y * 64 + x) * 4;
+                if (5..22).contains(&x) && (4..12).contains(&y) {
+                    assert_eq!(&data[i..i + 4], &[60, 180, 30, 255]);
+                } else {
+                    assert_eq!(
+                        &data[i..i + 4],
+                        &[200, 80, 120, 255],
+                        "裁剪区外像素 ({x}, {y}) 不得被清零或修改"
+                    );
+                }
+            }
+        }
+    }
 }

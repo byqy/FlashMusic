@@ -158,13 +158,14 @@ impl App {
         prof
     }
 
-    /// 确保存在内存编辑草稿（若尚无则从已保存方案或默认基线克隆），绝不写入 `state.appearance` 或落盘
+    /// 确保存在内存编辑草稿（若尚无则从当前深/浅轨已保存方案或默认基线克隆），绝不写入 `state.appearance` 或落盘
     pub(super) fn ensure_studio_draft_mut(&mut self) -> &mut AppearanceProfile {
         if self.appearance_draft.is_none() {
+            let is_dark = self.studio_base().is_dark();
             let seed = self
                 .state
                 .appearance
-                .active_profile()
+                .active_profile(is_dark)
                 .cloned()
                 .unwrap_or_else(|| self.make_default_studio_draft());
             self.appearance_draft = Some(seed);
@@ -172,22 +173,31 @@ impl App {
         self.appearance_draft.as_mut().expect("草稿已初始化")
     }
 
-    /// 判断当前调色浮窗草稿相对已保存方案是否存在未保存改动
+    /// 判断当前调色浮窗草稿相对当前深/浅轨已保存方案是否存在未保存改动
     pub(super) fn is_appearance_draft_dirty(&self) -> bool {
+        let is_dark = self.studio_base().is_dark();
         is_draft_dirty(
             self.appearance_draft.as_ref(),
-            self.state.appearance.active_profile(),
+            self.state.appearance.active_profile(is_dark),
             &self.state.accent_color,
         )
     }
 
     /// 打开「另存为」内联命名栏并聚焦输入框
     pub(super) fn start_studio_save_as(&mut self) -> Task<Message> {
+        let is_dark = self.studio_base().is_dark();
         let seed = self
             .state
             .appearance
-            .active_profile()
-            .map(|p| format!("{} {}", p.name, self.texts.appearance_copy_suffix))
+            .active_profile(is_dark)
+            .map(|p| {
+                let candidate = format!("{} {}", p.name, self.texts.appearance_copy_suffix);
+                if self.state.appearance.is_name_taken(&candidate, None) {
+                    self.state.appearance.unique_profile_name(&p.name)
+                } else {
+                    candidate
+                }
+            })
             .unwrap_or_else(|| {
                 self.state
                     .appearance
@@ -339,9 +349,12 @@ impl App {
                 prof.id = create_profile_id();
                 prof.name = name;
                 let id = prof.id.clone();
+                let is_dark = self.studio_base().is_dark();
                 self.appearance_draft = Some(prof.clone());
                 self.state.appearance.profiles.push(prof);
-                self.state.appearance.set_active_profile_id(Some(id));
+                self.state
+                    .appearance
+                    .set_active_profile_id(is_dark, Some(id));
                 saved_toast = true;
             }
             AppearanceNamingMode::Renaming(id) => {

@@ -48,6 +48,15 @@ fn truncate_with_ellipsis(content: &str, font_size: f32, max_width: f32) -> Stri
     out
 }
 
+/// 仅当估算宽度超出 `max_width` 时截断并追加省略号（保证严格单行不折行）
+pub fn truncate_text_to_width(content: &str, font_size: f32, max_width: f32) -> String {
+    if estimate_text_width_px(content, font_size) <= max_width {
+        content.to_string()
+    } else {
+        truncate_with_ellipsis(content, font_size, max_width)
+    }
+}
+
 /// 按插值因子线性混合两色
 #[inline]
 fn lerp_color(a: Color, b: Color, t: f32) -> Color {

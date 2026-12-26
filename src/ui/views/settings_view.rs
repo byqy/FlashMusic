@@ -23,6 +23,7 @@ use crate::ui::icons::{icon_svg, IconKind};
 use crate::ui::theme::{
     font_regular, font_semibold, scale_alpha, ui_text as text, with_alpha, UiPalette,
 };
+use crate::ui::widgets::marquee_text::{estimate_text_width_px, truncate_text_to_width};
 use crate::ui::widgets::{
     app_tooltip, auto_hide_scroll, gradient_text, inline_confirm, nav_item_button, pointer_blocker,
     touch_scroll,
@@ -1200,55 +1201,80 @@ fn view_general<'a, M: Clone + 'a>(
         ui_font_row = ui_font_row.push(reset_btn);
     }
 
-    let mut prof_chips = row![].spacing(6).align_y(Alignment::Center);
-    let make_prof_chip = |label: String, selected: bool, msg: M| {
-        button(
-            text(label)
-                .size(crate::ui::theme::fs(11.0))
-                .color(if selected { p.accent } else { p.text_secondary })
-                .wrapping(Wrapping::None),
-        )
-        .padding([4, 10])
-        .style(move |_theme: &Theme, status: button::Status| {
-            let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            button::Style {
-                background: Some(Background::Color(if selected {
-                    p.accent_soft
-                } else if h {
-                    p.hover
-                } else {
-                    p.bg_secondary
-                })),
-                text_color: if selected { p.accent } else { p.text_secondary },
-                border: Border {
-                    color: if selected { p.accent } else { p.border },
-                    width: 1.0,
-                    radius: 6.0.into(),
-                },
-                shadow: Shadow::default(),
-            }
-        })
-        .on_press(msg)
-    };
-    prof_chips = prof_chips.push(make_prof_chip(
+    let chip_font = crate::ui::theme::fs(11.0);
+    let max_row_w = 476.0_f32;
+    let mut chip_rows: Vec<Element<'a, M>> = Vec::new();
+    let mut cur_chip_row = row![].spacing(6).align_y(Alignment::Center);
+    let mut used_w = 0.0_f32;
+
+    let mut chip_items: Vec<(String, bool, M)> =
+        Vec::with_capacity(1 + props.appearance_profiles.len());
+    chip_items.push((
         t.appearance_default_profile.to_string(),
         props.appearance_active_profile_id.is_none(),
         (cb.on_select_appearance_profile)(None),
     ));
-    for prof in props.appearance_profiles.iter().take(4) {
+    for prof in props.appearance_profiles {
         let sel = props.appearance_active_profile_id == Some(prof.id.as_str());
-        prof_chips = prof_chips.push(make_prof_chip(
+        chip_items.push((
             prof.name.clone(),
             sel,
             (cb.on_select_appearance_profile)(Some(prof.id.clone())),
         ));
     }
 
+    for (label, selected, msg) in chip_items {
+        let display = truncate_text_to_width(&label, chip_font, 152.0);
+        let est_w = estimate_text_width_px(&display, chip_font) + 24.0;
+        if used_w > 0.0 && used_w + est_w > max_row_w {
+            let full = std::mem::replace(
+                &mut cur_chip_row,
+                row![].spacing(6).align_y(Alignment::Center),
+            );
+            chip_rows.push(full.into());
+            used_w = 0.0;
+        }
+        cur_chip_row = cur_chip_row.push(
+            button(
+                text(display)
+                    .size(chip_font)
+                    .color(if selected { p.accent } else { p.text_secondary })
+                    .wrapping(Wrapping::None),
+            )
+            .padding([4, 10])
+            .style(move |_theme: &Theme, status: button::Status| {
+                let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: Some(Background::Color(if selected {
+                        p.accent_soft
+                    } else if h {
+                        p.hover
+                    } else {
+                        p.bg_secondary
+                    })),
+                    text_color: if selected { p.accent } else { p.text_secondary },
+                    border: Border {
+                        color: if selected { p.accent } else { p.border },
+                        width: 1.0,
+                        radius: 6.0.into(),
+                    },
+                    shadow: Shadow::default(),
+                }
+            })
+            .on_press(msg),
+        );
+        used_w += est_w + 6.0;
+    }
+    if used_w > 0.0 {
+        chip_rows.push(cur_chip_row.into());
+    }
+
     let customize_btn = button(
         text(t.appearance_customize_btn)
             .size(crate::ui::theme::fs(11.0))
             .font(font_semibold())
-            .color(Color::WHITE),
+            .color(Color::WHITE)
+            .wrapping(Wrapping::None),
     )
     .padding([5, 12])
     .style(move |_theme: &Theme, status: button::Status| {
@@ -1265,17 +1291,21 @@ fn view_general<'a, M: Clone + 'a>(
     })
     .on_press(cb.on_open_appearance_studio.clone());
 
+    let profile_header = row![
+        text(t.appearance_profile_label)
+            .size(crate::ui::theme::fs(11.0))
+            .color(p.text_secondary)
+            .wrapping(Wrapping::None),
+        Space::with_width(Length::Fill),
+        customize_btn,
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
     let profile_row = container(
-        row![
-            text(t.appearance_profile_label)
-                .size(crate::ui::theme::fs(11.0))
-                .color(p.text_secondary),
-            prof_chips,
-            Space::with_width(Length::Fill),
-            customize_btn,
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
+        column![profile_header, column(chip_rows).spacing(6)]
+            .spacing(8)
+            .width(Length::Fill),
     )
     .width(Length::Fill)
     .max_width(480.0);

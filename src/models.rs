@@ -631,19 +631,19 @@ impl AppearanceExportFile {
     }
 }
 
-/// 持久化外观设置（深浅通用方案列表 + 当前启用方案 ID）
+/// 持久化外观设置（共用方案池 + 深/浅外观各自独立绑定启用方案 ID）
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppearanceSettings {
     #[serde(default)]
-    pub active_profile_id: Option<String>,
+    pub active_dark_profile_id: Option<String>,
+    #[serde(default)]
+    pub active_light_profile_id: Option<String>,
     #[serde(default)]
     pub profiles: Vec<AppearanceProfile>,
-    // 兼容旧版双轨绑定字段（normalize 时自动迁入 active_profile_id）
-    #[serde(default, skip_serializing, rename = "activeDarkProfileId")]
-    legacy_active_dark_id: Option<String>,
-    #[serde(default, skip_serializing, rename = "activeLightProfileId")]
-    legacy_active_light_id: Option<String>,
+    // 兼容单槽位旧格式（normalize 时若双轨均为空则迁入深/浅两轨）
+    #[serde(default, skip_serializing, rename = "activeProfileId")]
+    legacy_active_profile_id: Option<String>,
 }
 
 impl AppearanceSettings {
@@ -659,31 +659,45 @@ impl AppearanceSettings {
         if self.profiles.len() > MAX_APPEARANCE_PROFILES {
             self.profiles.truncate(MAX_APPEARANCE_PROFILES);
         }
-        let legacy_dark = self.legacy_active_dark_id.take();
-        let legacy_light = self.legacy_active_light_id.take();
-        if self.active_profile_id.is_none() {
-            self.active_profile_id = legacy_dark
-                .filter(|id| self.profiles.iter().any(|p| p.id == *id))
-                .or_else(|| legacy_light.filter(|id| self.profiles.iter().any(|p| p.id == *id)));
+        let legacy = self.legacy_active_profile_id.take();
+        if self.active_dark_profile_id.is_none() && self.active_light_profile_id.is_none() {
+            if let Some(id) = legacy.filter(|id| self.profiles.iter().any(|p| p.id == *id)) {
+                self.active_dark_profile_id = Some(id.clone());
+                self.active_light_profile_id = Some(id);
+            }
         }
-        if let Some(ref id) = self.active_profile_id {
+        if let Some(ref id) = self.active_dark_profile_id {
             if !self.profiles.iter().any(|p| p.id == *id) {
-                self.active_profile_id = None;
+                self.active_dark_profile_id = None;
+            }
+        }
+        if let Some(ref id) = self.active_light_profile_id {
+            if !self.profiles.iter().any(|p| p.id == *id) {
+                self.active_light_profile_id = None;
             }
         }
     }
 
-    pub fn active_profile_id(&self) -> Option<&str> {
-        self.active_profile_id.as_deref()
+    pub fn active_profile_id(&self, is_dark: bool) -> Option<&str> {
+        if is_dark {
+            self.active_dark_profile_id.as_deref()
+        } else {
+            self.active_light_profile_id.as_deref()
+        }
     }
 
-    pub fn active_profile(&self) -> Option<&AppearanceProfile> {
-        let id = self.active_profile_id()?;
+    pub fn active_profile(&self, is_dark: bool) -> Option<&AppearanceProfile> {
+        let id = self.active_profile_id(is_dark)?;
         self.profiles.iter().find(|p| p.id == id)
     }
 
-    pub fn set_active_profile_id(&mut self, id: Option<String>) {
-        self.active_profile_id = id.filter(|target| self.profiles.iter().any(|p| p.id == *target));
+    pub fn set_active_profile_id(&mut self, is_dark: bool, id: Option<String>) {
+        let valid = id.filter(|target| self.profiles.iter().any(|p| p.id == *target));
+        if is_dark {
+            self.active_dark_profile_id = valid;
+        } else {
+            self.active_light_profile_id = valid;
+        }
     }
 
     pub fn find_profile(&self, id: &str) -> Option<&AppearanceProfile> {
@@ -1147,7 +1161,8 @@ mod tests {
         let mut s: AppearanceSettings = serde_json::from_str(legacy_json).unwrap();
         s.normalize();
         assert_eq!(s.profiles.len(), 1);
-        assert_eq!(s.active_profile_id.as_deref(), Some("p_light"));
+        assert_eq!(s.active_dark_profile_id.as_deref(), Some("p_light"));
+        assert_eq!(s.active_light_profile_id, None);
         let p = &s.profiles[0];
         assert_eq!(p.name, "晨光");
         assert_eq!(p.light.background.mode, BackgroundMode::Wallpaper);
@@ -1158,10 +1173,42 @@ mod tests {
         assert_eq!(p.light.colors.bg_primary, None);
         assert_eq!(p.dark.background.mode, BackgroundMode::Solid);
 
+        // 深浅两轨可分别绑定不同方案，任意方案均可通用
+        s.profiles.push(AppearanceProfile::new_default(
+            "p_dark".to_string(),
+            "夜色".to_string(),
+        ));
+        s.set_active_profile_id(true, Some("p_dark".to_string()));
+        s.set_active_profile_id(false, Some("p_light".to_string()));
+        assert_eq!(s.active_profile_id(true), Some("p_dark"));
+        assert_eq!(s.active_profile_id(false), Some("p_light"));
+        assert_eq!(
+            s.active_profile(true).map(|p| p.name.as_str()),
+            Some("夜色")
+        );
+        assert_eq!(
+            s.active_profile(false).map(|p| p.name.as_str()),
+            Some("晨光")
+        );
+
+        // 旧版单槽位 activeProfileId 自动迁入深/浅两轨
+        let single_json = r##"{
+            "activeProfileId": "p_shared",
+            "profiles": [
+                { "id": "p_shared", "name": "通用方案" }
+            ]
+        }"##;
+        let mut migrated: AppearanceSettings = serde_json::from_str(single_json).unwrap();
+        migrated.normalize();
+        assert_eq!(migrated.active_profile_id(true), Some("p_shared"));
+        assert_eq!(migrated.active_profile_id(false), Some("p_shared"));
+
         // 指向不存在方案 ID 时清空
-        s.active_profile_id = Some("missing".to_string());
+        s.active_dark_profile_id = Some("missing".to_string());
+        s.active_light_profile_id = Some("missing".to_string());
         s.normalize();
-        assert_eq!(s.active_profile_id, None);
+        assert_eq!(s.active_profile_id(true), None);
+        assert_eq!(s.active_profile_id(false), None);
     }
 
     #[test]

@@ -772,7 +772,10 @@ impl App {
                 plugins_state: &self.state.plugins,
                 expanded_plugin_ids: &self.expanded_plugin_ids,
                 uninstall_confirm_plugin_id,
-                appearance_active_profile_id: self.state.appearance.active_profile_id(),
+                appearance_active_profile_id: self
+                    .state
+                    .appearance
+                    .active_profile_id(self.effective_is_dark()),
                 appearance_profiles: &self.state.appearance.profiles,
                 preset_plugin_statuses: &self.preset_plugin_statuses,
                 auto_check_updates: self.state.auto_check_updates,
@@ -844,7 +847,10 @@ impl App {
         let preview_base = self
             .appearance_preview_base
             .unwrap_or_else(|| AppearanceBase::from_is_dark(self.effective_is_dark()));
-        let active_profile_id = self.state.appearance.active_profile_id();
+        let active_profile_id = self
+            .state
+            .appearance
+            .active_profile_id(preview_base.is_dark());
         let active_variant = self
             .active_appearance_profile()
             .map(|p| p.variant(preview_base.is_dark()));

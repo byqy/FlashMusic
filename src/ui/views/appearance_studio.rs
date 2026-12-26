@@ -20,6 +20,7 @@ use crate::ui::theme::{
     with_alpha, UiPalette,
 };
 use crate::ui::widgets::color_picker::{HueSliderCanvas, SvSquareCanvas};
+use crate::ui::widgets::marquee_text::{estimate_text_width_px, truncate_text_to_width};
 use crate::ui::widgets::{auto_hide_scroll, inline_confirm, touch_scroll};
 use crate::utils::accent::ACCENT_PRESETS;
 
@@ -392,7 +393,6 @@ pub fn view<'a, M: Clone + 'a>(
     let mut profile_rows: Vec<Element<'a, M>> = Vec::new();
     let mut cur_row = row![].spacing(6).align_y(Alignment::Center);
     let mut used_w = 0.0_f32;
-    let max_row_w = 336.0_f32;
 
     let mut chip_items: Vec<(String, bool, M)> = Vec::with_capacity(1 + props.profiles.len());
     chip_items.push((
@@ -408,8 +408,11 @@ pub fn view<'a, M: Clone + 'a>(
             (cb.on_select_profile)(Some(prof.id.clone())),
         ));
     }
+    let chip_font = fs(11.0);
+    let max_row_w = 332.0_f32;
     for (label, selected, msg) in chip_items {
-        let est_w = (label.chars().count() as f32 * 11.0 + 22.0).clamp(52.0, 180.0);
+        let display = truncate_text_to_width(&label, chip_font, 140.0);
+        let est_w = estimate_text_width_px(&display, chip_font) + 22.0;
         if used_w > 0.0 && used_w + est_w > max_row_w {
             let full =
                 std::mem::replace(&mut cur_row, row![].spacing(6).align_y(Alignment::Center));
@@ -418,8 +421,8 @@ pub fn view<'a, M: Clone + 'a>(
         }
         cur_row = cur_row.push(
             button(
-                text(label)
-                    .size(fs(11.0))
+                text(display)
+                    .size(chip_font)
                     .color(if selected { p.accent } else { p.text_secondary })
                     .wrapping(Wrapping::None),
             )
@@ -450,7 +453,15 @@ pub fn view<'a, M: Clone + 'a>(
     if used_w > 0.0 {
         profile_rows.push(cur_row.into());
     }
-    let profiles_box = column(profile_rows).spacing(5).width(Length::Fill);
+    let needs_profile_scroll = profile_rows.len() > 3;
+    let profiles_col = column(profile_rows).spacing(5).width(Length::Fill);
+    let profiles_box: Element<'a, M> = if needs_profile_scroll {
+        auto_hide_scroll(p, profiles_col, props.scrollbar_visible, 4.0)
+            .height(Length::Fixed(96.0))
+            .into()
+    } else {
+        profiles_col.into()
+    };
 
     let action_bar = row![
         small_action_btn(p, t.rename, is_custom, false, cb.on_start_rename.clone()),

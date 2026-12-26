@@ -361,11 +361,6 @@ impl App {
             ));
         }
 
-        // 底部自动消失 Toast 轻提示条
-        if let Some(ref toast) = self.plugin_toast {
-            root_layers.push(plugin_modal::view_toast(p, &toast.message, &toast.level));
-        }
-
         // 顶层注入触摸实时坐标（enabled = false 仅修正 Windows 触摸屏首次轻触时的过期 cursor，不拦截滚动）
         crate::ui::widgets::touch_scroll(
             stack(root_layers).width(Length::Fill).height(Length::Fill),

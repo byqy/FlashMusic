@@ -3,6 +3,7 @@
 pub mod desktop_lyrics;
 pub mod hotkeys;
 pub mod taskbar;
+pub mod toast;
 pub mod tray;
 
 use std::sync::atomic::{AtomicBool, Ordering};

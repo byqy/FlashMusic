@@ -13,7 +13,7 @@ pub use anim::{compute_panel_targets, HandleFadeAnim, HandleSlot, PanelKind};
 use anim::{drag_autoscroll_delta, PanelWidthAnim, SearchWidthAnim};
 use plugin_runtime::online_search_query_changed;
 pub use plugin_runtime::{
-    OnlineSearchPhase, OnlineSearchRuntime, PendingReplaceResume, PluginModalRuntime, PluginToast,
+    OnlineSearchPhase, OnlineSearchRuntime, PendingReplaceResume, PluginModalRuntime,
     SearchActionContext, SearchActionKind,
 };
 
@@ -673,7 +673,7 @@ pub struct App {
     pub pending_download_busy: Option<String>,
     /// 正式下载迁移前释放音频占用时记录的原播放态
     pub pending_replace_resume: Option<PendingReplaceResume>,
-    pub plugin_toast: Option<PluginToast>,
+    pub screen_toast: win::toast::ScreenToastHandle,
     pub track_slot_menu: Option<(String, f32, f32)>,
     pub lyrics_ctx_menu: Option<(f32, f32)>,
     pub plugin_request_seq: u64,
@@ -925,7 +925,7 @@ impl App {
             search_action_in_flight: None,
             pending_download_busy: None,
             pending_replace_resume: None,
-            plugin_toast: None,
+            screen_toast: win::toast::ScreenToastHandle::new(),
             track_slot_menu: None,
             lyrics_ctx_menu: None,
             plugin_request_seq: 0,
@@ -1836,7 +1836,6 @@ impl App {
             || self.uninstall_confirm.is_some()
             || self.clear_confirm_until.is_some()
             || self.state.deleted_playlist_undo.is_some()
-            || self.plugin_toast.is_some()
             || self.pending_track_hook_at.is_some()
             || self.pending_play_state_hook_at.is_some()
             || self.update_download_rx.is_some()
@@ -5734,12 +5733,6 @@ impl App {
                         for pid in enabled {
                             self.dispatch_plugin_hook(&pid, PluginHook::OnPlayStateChange);
                         }
-                    }
-                }
-                // Toast 3.5 秒自动消失
-                if let Some(ref toast) = self.plugin_toast {
-                    if now >= toast.expires_at {
-                        self.plugin_toast = None;
                     }
                 }
                 // 系统主题/任务栏/壁纸变更检测（由 WM_SETTINGCHANGE 置位并唤醒，无空闲轮询）

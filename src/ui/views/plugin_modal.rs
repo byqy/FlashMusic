@@ -792,43 +792,6 @@ fn render_progress_bar<'a, M: 'a>(
     col.into()
 }
 
-/// 底部居中轻量 Toast 提示条
-pub fn view_toast<'a, M: 'a>(p: UiPalette, message: &str, level: &str) -> Element<'a, M> {
-    let border_col = match level {
-        "error" => p.danger,
-        "success" => hex_to_color("#10b981"),
-        _ => p.accent,
-    };
-    let pill = container(
-        text(message.to_string())
-            .size(crate::ui::theme::fs(12.0))
-            .color(p.text_primary),
-    )
-    .padding([7, 14])
-    .style(move |_theme: &Theme| container::Style {
-        background: Some(Background::Color(p.bg_elevated)),
-        border: Border {
-            color: border_col,
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        ..Default::default()
-    });
-
-    container(pill)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .padding(Padding {
-            top: 0.0,
-            right: 16.0,
-            bottom: 84.0,
-            left: 16.0,
-        })
-        .align_x(Alignment::Center)
-        .align_y(Alignment::End)
-        .into()
-}
-
 /// 歌曲行 `track.action` 统一扩展槽位弹出菜单
 pub fn view_track_slot_menu<'a, M: Clone + 'a>(
     p: UiPalette,

@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
 
 use iced::Task;
 
@@ -227,14 +226,6 @@ pub fn import_closes_online_search(reveal: bool, auto_play: bool) -> bool {
     reveal && auto_play
 }
 
-/// 底部轻量 Toast 状态
-#[derive(Debug, Clone)]
-pub struct PluginToast {
-    pub message: String,
-    pub level: String,
-    pub expires_at: Instant,
-}
-
 impl App {
     /// 当前生效的深浅态（浮窗打开时优先使用预览轨，关闭后自动恢复主设置）
     pub(super) fn effective_is_dark(&self) -> bool {
@@ -437,12 +428,34 @@ impl App {
         }
     }
 
-    /// 显示底部自动消失 Toast（3.5 秒）
+    /// 在显示器屏幕正中央弹出自动消失 Toast（独立透明置顶分层窗口，3.5 秒）
     pub(super) fn show_toast(&mut self, message: String, level: &str) {
-        self.plugin_toast = Some(PluginToast {
+        let to_rgb = |c: iced::Color| {
+            (
+                (c.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (c.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (c.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+            )
+        };
+        let border_col = match level {
+            "error" => self.palette.danger,
+            "success" => crate::ui::theme::hex_to_color("#10b981"),
+            _ => self.palette.accent,
+        };
+        let font_family = self
+            .state
+            .font_family
+            .clone()
+            .unwrap_or_else(|| crate::ui::theme::DEFAULT_FONT_FAMILY.to_string());
+        self.screen_toast.show(crate::win::toast::ToastPayload {
             message,
-            level: level.to_string(),
-            expires_at: Instant::now() + Duration::from_millis(3500),
+            bg_rgb: to_rgb(self.palette.bg_elevated),
+            text_rgb: to_rgb(self.palette.text_primary),
+            border_rgb: to_rgb(border_col),
+            font_family,
+            font_size: crate::ui::theme::fs(13.0),
+            duration_ms: 3500,
+            anchor_hwnd: self.main_hwnd.or(self.appearance_hwnd).unwrap_or(0),
         });
     }
 

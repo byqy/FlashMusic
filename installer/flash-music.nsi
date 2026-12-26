@@ -16,6 +16,9 @@ Unicode True
 !define APP_CAP_KEY "Software\Classes\xyz.byqy.flashmusic.Capabilities"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}"
 !define EXE_NAME "flash-music.exe"
+!ifndef EXE_DIR
+  !define EXE_DIR "..\target\release"
+!endif
 
 Name "${APP_NAME}"
 OutFile "..\dist\FlashMusic_${APP_VERSION}_x64-setup.exe"
@@ -111,7 +114,7 @@ FunctionEnd
 
 Section "Install"
   SetOutPath "$INSTDIR"
-  File "..\target\release\${EXE_NAME}"
+  File "${EXE_DIR}\${EXE_NAME}"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
   ; 开始菜单与桌面快捷方式

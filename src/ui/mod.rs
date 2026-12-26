@@ -737,7 +737,7 @@ impl App {
         let palette = UiPalette::resolve_with_profile(
             &state.theme,
             system_dark,
-            &state.accent_color,
+            "default",
             state.appearance.active_profile(init_dark),
             None,
         );

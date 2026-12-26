@@ -122,19 +122,13 @@ pub fn render_background_layer(handle: &iced_image::Handle) -> Element<'_, Messa
 pub fn is_draft_dirty(
     draft: Option<&AppearanceProfile>,
     saved: Option<&AppearanceProfile>,
-    accent_color: &str,
 ) -> bool {
     let Some(draft) = draft else {
         return false;
     };
-    let baseline = saved.cloned().unwrap_or_else(|| {
-        let mut p = AppearanceProfile::new_default(String::new(), String::new());
-        if accent_color != "default" {
-            p.dark.colors.accent = Some(accent_color.to_string());
-            p.light.colors.accent = Some(accent_color.to_string());
-        }
-        p
-    });
+    let baseline = saved
+        .cloned()
+        .unwrap_or_else(|| AppearanceProfile::new_default(String::new(), String::new()));
     draft.dark != baseline.dark || draft.light != baseline.light
 }
 
@@ -167,17 +161,12 @@ impl App {
             .unwrap_or_else(|| AppearanceBase::from_is_dark(self.effective_is_dark()))
     }
 
-    /// 构建当前方案的默认基线草稿（不修改 `self.state.appearance`）
+    /// 构建当前方案的默认基线草稿（不修改 `self.state.appearance`，固定使用内置默认紫）
     pub(super) fn make_default_studio_draft(&self) -> AppearanceProfile {
-        let mut prof = AppearanceProfile::new_default(
+        AppearanceProfile::new_default(
             create_profile_id(),
             self.texts.appearance_default_profile.to_string(),
-        );
-        if self.state.accent_color != "default" {
-            prof.dark.colors.accent = Some(self.state.accent_color.clone());
-            prof.light.colors.accent = Some(self.state.accent_color.clone());
-        }
-        prof
+        )
     }
 
     /// 确保存在内存编辑草稿（若尚无则从当前深/浅轨已保存方案或默认基线克隆），绝不写入 `state.appearance` 或落盘
@@ -201,7 +190,6 @@ impl App {
         is_draft_dirty(
             self.appearance_draft.as_ref(),
             self.state.appearance.active_profile(is_dark),
-            &self.state.accent_color,
         )
     }
 
@@ -465,34 +453,25 @@ mod tests {
     fn draft_dirty_detects_dark_and_light_changes_and_resets_cleanly() {
         let saved = AppearanceProfile::new_default("p1".to_string(), "方案一".to_string());
         let mut draft = saved.clone();
-        assert!(!is_draft_dirty(Some(&draft), Some(&saved), "default"));
-        assert!(!is_draft_dirty(None, Some(&saved), "default"));
+        assert!(!is_draft_dirty(Some(&draft), Some(&saved)));
+        assert!(!is_draft_dirty(None, Some(&saved)));
 
         // 仅修改浅色变体也应识别为有未保存改动
         draft.light.colors.accent = Some("#ff5500".to_string());
-        assert!(is_draft_dirty(Some(&draft), Some(&saved), "default"));
+        assert!(is_draft_dirty(Some(&draft), Some(&saved)));
 
         // 模拟「重置当前方案」：从已保存方案重新克隆
         draft = saved.clone();
-        assert!(!is_draft_dirty(Some(&draft), Some(&saved), "default"));
+        assert!(!is_draft_dirty(Some(&draft), Some(&saved)));
 
         // 基于默认基线（saved = None）修改后同样为脏，改回默认后恢复干净
         let mut default_draft =
             AppearanceProfile::new_default("tmp".to_string(), "默认".to_string());
-        assert!(!is_draft_dirty(Some(&default_draft), None, "default"));
+        assert!(!is_draft_dirty(Some(&default_draft), None));
         default_draft.dark.background.mode = BackgroundMode::Wallpaper;
-        assert!(is_draft_dirty(Some(&default_draft), None, "default"));
+        assert!(is_draft_dirty(Some(&default_draft), None));
         default_draft.dark.background.mode = BackgroundMode::Solid;
-        assert!(!is_draft_dirty(Some(&default_draft), None, "default"));
-
-        // 全局强调色非 default 时，应以该强调色为默认基线
-        let mut accent_draft =
-            AppearanceProfile::new_default("tmp".to_string(), "默认".to_string());
-        accent_draft.dark.colors.accent = Some("#10b981".to_string());
-        accent_draft.light.colors.accent = Some("#10b981".to_string());
-        assert!(!is_draft_dirty(Some(&accent_draft), None, "#10b981"));
-        accent_draft.dark.colors.accent = Some("#222222".to_string());
-        assert!(is_draft_dirty(Some(&accent_draft), None, "#10b981"));
+        assert!(!is_draft_dirty(Some(&default_draft), None));
     }
 
     #[test]

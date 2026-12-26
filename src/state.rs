@@ -4,7 +4,6 @@ use crate::models::{
 };
 use crate::services::file_ops::RenameResult;
 use crate::services::scanner::path_id;
-use crate::utils::accent::normalize_accent;
 use crate::utils::equalizer::{
     clamp_gain, create_preset_id, find_preset_gains, is_preset_name_taken, normalize_eq_gains,
     normalize_eq_settings, BAND_FREQUENCIES, MAX_CUSTOM_PRESETS,
@@ -220,7 +219,8 @@ impl PlayerState {
             } else {
                 "tray".to_string()
             },
-            accent_color: normalize_accent(&p.accent_color),
+            // 独立「主题色」入口已移除，内置默认方案固定使用默认紫（旧版残留 accentColor 不再生效）
+            accent_color: "default".to_string(),
             font_family: p.font_family,
             ui_font_scale: crate::models::normalize_ui_font_scale(p.ui_font_scale),
             playlists,

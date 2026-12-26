@@ -278,13 +278,13 @@ impl App {
         UiPalette::resolve_with_profile(
             &self.state.theme,
             self.system_dark,
-            &self.state.accent_color,
+            "default",
             self.active_appearance_profile(),
             preview_dark,
         )
     }
 
-    /// 当前实际生效的强调色十六进制值（自定义方案变体优先于全局 `accent_color`）
+    /// 当前实际生效的强调色十六进制值（未在自定义方案覆写时固定为默认紫 `"default"`）
     pub(super) fn effective_accent_hex(&self) -> String {
         if let Some(hex) = self
             .active_appearance_variant()
@@ -293,7 +293,7 @@ impl App {
         {
             return hex.to_string();
         }
-        self.state.accent_color.clone()
+        "default".to_string()
     }
 
     /// 刷新 5 个匿名挂载点的缓存列表（仅在启动、启停、刷新插件时调用，渲染零分配）
@@ -370,7 +370,7 @@ impl App {
         PluginHostContext {
             language: lang_code.to_string(),
             is_dark: self.palette.is_dark,
-            accent_color: self.state.accent_color.clone(),
+            accent_color: self.effective_accent_hex(),
             is_playing: self.state.is_playing,
             position_secs: self.state.position,
             has_lyrics: !self.state.current_lyrics.is_empty(),

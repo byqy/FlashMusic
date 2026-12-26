@@ -3003,11 +3003,12 @@ fn view_theme_gallery<'a, M: Clone + 'a>(
         return col.into();
     }
 
+    let resolved_cfg = resolve_plugin_config(pack, props.plugins_state.configs.get(&pack.id));
     for chunk in themes.chunks(cols) {
         let mut grid_row = row![].spacing(gap).width(Length::Fill);
         for th in chunk {
             let selected = active_id == Some(th.id.as_str());
-            let patch = th.resolve_patch(p.is_dark);
+            let patch = pack.resolve_theme_patch_with_vars(&th.id, p.is_dark, &resolved_cfg);
             let hex_color = |hex: &str, fallback: Color| {
                 parse_hex_rgba(hex)
                     .map(|(r, g, b, a)| Color::from_rgba8(r, g, b, a))

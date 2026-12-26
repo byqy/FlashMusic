@@ -699,6 +699,12 @@ pub fn interpolate_appearance_json(raw: &Value, vars: &HashMap<String, String>) 
                 .and_then(|rest| rest.strip_suffix('}'))
             {
                 let val = vars.get(inner.trim()).map(|v| v.trim()).unwrap_or("");
+                if val.eq_ignore_ascii_case("true") {
+                    return Value::Bool(true);
+                }
+                if val.eq_ignore_ascii_case("false") {
+                    return Value::Bool(false);
+                }
                 if let Ok(n) = val.parse::<f64>() {
                     if n.is_finite() {
                         if let Some(num) = serde_json::Number::from_f64(n) {
@@ -764,6 +770,9 @@ pub struct AppearanceVariants {
 }
 
 /// 插件清单中的单套主题声明（支持内联、外部 JSON 与深浅双态变体三种方式）
+///
+/// `appearance` 与 `variants` 保留原始 JSON `Value`，避免在 `${var.*}` 变量插值前
+/// 因数值/布尔占位符（如 `"${var.panel_opacity}"`）导致强类型反序列化失败。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PluginThemeEntry {
     /// 插件内唯一主题 ID（复用 is_valid_plugin_id）
@@ -774,11 +783,11 @@ pub struct PluginThemeEntry {
     #[serde(default)]
     pub preview: PluginThemePreview,
     #[serde(default)]
-    pub appearance: Option<Box<AppearancePatch>>,
+    pub appearance: Option<Value>,
     #[serde(default)]
     pub file: Option<String>,
     #[serde(default)]
-    pub variants: Option<AppearanceVariants>,
+    pub variants: Option<Value>,
 }
 
 /// 主题深浅属性（用于画廊徽章与筛选）
@@ -1715,6 +1724,11 @@ pub fn resolve_themes_for_pack(manifest: &PluginManifest, dir: &Path) -> Vec<Res
         return out;
     }
 
+    let default_vars: HashMap<String, String> = manifest
+        .settings
+        .iter()
+        .map(|f| (f.key.clone(), f.default.clone()))
+        .collect();
     let mut seen = std::collections::HashSet::new();
     for entry in manifest.themes.iter().take(MAX_PLUGIN_THEMES) {
         if !is_valid_plugin_id(&entry.id) || !seen.insert(entry.id.clone()) {
@@ -1722,21 +1736,17 @@ pub fn resolve_themes_for_pack(manifest: &PluginManifest, dir: &Path) -> Vec<Res
             continue;
         }
         let raw = if let Some(ref appearance) = entry.appearance {
-            match serde_json::to_value(appearance.as_ref()) {
-                Ok(v) => v,
-                Err(err) => {
-                    eprintln!("[插件主题] 主题 {} 序列化失败：{err}", entry.id);
-                    continue;
-                }
+            if !appearance.is_object() {
+                eprintln!("[插件主题] 主题 {} 的 appearance 不是对象", entry.id);
+                continue;
             }
+            appearance.clone()
         } else if let Some(ref variants) = entry.variants {
-            match serde_json::to_value(variants) {
-                Ok(v) => serde_json::json!({ "variants": v }),
-                Err(err) => {
-                    eprintln!("[插件主题] 主题 {} 变体序列化失败：{err}", entry.id);
-                    continue;
-                }
+            if !variants.is_object() {
+                eprintln!("[插件主题] 主题 {} 的 variants 不是对象", entry.id);
+                continue;
             }
+            serde_json::json!({ "variants": variants.clone() })
         } else if let Some(ref rel) = entry.file {
             let Some(path) = resolve_safe_plugin_subfile(dir, rel, &["json"], MAX_THEME_FILE_BYTES)
             else {
@@ -1765,8 +1775,13 @@ pub fn resolve_themes_for_pack(manifest: &PluginManifest, dir: &Path) -> Vec<Res
             continue;
         };
 
-        // 校验原始 JSON 可解析为合法外观补丁或深浅变体包装
-        let kind = if let Some(vars) = raw.get("variants").and_then(Value::as_object) {
+        // 先使用 setting 默认值插值再校验外观结构，同时在 ResolvedPluginTheme.raw 中保留未插值原稿
+        let validated_raw = if default_vars.is_empty() {
+            raw.clone()
+        } else {
+            interpolate_appearance_json(&raw, &default_vars)
+        };
+        let kind = if let Some(vars) = validated_raw.get("variants").and_then(Value::as_object) {
             let has_dark = vars
                 .get("dark")
                 .and_then(|v| serde_json::from_value::<AppearancePatch>(v.clone()).ok())
@@ -1787,7 +1802,7 @@ pub fn resolve_themes_for_pack(manifest: &PluginManifest, dir: &Path) -> Vec<Res
                 ThemeKind::Light
             }
         } else {
-            match serde_json::from_value::<AppearancePatch>(raw.clone()) {
+            match serde_json::from_value::<AppearancePatch>(validated_raw) {
                 Ok(patch) => ThemeKind::from_patch(&patch),
                 Err(err) => {
                     eprintln!("[插件主题] 主题 {} 外观定义解析失败：{err}", entry.id);
@@ -3799,5 +3814,69 @@ mod tests {
         assert_eq!(patch4.accent.as_deref(), Some("#6ee7a0"));
         assert_eq!(patch4.colors.accent_soft.as_deref(), Some("#6ee7a01a"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn theme_numeric_and_bool_vars_parse_in_manifest_inline_and_variants() {
+        let raw = r##"{
+            "api_version": 1,
+            "id": "numeric-vars",
+            "name": "数值与布尔变量测试",
+            "permissions": ["appearance"],
+            "settings": [
+                { "key": "panel_opacity", "label": "通透度", "type": "range", "min": 0.3, "max": 1.0, "step": 0.05, "default": "0.56" },
+                { "key": "show_sep", "label": "分隔线", "type": "toggle", "default": "false" }
+            ],
+            "themes": [
+                {
+                    "id": "inline-var",
+                    "name": "内联主题",
+                    "appearance": {
+                        "base": "dark",
+                        "surface": { "panel_opacity": "${var.panel_opacity}" },
+                        "components": { "titlebar": { "separator": "${var.show_sep}" } }
+                    }
+                },
+                {
+                    "id": "adaptive-var",
+                    "name": "变体主题",
+                    "variants": {
+                        "dark": {
+                            "base": "dark",
+                            "surface": { "panel_opacity": "${var.panel_opacity}" }
+                        },
+                        "light": {
+                            "base": "light",
+                            "surface": { "panel_opacity": "${var.panel_opacity}" },
+                            "components": { "titlebar": { "separator": "${var.show_sep}" } }
+                        }
+                    }
+                }
+            ]
+        }"##;
+        let manifest: PluginManifest = serde_json::from_str(raw).unwrap();
+        let resolved_themes = resolve_themes_for_pack(&manifest, Path::new("."));
+        assert_eq!(resolved_themes.len(), 2);
+        let pack = PluginPack {
+            id: manifest.id.clone(),
+            dir: PathBuf::from("."),
+            manifest,
+            resolved_themes,
+        };
+
+        let inline_def = pack
+            .resolve_theme_patch_with_vars("inline-var", true, &HashMap::new())
+            .unwrap();
+        assert_eq!(inline_def.surface.panel_opacity, Some(0.56));
+        assert_eq!(inline_def.components.titlebar.separator, Some(false));
+
+        let mut overrides = HashMap::new();
+        overrides.insert("panel_opacity".to_string(), "0.78".to_string());
+        overrides.insert("show_sep".to_string(), "true".to_string());
+        let var_light = pack
+            .resolve_theme_patch_with_vars("adaptive-var", false, &overrides)
+            .unwrap();
+        assert_eq!(var_light.surface.panel_opacity, Some(0.78));
+        assert_eq!(var_light.components.titlebar.separator, Some(true));
     }
 }

@@ -520,11 +520,6 @@ impl AppearanceVariant {
         self.background.normalize();
         self.colors.normalize();
     }
-
-    pub fn reset(&mut self) {
-        self.background = AppearanceBackgroundConfig::default();
-        self.colors.clear_all();
-    }
 }
 
 /// 单个自定义外观方案（深色与浅色外观通用，内部各自独立保存深/浅两套变体）
@@ -639,7 +634,6 @@ pub fn is_builtin_preset_id(id: &str) -> bool {
     id.starts_with(BUILTIN_PRESET_ID_PREFIX)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn make_core_variant(
     accent: &str,
     bg_primary: &str,
@@ -991,7 +985,6 @@ impl Default for PersistedState {
 #[derive(Debug, Clone)]
 pub struct ScanResult {
     pub tracks: Vec<Track>,
-    pub scanned: u32,
 }
 
 /// 歌词文件条目

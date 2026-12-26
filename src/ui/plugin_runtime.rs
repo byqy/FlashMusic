@@ -176,15 +176,12 @@ pub enum SearchActionKind {
 #[derive(Debug, Clone)]
 pub struct SearchActionContext {
     pub plugin_id: String,
-    pub action_id: String,
     pub item_id: Option<String>,
     pub query: String,
     pub state: serde_json::Value,
     pub kind: SearchActionKind,
     /// 缓存动作对应条目的 role=download 动作 ID（正式下载时回传）
     pub download_action_id: Option<String>,
-    /// 正式下载时回传的缓存文件绝对路径
-    pub cache_path: Option<String>,
     /// 正式下载对应的本地曲目 ID（用于忙态标记与输入校验）
     pub track_id: Option<String>,
 }
@@ -204,8 +201,6 @@ pub struct HostEffectsOutcome {
     pub source_item_removed: Option<String>,
     /// 成功导入/迁移后的本地曲目 ID
     pub imported_track_id: Option<String>,
-    /// 成功导入/迁移后的曲目标题
-    pub imported_title: Option<String>,
     /// 是否本次处理了 `replaces_path` 迁移
     pub pending_replaced: bool,
     /// 是否本次新建了 pending 缓存曲目
@@ -657,13 +652,11 @@ impl App {
         }
         let ctx = SearchActionContext {
             plugin_id: plugin_id.clone(),
-            action_id: action_id.clone(),
             item_id: Some(item_id.to_string()),
             query: query.clone(),
             state: state.clone(),
             kind,
             download_action_id,
-            cache_path: None,
             track_id: None,
         };
         let payload = serde_json::json!({
@@ -741,13 +734,11 @@ impl App {
         self.pending_download_busy = Some(track_id.to_string());
         self.search_action_in_flight = Some(SearchActionContext {
             plugin_id: meta.plugin_id.clone(),
-            action_id: meta.download_action_id.clone(),
             item_id: Some(meta.item_id.clone()),
             query: meta.query.clone(),
             state: meta.state.clone(),
             kind: SearchActionKind::PendingDownload,
             download_action_id: None,
-            cache_path: Some(cache_path),
             track_id: Some(track_id.to_string()),
         });
         true
@@ -1147,7 +1138,6 @@ impl App {
                         Some(info) => {
                             outcome.pending_replaced = true;
                             outcome.imported_track_id = Some(info.new_id.clone());
-                            outcome.imported_title = Some(info.title.clone());
                             if let Some(src) =
                                 source_item_id.or_else(|| action.and_then(|a| a.item_id.clone()))
                             {
@@ -1161,14 +1151,7 @@ impl App {
                             // 找不到对应 pending 曲目：安全回退为普通导入（不丢歌），不自动播放
                             let fallback_id = self.import_track_if_missing(&safe_path);
                             if let Some(id) = fallback_id {
-                                let title = self
-                                    .state
-                                    .tracks
-                                    .iter()
-                                    .find(|t| t.id == id)
-                                    .map(|t| t.title.clone());
                                 outcome.imported_track_id = Some(id);
-                                outcome.imported_title = title;
                                 if let Some(src) = source_item_id
                                     .or_else(|| action.and_then(|a| a.item_id.clone()))
                                 {
@@ -1305,7 +1288,6 @@ impl App {
                 outcome.imported_track_id = idx_opt
                     .map(|i| self.state.tracks[i].id.clone())
                     .or(Some(target_id));
-                outcome.imported_title = idx_opt.map(|i| self.state.tracks[i].title.clone());
                 if let Some(src) = source_item {
                     if pending_download || source_item_id.is_some() || action.is_some() {
                         outcome.source_item_removed = Some(src);

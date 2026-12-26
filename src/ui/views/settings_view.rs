@@ -1031,11 +1031,13 @@ fn view_general<'a, M: Clone + 'a>(
 
     // 2. 主题三选一（横排；深/浅卡片内显示当前绑定的配色方案名称）
     let dark_profile_name = resolve_profile_name(
+        t,
         props.appearance_profiles,
         props.appearance_dark_profile_id,
         t.appearance_default_profile,
     );
     let light_profile_name = resolve_profile_name(
+        t,
         props.appearance_profiles,
         props.appearance_light_profile_id,
         t.appearance_default_profile,
@@ -1246,8 +1248,12 @@ fn view_general<'a, M: Clone + 'a>(
     ));
     for prof in props.appearance_profiles {
         let sel = props.appearance_active_profile_id == Some(prof.id.as_str());
+        let label = t
+            .builtin_preset_name(&prof.id)
+            .map(str::to_string)
+            .unwrap_or_else(|| prof.name.clone());
         chip_items.push((
-            prof.name.clone(),
+            label,
             sel,
             (cb.on_select_appearance_profile)(Some(prof.id.clone())),
         ));
@@ -1951,12 +1957,16 @@ fn font_option_row<'a, M: Clone + 'a>(
 }
 
 fn resolve_profile_name<'a>(
+    t: &'a Texts,
     profiles: &'a [AppearanceProfile],
     id: Option<&str>,
     fallback: &'a str,
 ) -> &'a str {
     id.and_then(|target| profiles.iter().find(|prof| prof.id == target))
-        .map(|prof| prof.name.as_str())
+        .map(|prof| {
+            t.builtin_preset_name(&prof.id)
+                .unwrap_or(prof.name.as_str())
+        })
         .unwrap_or(fallback)
 }
 
@@ -2325,24 +2335,6 @@ fn view_plugins<'a, M: Clone + 'a>(
                         .color(p.text_tertiary),
                 );
             }
-        }
-        if !pack.has_command() {
-            title_row = title_row.push(
-                container(
-                    text(t.plugins_static_badge)
-                        .size(crate::ui::theme::fs(10.0))
-                        .color(p.accent),
-                )
-                .padding([1, 6])
-                .style(move |_theme: &Theme| container::Style {
-                    background: Some(Background::Color(p.accent_soft)),
-                    border: Border {
-                        radius: 4.0.into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }),
-            );
         }
         let title_toggle_btn = button(title_row)
             .width(Length::Fill)

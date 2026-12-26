@@ -82,7 +82,6 @@ pub struct PlayerState {
     pub language: String,
     pub theme: String,
     pub close_behavior: String,
-    pub accent_color: String,
     pub font_family: Option<String>,
     pub ui_font_scale: u32,
     pub playlists: Vec<Playlist>,
@@ -229,7 +228,6 @@ impl PlayerState {
                 "tray".to_string()
             },
             // 独立「主题色」入口已移除，内置默认方案固定使用默认紫（旧版残留 accentColor 不再生效）
-            accent_color: "default".to_string(),
             font_family: p.font_family,
             ui_font_scale: crate::models::normalize_ui_font_scale(p.ui_font_scale),
             playlists,
@@ -316,7 +314,7 @@ impl PlayerState {
             language: self.language.clone(),
             theme: self.theme.clone(),
             close_behavior: self.close_behavior.clone(),
-            accent_color: self.accent_color.clone(),
+            accent_color: "default".to_string(),
             font_family: self.font_family.clone(),
             ui_font_scale: crate::models::normalize_ui_font_scale(self.ui_font_scale),
             playlists: self.playlists.clone(),

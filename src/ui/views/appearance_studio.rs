@@ -417,11 +417,11 @@ pub fn view<'a, M: Clone + 'a>(
     ));
     for prof in props.profiles {
         let sel = props.active_profile_id == Some(prof.id.as_str());
-        chip_items.push((
-            prof.name.clone(),
-            sel,
-            (cb.on_select_profile)(Some(prof.id.clone())),
-        ));
+        let label = t
+            .builtin_preset_name(&prof.id)
+            .map(str::to_string)
+            .unwrap_or_else(|| prof.name.clone());
+        chip_items.push((label, sel, (cb.on_select_profile)(Some(prof.id.clone()))));
     }
     let chip_font = fs(11.0);
     let max_row_w = 332.0_f32;

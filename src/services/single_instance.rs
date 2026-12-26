@@ -52,16 +52,6 @@ pub fn is_plugin_file(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case(PLUGIN_EXTENSION))
 }
 
-/// 从命令行参数中筛选真实存在的受支持音频文件；args[0] 是 exe 路径，必须跳过
-pub fn audio_paths_from_args(args: &[String]) -> Vec<String> {
-    args.iter()
-        .skip(1)
-        .map(PathBuf::from)
-        .filter(|path| path.is_file() && is_audio_file(path))
-        .map(|path| path.to_string_lossy().to_string())
-        .collect()
-}
-
 /// 从命令行参数中筛选所有可由 FlashMusic 打开的外部文件（受支持音频 + `.fmplugin` 插件包）
 pub fn openable_paths_from_args(args: &[String]) -> Vec<String> {
     args.iter()
@@ -461,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn audio_paths_from_args_skips_exe_missing_and_non_audio() {
+    fn openable_paths_from_args_skips_exe_missing_and_invalid() {
         let dir = temp_dir("filter");
         let mp3 = dir.join("song.mp3");
         let flac = dir.join("track.FLAC");
@@ -469,22 +459,6 @@ mod tests {
         fs::write(&mp3, b"fake").unwrap();
         fs::write(&flac, b"fake").unwrap();
         fs::write(&txt, b"fake").unwrap();
-
-        let args = vec![
-            "flash-music.exe".to_string(),
-            mp3.to_string_lossy().to_string(),
-            txt.to_string_lossy().to_string(),
-            flac.to_string_lossy().to_string(),
-            dir.join("missing.mp3").to_string_lossy().to_string(),
-        ];
-
-        assert_eq!(
-            audio_paths_from_args(&args),
-            vec![
-                mp3.to_string_lossy().to_string(),
-                flac.to_string_lossy().to_string(),
-            ]
-        );
 
         let plugin = dir.join("demo.fmplugin");
         let plugin_upper = dir.join("theme.FMPLUGIN");

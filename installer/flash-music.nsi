@@ -44,6 +44,22 @@ UninstPage custom un.DataOptionPageCreate un.DataOptionPageLeave
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "Russian"
 
+LangString MsgRunningInstall ${LANG_SIMPCHINESE} "检测到 FlashMusic 正在运行，是否关闭当前运行的程序并继续安装？"
+LangString MsgRunningInstall ${LANG_ENGLISH} "FlashMusic is currently running. Close it and continue installing?"
+LangString MsgRunningInstall ${LANG_RUSSIAN} "FlashMusic сейчас запущен. Закрыть программу и продолжить установку?"
+
+LangString MsgRunningUninstall ${LANG_SIMPCHINESE} "检测到 FlashMusic 正在运行，是否关闭当前运行的程序并继续卸载？"
+LangString MsgRunningUninstall ${LANG_ENGLISH} "FlashMusic is currently running. Close it and continue uninstalling?"
+LangString MsgRunningUninstall ${LANG_RUSSIAN} "FlashMusic сейчас запущен. Закрыть программу и продолжить удаление?"
+
+LangString MsgKillFailed ${LANG_SIMPCHINESE} "无法自动关闭 FlashMusic，请手动从系统托盘退出后重试。"
+LangString MsgKillFailed ${LANG_ENGLISH} "Unable to close FlashMusic automatically. Please exit it from the system tray and try again."
+LangString MsgKillFailed ${LANG_RUSSIAN} "Не удалось автоматически закрыть FlashMusic. Закройте программу в системном трее и повторите попытку."
+
+LangString MsgDeleteAppData ${LANG_SIMPCHINESE} "同时删除应用数据（歌单、收藏、播放记录与设置）"
+LangString MsgDeleteAppData ${LANG_ENGLISH} "Also delete application data (playlists, favorites, history, and settings)"
+LangString MsgDeleteAppData ${LANG_RUSSIAN} "Также удалить данные приложения (плейлисты, избранное, историю и настройки)"
+
 Var DeleteAppDataCheckbox
 Var DeleteAppDataState
 
@@ -53,10 +69,10 @@ Function .onInit
   Pop $0
   Pop $1
   ${If} $0 == 0
-    MessageBox MB_ICONQUESTION|MB_YESNO "检测到 FlashMusic 正在运行，是否关闭当前运行的程序并继续安装？" IDYES close_running
+    MessageBox MB_ICONQUESTION|MB_YESNO /SD IDYES "$(MsgRunningInstall)" IDYES close_running
     Abort
   close_running:
-    nsExec::ExecToStack 'taskkill /F /IM "${EXE_NAME}"'
+    nsExec::ExecToStack 'taskkill /F /T /IM "${EXE_NAME}"'
     Pop $0
     Pop $1
     Sleep 600
@@ -64,25 +80,32 @@ Function .onInit
     Pop $0
     Pop $1
     ${If} $0 == 0
-      MessageBox MB_ICONSTOP|MB_OK "无法自动关闭 FlashMusic，请手动从系统托盘退出后重试。"
+      MessageBox MB_ICONSTOP|MB_OK "$(MsgKillFailed)"
       Abort
     ${EndIf}
   ${EndIf}
 FunctionEnd
 
 Function un.onInit
-  ; 卸载前同样检测运行态并询问是否自动关闭
+  ; 卸载前同样检测运行态并询问是否自动关闭，并校验进程确实退出
   nsExec::ExecToStack 'cmd /C tasklist /FI "IMAGENAME eq ${EXE_NAME}" | find /I "${EXE_NAME}"'
   Pop $0
   Pop $1
   ${If} $0 == 0
-    MessageBox MB_ICONQUESTION|MB_YESNO "检测到 FlashMusic 正在运行，是否关闭当前运行的程序并继续卸载？" IDYES un_close_running
+    MessageBox MB_ICONQUESTION|MB_YESNO /SD IDYES "$(MsgRunningUninstall)" IDYES un_close_running
     Abort
   un_close_running:
-    nsExec::ExecToStack 'taskkill /F /IM "${EXE_NAME}"'
+    nsExec::ExecToStack 'taskkill /F /T /IM "${EXE_NAME}"'
     Pop $0
     Pop $1
     Sleep 600
+    nsExec::ExecToStack 'cmd /C tasklist /FI "IMAGENAME eq ${EXE_NAME}" | find /I "${EXE_NAME}"'
+    Pop $0
+    Pop $1
+    ${If} $0 == 0
+      MessageBox MB_ICONSTOP|MB_OK "$(MsgKillFailed)"
+      Abort
+    ${EndIf}
   ${EndIf}
 FunctionEnd
 
@@ -147,7 +170,7 @@ Function un.DataOptionPageCreate
   ${If} $0 == error
     Abort
   ${EndIf}
-  ${NSD_CreateCheckbox} 0 12u 100% 14u "同时删除应用数据（歌单、收藏、播放记录与设置）"
+  ${NSD_CreateCheckbox} 0 12u 100% 14u "$(MsgDeleteAppData)"
   Pop $DeleteAppDataCheckbox
   ${NSD_Uncheck} $DeleteAppDataCheckbox
   nsDialogs::Show

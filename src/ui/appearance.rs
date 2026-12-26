@@ -444,9 +444,13 @@ impl App {
             .appearance
             .active_profile(is_dark)
             .map(|p| {
-                let candidate = format!("{} {}", p.name, self.texts.appearance_copy_suffix);
+                let base_name = self
+                    .texts
+                    .builtin_preset_name(&p.id)
+                    .unwrap_or(p.name.as_str());
+                let candidate = format!("{} {}", base_name, self.texts.appearance_copy_suffix);
                 if self.state.appearance.is_name_taken(&candidate, None) {
-                    self.state.appearance.unique_profile_name(&p.name)
+                    self.state.appearance.unique_profile_name(base_name)
                 } else {
                     candidate
                 }

@@ -145,23 +145,12 @@ pub fn scan_folders_sync_with_cache(
             tracks.push(track_from_path_with_cache(&path, known_durations));
         }
     }
-    let scanned = tracks.len() as u32;
-    ScanResult { tracks, scanned }
+    ScanResult { tracks }
 }
 
 /// 同步扫描文件夹列表（兼容直接传入单曲路径，供 backfill_durations 复用）
 pub fn scan_folders_sync(folders: &[String]) -> ScanResult {
     scan_folders_sync_with_cache(folders, None)
-}
-
-/// 异步扫描文件夹（在阻塞线程池执行，绝不阻塞 UI 主线程）
-pub async fn scan_folders_async(folders: Vec<String>) -> ScanResult {
-    tokio::task::spawn_blocking(move || scan_folders_sync(&folders))
-        .await
-        .unwrap_or(ScanResult {
-            tracks: Vec::new(),
-            scanned: 0,
-        })
 }
 
 /// 异步扫描文件夹并同时在后台线程池校验已有曲目磁盘存在性（复用已知时长跳过重复 lofty 解析）
@@ -177,25 +166,7 @@ pub async fn scan_folders_with_missing_check_async(
         (scan, pairs)
     })
     .await
-    .unwrap_or_else(|_| {
-        (
-            ScanResult {
-                tracks: Vec::new(),
-                scanned: 0,
-            },
-            Vec::new(),
-        )
-    })
-}
-
-/// 扫描「打开方式」传入的精确音频文件路径（不递归）
-pub fn scan_files_sync(paths: &[String]) -> Vec<Track> {
-    paths
-        .iter()
-        .map(PathBuf::from)
-        .filter(|path| path.is_file() && is_audio_file(path))
-        .map(|path| track_from_path(&path))
-        .collect()
+    .unwrap_or_else(|_| (ScanResult { tracks: Vec::new() }, Vec::new()))
 }
 
 fn is_lyric_file(path: &Path) -> bool {
@@ -265,13 +236,6 @@ pub fn scan_lyric_folders_sync(folders: &[String]) -> Vec<LyricFile> {
         }
     }
     files
-}
-
-/// 异步扫描歌词文件夹
-pub async fn scan_lyric_folders_async(folders: Vec<String>) -> Vec<LyricFile> {
-    tokio::task::spawn_blocking(move || scan_lyric_folders_sync(&folders))
-        .await
-        .unwrap_or_default()
 }
 
 /// 批量检查磁盘路径是否存在

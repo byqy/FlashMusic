@@ -220,7 +220,7 @@ fn default_setting_type() -> String {
 }
 
 // ============================================================================
-// 3. 通用声明式 UI 原语（Generic UI Schema）
+// 2. 通用声明式 UI 原语（Generic UI Schema）
 // ============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -391,7 +391,7 @@ fn default_modal_height() -> f32 {
 }
 
 // ============================================================================
-// 4. 受控宿主指令（HostEffect）与通信信封
+// 3. 受控宿主指令（HostEffect）与通信信封
 // ============================================================================
 
 /// 插件请求宿主执行的标准化受控指令
@@ -558,7 +558,7 @@ pub enum PluginStreamEvent {
 }
 
 // ============================================================================
-// 5. 插件清单与扫描器
+// 4. 插件清单与扫描器
 // ============================================================================
 
 fn default_api_version() -> u32 {
@@ -587,7 +587,7 @@ pub struct PluginManifest {
     pub description: Option<LocalizedText>,
     #[serde(default)]
     pub permissions: Vec<Permission>,
-    /// 可执行入口命令；省略时表示纯声明式插件（零子进程开销）
+    /// 可执行入口命令（至少 1 项，缺省或为空的插件包将被扫描器跳过）
     #[serde(default)]
     pub command: Vec<String>,
     #[serde(default = "default_timeout_ms")]
@@ -775,16 +775,6 @@ pub fn ensure_plugins_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-/// 联网缓存根目录（%LOCALAPPDATA%\xyz.byqy.flashmusic\online_cache）
-pub fn online_cache_root() -> Result<PathBuf, String> {
-    let local = std::env::var_os("LOCALAPPDATA")
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| "无法获取 LOCALAPPDATA 环境变量".to_string())?;
-    Ok(PathBuf::from(local)
-        .join("xyz.byqy.flashmusic")
-        .join("online_cache"))
-}
-
 /// 指定插件的独立持久缓存目录（不随插件卸载删除，避免用户缓存曲目丢失）
 pub fn plugin_cache_dir(plugin_id: &str) -> Result<PathBuf, String> {
     let local = std::env::var_os("LOCALAPPDATA")
@@ -874,7 +864,7 @@ pub fn scan_plugins() -> Vec<PluginPack> {
 }
 
 /// 选择当前在线搜索提供者：按扫描顺序（插件目录名/ID 升序）取第一个
-/// 「已启用 + `online_search == true` + 配置了可执行命令」的插件。
+/// 「已启用 + `online_search == true` + `online_library == true` + 配置了可执行命令」的插件。
 /// 没有可用提供者时返回 `None`，宿主所有在线搜索入口均不出现。
 pub fn select_online_search_provider<'a>(
     packs: &'a [PluginPack],
@@ -906,7 +896,7 @@ pub fn resolve_plugin_config(
 }
 
 // ============================================================================
-// 6. 安全校验工具（路径防穿越、歌词校验）
+// 5. 安全校验工具（路径防穿越、歌词校验）
 // ============================================================================
 
 /// 校验插件请求导入的音频文件路径必须位于任一授权目录内，且为受支持的音频格式
@@ -994,7 +984,7 @@ pub fn validate_lyric_content(lrc: &str) -> Result<(), String> {
 }
 
 // ============================================================================
-// 7. NDJSON 解析与安全子进程执行器
+// 6. NDJSON 解析与安全子进程执行器
 // ============================================================================
 
 /// 单行 NDJSON 解析结果
@@ -1110,7 +1100,7 @@ async fn run_plugin_process(
         .manifest
         .command
         .split_first()
-        .ok_or_else(|| "该插件为纯声明式插件，未配置可执行命令".to_string())?;
+        .ok_or_else(|| "插件未配置可执行命令".to_string())?;
 
     let resolved_program = resolve_plugin_command(&plugin.dir, program)?;
 
@@ -1352,7 +1342,7 @@ pub async fn invoke_plugin_hook_streaming(
 }
 
 // ============================================================================
-// 8. 压缩包安全解压安装与卸载（仅限 .fmplugin）
+// 7. 压缩包安全解压安装与卸载（仅限 .fmplugin）
 // ============================================================================
 
 /// 插件压缩包安装/升级结果
@@ -1687,7 +1677,7 @@ pub fn uninstall_plugin(plugin_id: &str) -> Result<(), String> {
 }
 
 // ============================================================================
-// 8.5 官方预制 / 推荐插件目录（在线按需下载，不随主安装包捆绑）
+// 7.5 官方预制 / 推荐插件目录（在线按需下载，不随主安装包捆绑）
 // ============================================================================
 
 /// 预制推荐插件元信息（支持一键下载安装与 GitHub Releases 检查更新）
@@ -1750,7 +1740,7 @@ pub fn find_preset_plugin(id: &str) -> Option<&'static PresetPlugin> {
 }
 
 // ============================================================================
-// 9. 单元测试
+// 8. 单元测试
 // ============================================================================
 
 #[cfg(test)]
@@ -1787,7 +1777,7 @@ mod tests {
     fn scan_plugins_loads_interactive_and_skips_invalid_plugins() {
         let root = unique_temp_dir("fm-plugin-scan");
 
-        // 1. 纯声明式外观插件已不再支持（无 command 应跳过）
+        // 1. 无 command 的插件包不再支持（应被扫描器跳过）
         let theme_dir = root.join("aurora-night");
         fs::create_dir_all(&theme_dir).unwrap();
         fs::write(

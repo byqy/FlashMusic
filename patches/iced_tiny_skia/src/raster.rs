@@ -69,6 +69,7 @@ impl Pipeline {
                 filter_method,
                 opacity,
                 pixels,
+                clip_mask,
                 &mut col_lut,
             );
             return;
@@ -109,7 +110,8 @@ fn div_255(v: u32) -> u32 {
     (v + 1 + (v >> 8)) >> 8
 }
 
-/// 轴对齐脏区裁剪拷贝：仅遍历 physical_bounds ∩ clip_bounds ∩ target 的整数矩形
+/// 轴对齐脏区裁剪拷贝：仅遍历 physical_bounds ∩ clip_bounds ∩ target 的整数矩形，并严格遵守 clip_mask
+#[allow(clippy::too_many_arguments)]
 fn blit_clipped(
     src: &Entry,
     physical_bounds: Rectangle,
@@ -117,6 +119,7 @@ fn blit_clipped(
     filter_method: raster::FilterMethod,
     opacity: f32,
     pixels: &mut tiny_skia::PixmapMut<'_>,
+    clip_mask: Option<&tiny_skia::Mask>,
     col_lut: &mut Vec<(usize, usize, u32)>,
 ) {
     let dst_w = pixels.width() as usize;
@@ -126,6 +129,10 @@ fn blit_clipped(
     if dst_w == 0 || dst_h == 0 || src_w == 0 || src_h == 0 {
         return;
     }
+
+    let mask_data = clip_mask
+        .filter(|m| m.width() as usize == dst_w && m.height() as usize == dst_h)
+        .map(|m| m.data());
 
     let dx0 = physical_bounds.x.max(clip_bounds.x).max(0.0).floor() as usize;
     let dy0 = physical_bounds.y.max(clip_bounds.y).max(0.0).floor() as usize;
@@ -178,7 +185,46 @@ fn blit_clipped(
                 .clamp(0.0, max_sy) as usize;
             let src_row = sy * src_w * 4;
             let dst_row = dy * dst_w * 4;
-            if full_opaque {
+            if let Some(mask) = mask_data {
+                let mask_row = &mask[dy * dst_w..(dy + 1) * dst_w];
+                for (i, &(sx, _, _)) in col_lut.iter().enumerate() {
+                    let dx = dx0 + i;
+                    let ma = mask_row[dx];
+                    if ma == 0 {
+                        continue;
+                    }
+                    let si = src_row + sx * 4;
+                    let di = dst_row + dx * 4;
+                    if ma == 255 {
+                        if full_opaque {
+                            dst_bytes[di..di + 4]
+                                .copy_from_slice(&src_bytes[si..si + 4]);
+                        } else {
+                            blend_over_pixel(
+                                &mut dst_bytes[di..di + 4],
+                                [
+                                    src_bytes[si],
+                                    src_bytes[si + 1],
+                                    src_bytes[si + 2],
+                                    src_bytes[si + 3],
+                                ],
+                                op_255,
+                            );
+                        }
+                    } else {
+                        blend_over_pixel(
+                            &mut dst_bytes[di..di + 4],
+                            [
+                                src_bytes[si],
+                                src_bytes[si + 1],
+                                src_bytes[si + 2],
+                                src_bytes[si + 3],
+                            ],
+                            div_255(op_255 * ma as u32),
+                        );
+                    }
+                }
+            } else if full_opaque {
                 for (i, &(sx, _, _)) in col_lut.iter().enumerate() {
                     let si = src_row + sx * 4;
                     let di = dst_row + (dx0 + i) * 4;
@@ -225,8 +271,20 @@ fn blit_clipped(
         let r0 = y0 * src_w * 4;
         let r1 = y1 * src_w * 4;
         let dst_row = dy * dst_w * 4;
+        let mask_row = mask_data.map(|m| &m[dy * dst_w..(dy + 1) * dst_w]);
 
         for (i, &(ox0, ox1, fx)) in col_lut.iter().enumerate() {
+            let dx = dx0 + i;
+            let ma = if let Some(mrow) = mask_row {
+                let m = mrow[dx];
+                if m == 0 {
+                    continue;
+                }
+                m
+            } else {
+                255
+            };
+
             let ifx = 256 - fx;
             let p00 = r0 + ox0;
             let p10 = r0 + ox1;
@@ -237,15 +295,20 @@ fn blit_clipped(
             let g = bilerp_ch(src_bytes[p00 + 1], src_bytes[p10 + 1], src_bytes[p01 + 1], src_bytes[p11 + 1], fx, ifx, fy, ify);
             let r = bilerp_ch(src_bytes[p00 + 2], src_bytes[p10 + 2], src_bytes[p01 + 2], src_bytes[p11 + 2], fx, ifx, fy, ify);
 
-            let di = dst_row + (dx0 + i) * 4;
-            if full_opaque {
+            let di = dst_row + dx * 4;
+            if ma == 255 && full_opaque {
                 dst_bytes[di] = b;
                 dst_bytes[di + 1] = g;
                 dst_bytes[di + 2] = r;
                 dst_bytes[di + 3] = 255;
             } else {
                 let a = bilerp_ch(src_bytes[p00 + 3], src_bytes[p10 + 3], src_bytes[p01 + 3], src_bytes[p11 + 3], fx, ifx, fy, ify);
-                blend_over_pixel(&mut dst_bytes[di..di + 4], [b, g, r, a], op_255);
+                let eff_op = if ma == 255 {
+                    op_255
+                } else {
+                    div_255(op_255 * ma as u32)
+                };
+                blend_over_pixel(&mut dst_bytes[di..di + 4], [b, g, r, a], eff_op);
             }
         }
     }
@@ -397,6 +460,7 @@ mod tests {
             raster::FilterMethod::Linear,
             1.0,
             &mut dst_mut,
+            None,
             &mut lut,
         );
 
@@ -436,6 +500,7 @@ mod tests {
             raster::FilterMethod::Nearest,
             0.5,
             &mut dst_mut,
+            None,
             &mut lut,
         );
 
@@ -446,5 +511,62 @@ mod tests {
         assert_eq!(p0[1], 0);
         // 脏区外像素未被改动
         assert_eq!(&dst.data()[(3 * 4 + 3) * 4..], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn blit_clipped_strictly_respects_clip_mask_on_fractional_bounds() {
+        let src = make_entry(4, 4, [240, 200, 120, 255]);
+        let frac_clip = Rectangle::new(
+            iced_graphics::core::Point::new(2.75, 3.75),
+            Size::new(4.5, 4.5),
+        );
+        let mut mask = tiny_skia::Mask::new(10, 10).unwrap();
+        crate::engine::adjust_clip_mask(&mut mask, frac_clip);
+        let mask_bytes = mask.data().to_vec();
+
+        for method in [raster::FilterMethod::Linear, raster::FilterMethod::Nearest] {
+            let mut dst = tiny_skia::Pixmap::new(10, 10).unwrap();
+            let mut dst_mut = dst.as_mut();
+            let sentinel = [17u8, 29, 43, 255];
+            for px in dst_mut.data_mut().chunks_exact_mut(4) {
+                px.copy_from_slice(&sentinel);
+            }
+            let mut lut = Vec::new();
+
+            blit_clipped(
+                &src,
+                Rectangle::new(
+                    iced_graphics::core::Point::ORIGIN,
+                    Size::new(10.0, 10.0),
+                ),
+                frac_clip,
+                method,
+                1.0,
+                &mut dst_mut,
+                Some(&mask),
+                &mut lut,
+            );
+
+            let data = dst.data();
+            for y in 0..10usize {
+                for x in 0..10usize {
+                    let idx = y * 10 + x;
+                    let i = idx * 4;
+                    if mask_bytes[idx] == 0 {
+                        assert_eq!(
+                            &data[i..i + 4],
+                            &sentinel,
+                            "method={method:?} 遮罩外像素 ({x}, {y}) 不得被 blit_clipped 改写"
+                        );
+                    } else if mask_bytes[idx] == 255 {
+                        assert_eq!(
+                            &data[i..i + 4],
+                            &[120, 200, 240, 255],
+                            "method={method:?} 遮罩内像素 ({x}, {y}) 应写入源像素"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

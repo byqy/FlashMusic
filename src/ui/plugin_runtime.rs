@@ -250,8 +250,13 @@ impl App {
         }
     }
 
-    /// 当前启用的自定义外观方案（深浅通用，None 表示使用内置默认）
+    /// 当前启用的自定义外观方案（浮窗打开且存在草稿时返回实时预览草稿，否则返回已保存方案）
     pub(super) fn active_appearance_profile(&self) -> Option<&AppearanceProfile> {
+        if self.appearance_window.is_some() {
+            if let Some(ref draft) = self.appearance_draft {
+                return Some(draft);
+            }
+        }
         self.state.appearance.active_profile()
     }
 

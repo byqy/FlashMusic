@@ -846,10 +846,9 @@ impl App {
             .unwrap_or_else(|| AppearanceBase::from_is_dark(self.effective_is_dark()));
         let active_profile_id = self.state.appearance.active_profile_id();
         let active_variant = self
-            .state
-            .appearance
-            .active_profile()
+            .active_appearance_profile()
             .map(|p| p.variant(preview_base.is_dark()));
+        let has_unsaved_changes = self.is_appearance_draft_dirty();
         let wallpaper_missing = active_variant.is_some_and(|v| {
             v.background.mode == BackgroundMode::Wallpaper && self.active_bg_handle.is_none()
         });
@@ -882,6 +881,7 @@ impl App {
                 naming_mode: self.appearance_naming_mode.as_ref(),
                 name_input: &self.appearance_name_input,
                 name_error: self.appearance_name_error,
+                has_unsaved_changes,
                 scrollbar_visible: scroll_vis,
             },
             appearance_studio::AppearanceStudioCallbacks {
@@ -889,7 +889,7 @@ impl App {
                 on_close: Message::CloseAppearanceStudio,
                 on_switch_base: Message::AppearanceSwitchPreviewBase,
                 on_select_profile: Message::AppearanceSelectProfile,
-                on_start_create: Message::AppearanceStartCreate,
+                on_save_profile: Message::AppearanceSaveProfile,
                 on_start_save_as: Message::AppearanceStartSaveAs,
                 on_start_rename: Message::AppearanceStartRename,
                 on_name_input: Message::AppearanceNameInput,

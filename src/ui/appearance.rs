@@ -118,6 +118,26 @@ pub fn render_background_layer(handle: &iced_image::Handle) -> Element<'_, Messa
         .into()
 }
 
+/// 计算给定方案草稿与已保存方案（或内置默认基线）是否存在未保存改动（对比深浅双变体）
+pub fn is_draft_dirty(
+    draft: Option<&AppearanceProfile>,
+    saved: Option<&AppearanceProfile>,
+    accent_color: &str,
+) -> bool {
+    let Some(draft) = draft else {
+        return false;
+    };
+    let baseline = saved.cloned().unwrap_or_else(|| {
+        let mut p = AppearanceProfile::new_default(String::new(), String::new());
+        if accent_color != "default" {
+            p.dark.colors.accent = Some(accent_color.to_string());
+            p.light.colors.accent = Some(accent_color.to_string());
+        }
+        p
+    });
+    draft.dark != baseline.dark || draft.light != baseline.light
+}
+
 impl App {
     /// 获取当前编辑的目标基底（浮窗打开时优先取预览轨）
     pub(super) fn studio_base(&self) -> AppearanceBase {
@@ -125,32 +145,60 @@ impl App {
             .unwrap_or_else(|| AppearanceBase::from_is_dark(self.effective_is_dark()))
     }
 
-    /// 确保存在可编辑的自定义方案：若当前处于内置默认上，自动新建一套深浅通用方案并激活
-    pub(super) fn ensure_editable_profile_for_studio(&mut self) -> Result<String, &'static str> {
-        if let Some(id) = self.state.appearance.active_profile_id() {
-            let id = id.to_string();
-            if self.state.appearance.find_profile(&id).is_some() {
-                return Ok(id);
-            }
-        }
-        if self.state.appearance.profiles.len() >= MAX_APPEARANCE_PROFILES {
-            return Err(self.texts.appearance_profile_limit);
-        }
-        let name = self
-            .state
-            .appearance
-            .unique_profile_name(self.texts.appearance_custom_prefix);
-        let mut prof = AppearanceProfile::new_default(create_profile_id(), name);
+    /// 构建当前方案的默认基线草稿（不修改 `self.state.appearance`）
+    pub(super) fn make_default_studio_draft(&self) -> AppearanceProfile {
+        let mut prof = AppearanceProfile::new_default(
+            create_profile_id(),
+            self.texts.appearance_default_profile.to_string(),
+        );
         if self.state.accent_color != "default" {
             prof.dark.colors.accent = Some(self.state.accent_color.clone());
             prof.light.colors.accent = Some(self.state.accent_color.clone());
         }
-        let id = prof.id.clone();
-        self.state.appearance.profiles.push(prof);
-        self.state
+        prof
+    }
+
+    /// 确保存在内存编辑草稿（若尚无则从已保存方案或默认基线克隆），绝不写入 `state.appearance` 或落盘
+    pub(super) fn ensure_studio_draft_mut(&mut self) -> &mut AppearanceProfile {
+        if self.appearance_draft.is_none() {
+            let seed = self
+                .state
+                .appearance
+                .active_profile()
+                .cloned()
+                .unwrap_or_else(|| self.make_default_studio_draft());
+            self.appearance_draft = Some(seed);
+        }
+        self.appearance_draft.as_mut().expect("草稿已初始化")
+    }
+
+    /// 判断当前调色浮窗草稿相对已保存方案是否存在未保存改动
+    pub(super) fn is_appearance_draft_dirty(&self) -> bool {
+        is_draft_dirty(
+            self.appearance_draft.as_ref(),
+            self.state.appearance.active_profile(),
+            &self.state.accent_color,
+        )
+    }
+
+    /// 打开「另存为」内联命名栏并聚焦输入框
+    pub(super) fn start_studio_save_as(&mut self) -> Task<Message> {
+        let seed = self
+            .state
             .appearance
-            .set_active_profile_id(Some(id.clone()));
-        Ok(id)
+            .active_profile()
+            .map(|p| format!("{} {}", p.name, self.texts.appearance_copy_suffix))
+            .unwrap_or_else(|| {
+                self.state
+                    .appearance
+                    .unique_profile_name(self.texts.appearance_custom_prefix)
+            });
+        self.appearance_naming_mode = Some(AppearanceNamingMode::SavingAs);
+        self.appearance_name_input = seed;
+        self.appearance_name_error = None;
+        iced::widget::text_input::focus(
+            crate::ui::views::appearance_studio::studio_profile_name_input_id(),
+        )
     }
 
     /// 异步同步当前激活外观方案在当前深/浅态下的背景图（纯色/托盘态立即释放内存，壁纸使用文件签名去重）
@@ -162,12 +210,7 @@ impl App {
             return Task::none();
         }
         let is_dark = self.effective_is_dark();
-        let Some(variant) = self
-            .state
-            .appearance
-            .active_profile()
-            .map(|p| p.variant(is_dark))
-        else {
+        let Some(variant) = self.active_appearance_profile().map(|p| p.variant(is_dark)) else {
             self.bg_load_gen = self.bg_load_gen.wrapping_add(1);
             self.active_bg_handle = None;
             return Task::none();
@@ -239,28 +282,21 @@ impl App {
         self.appearance_picker_hex = hex;
     }
 
-    /// 将浮窗取色器颜色写入当前方案当前模式的选中色槽（必要时自动新建通用方案）
-    pub(super) fn apply_studio_slot_color(&mut self, hex: String, persist: bool) {
+    /// 将浮窗取色器颜色写入内存草稿（仅实时预览，不自动保存至 `state.json`）
+    pub(super) fn apply_studio_slot_color(&mut self, hex: String, sync_chrome: bool) {
         let Some(slot) = self.appearance_selected_slot else {
             return;
         };
         let is_dark = self.studio_base().is_dark();
-        let id = match self.ensure_editable_profile_for_studio() {
-            Ok(id) => id,
-            Err(err) => {
-                self.show_toast(err.to_string(), "error");
-                return;
-            }
-        };
-        if let Some(prof) = self.state.appearance.find_profile_mut(&id) {
-            prof.variant_mut(is_dark).colors.set(slot, Some(hex));
-        }
+        self.ensure_studio_draft_mut()
+            .variant_mut(is_dark)
+            .colors
+            .set(slot, Some(hex));
         self.palette = self.resolve_current_palette();
         self.cached_iced_theme = self.palette.to_iced_theme();
         self.push_desktop_lyrics_snapshot();
-        if persist {
+        if sync_chrome {
             self.sync_tray_and_taskbar(true);
-            crate::storage::save_state_async(self.state.to_persisted());
         }
     }
 
@@ -271,7 +307,7 @@ impl App {
         self.appearance_name_error = None;
     }
 
-    /// 处理浮窗确认新建/另存为/重命名方案
+    /// 处理浮窗确认另存为/重命名方案
     pub(super) fn confirm_studio_naming(&mut self) -> Task<Message> {
         let Some(mode) = self.appearance_naming_mode.clone() else {
             return Task::none();
@@ -289,55 +325,42 @@ impl App {
             self.appearance_name_error = Some(self.texts.appearance_name_exists);
             return Task::none();
         }
+        let mut saved_toast = false;
         match mode {
-            AppearanceNamingMode::Creating => {
-                if self.state.appearance.profiles.len() >= MAX_APPEARANCE_PROFILES {
-                    self.appearance_name_error = Some(self.texts.appearance_profile_limit);
-                    return Task::none();
-                }
-                let mut prof = AppearanceProfile::new_default(create_profile_id(), name);
-                if self.state.accent_color != "default" {
-                    prof.dark.colors.accent = Some(self.state.accent_color.clone());
-                    prof.light.colors.accent = Some(self.state.accent_color.clone());
-                }
-                let id = prof.id.clone();
-                self.state.appearance.profiles.push(prof);
-                self.state.appearance.set_active_profile_id(Some(id));
-            }
             AppearanceNamingMode::SavingAs => {
                 if self.state.appearance.profiles.len() >= MAX_APPEARANCE_PROFILES {
                     self.appearance_name_error = Some(self.texts.appearance_profile_limit);
                     return Task::none();
                 }
                 let mut prof = self
-                    .state
-                    .appearance
-                    .active_profile()
+                    .active_appearance_profile()
                     .cloned()
-                    .unwrap_or_else(|| {
-                        let mut p =
-                            AppearanceProfile::new_default(create_profile_id(), name.clone());
-                        if self.state.accent_color != "default" {
-                            p.dark.colors.accent = Some(self.state.accent_color.clone());
-                            p.light.colors.accent = Some(self.state.accent_color.clone());
-                        }
-                        p
-                    });
+                    .unwrap_or_else(|| self.make_default_studio_draft());
                 prof.id = create_profile_id();
                 prof.name = name;
                 let id = prof.id.clone();
+                self.appearance_draft = Some(prof.clone());
                 self.state.appearance.profiles.push(prof);
                 self.state.appearance.set_active_profile_id(Some(id));
+                saved_toast = true;
             }
             AppearanceNamingMode::Renaming(id) => {
                 if let Some(prof) = self.state.appearance.find_profile_mut(&id) {
-                    prof.name = name;
+                    prof.name = name.clone();
+                }
+                if let Some(ref mut draft) = self.appearance_draft {
+                    if draft.id == id {
+                        draft.name = name;
+                    }
                 }
             }
         }
         self.clear_studio_naming();
         self.refresh_visuals();
         crate::storage::save_state_async(self.state.to_persisted());
+        if saved_toast {
+            self.show_toast(self.texts.appearance_save_ok.to_string(), "success");
+        }
         self.sync_appearance_background()
     }
 }
@@ -388,5 +411,39 @@ mod tests {
         assert!(process_appearance_background(&path, 18.0, 0.2, true).is_some());
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn draft_dirty_detects_dark_and_light_changes_and_resets_cleanly() {
+        let saved = AppearanceProfile::new_default("p1".to_string(), "方案一".to_string());
+        let mut draft = saved.clone();
+        assert!(!is_draft_dirty(Some(&draft), Some(&saved), "default"));
+        assert!(!is_draft_dirty(None, Some(&saved), "default"));
+
+        // 仅修改浅色变体也应识别为有未保存改动
+        draft.light.colors.accent = Some("#ff5500".to_string());
+        assert!(is_draft_dirty(Some(&draft), Some(&saved), "default"));
+
+        // 模拟「重置当前方案」：从已保存方案重新克隆
+        draft = saved.clone();
+        assert!(!is_draft_dirty(Some(&draft), Some(&saved), "default"));
+
+        // 基于默认基线（saved = None）修改后同样为脏，改回默认后恢复干净
+        let mut default_draft =
+            AppearanceProfile::new_default("tmp".to_string(), "默认".to_string());
+        assert!(!is_draft_dirty(Some(&default_draft), None, "default"));
+        default_draft.dark.background.mode = BackgroundMode::Wallpaper;
+        assert!(is_draft_dirty(Some(&default_draft), None, "default"));
+        default_draft.dark.background.mode = BackgroundMode::Solid;
+        assert!(!is_draft_dirty(Some(&default_draft), None, "default"));
+
+        // 全局强调色非 default 时，应以该强调色为默认基线
+        let mut accent_draft =
+            AppearanceProfile::new_default("tmp".to_string(), "默认".to_string());
+        accent_draft.dark.colors.accent = Some("#10b981".to_string());
+        accent_draft.light.colors.accent = Some("#10b981".to_string());
+        assert!(!is_draft_dirty(Some(&accent_draft), None, "#10b981"));
+        accent_draft.dark.colors.accent = Some("#222222".to_string());
+        assert!(is_draft_dirty(Some(&accent_draft), None, "#10b981"));
     }
 }

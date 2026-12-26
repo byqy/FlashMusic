@@ -108,6 +108,23 @@ impl Renderer {
 
         for &region in damage {
             let region = region * scale_factor;
+            let x0 = region.x.floor().max(0.0);
+            let y0 = region.y.floor().max(0.0);
+            let x1 = (region.x + region.width)
+                .ceil()
+                .min(physical_size.width as f32);
+            let y1 = (region.y + region.height)
+                .ceil()
+                .min(physical_size.height as f32);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let region = Rectangle {
+                x: x0,
+                y: y0,
+                width: x1 - x0,
+                height: y1 - y0,
+            };
 
             let path = tiny_skia::PathBuilder::from_rect(
                 tiny_skia::Rect::from_xywh(
@@ -415,4 +432,86 @@ impl core::svg::Renderer for Renderer {
 
 impl compositor::Default for Renderer {
     type Compositor = window::Compositor;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::image as core_image;
+    use crate::core::renderer::Quad;
+    use crate::core::{
+        Border, Image, Renderer as CoreRenderer, Shadow, Size,
+    };
+
+    #[test]
+    fn partial_damage_at_fractional_dpi_matches_full_redraw_over_translucent_panel(
+    ) {
+        let viewport = Viewport::with_physical_size(Size::new(100, 80), 1.25);
+        let logical = viewport.logical_size();
+
+        // 构造带对比色块的不透明壁纸纹理，确保任何未被半透明面板混合的 1px 细线都立刻暴露
+        let mut rgba = Vec::with_capacity(64 * 64 * 4);
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let checker = ((x / 4) + (y / 4)) % 2 == 0;
+                if checker {
+                    rgba.extend_from_slice(&[240, 60, 40, 255]);
+                } else {
+                    rgba.extend_from_slice(&[30, 180, 250, 255]);
+                }
+            }
+        }
+        let handle = core_image::Handle::from_rgba(64, 64, rgba);
+
+        let mut renderer = Renderer::new(Font::DEFAULT, Pixels(14.0));
+        renderer.clear();
+        renderer.start_layer(Rectangle::with_size(logical));
+        core_image::Renderer::draw_image(
+            &mut renderer,
+            Image::new(handle),
+            Rectangle::with_size(logical),
+        );
+        renderer.fill_quad(
+            Quad {
+                bounds: Rectangle::with_size(logical),
+                border: Border::default(),
+                shadow: Shadow::default(),
+            },
+            Background::Color(Color::from_rgba(0.95, 0.96, 0.99, 0.55)),
+        );
+        renderer.end_layer();
+
+        let bg = Color::BLACK;
+        let mut full_pixmap = tiny_skia::Pixmap::new(100, 80).unwrap();
+        let mut clip_mask = tiny_skia::Mask::new(100, 80).unwrap();
+        renderer.draw(
+            &mut full_pixmap.as_mut(),
+            &mut clip_mask,
+            &viewport,
+            &[Rectangle::with_size(logical)],
+            bg,
+            &[] as &[&str],
+        );
+
+        let mut partial_pixmap = full_pixmap.clone();
+        // 15*1.25=18.75, 17*1.25=21.25, 23*1.25=28.75, 19*1.25=23.75（四边全为小数物理坐标）
+        let dirty = Rectangle::new(
+            Point::new(15.0, 17.0),
+            Size::new(23.0, 19.0),
+        );
+        renderer.draw(
+            &mut partial_pixmap.as_mut(),
+            &mut clip_mask,
+            &viewport,
+            &[dirty],
+            bg,
+            &[] as &[&str],
+        );
+
+        assert_eq!(
+            partial_pixmap.data(),
+            full_pixmap.data(),
+            "小数 DPI 局部脏矩形重绘结果必须与整窗重绘逐字节一致，不得出现 1px 壁纸细线"
+        );
+    }
 }

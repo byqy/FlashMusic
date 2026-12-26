@@ -28,7 +28,9 @@ use iced::{window, Size, Task};
 
 use crate::audio::AudioEngine;
 use crate::i18n::{resolve_language, texts, Texts};
-use crate::models::{AppearanceBase, AppearanceExportFile, BackgroundMode, ColorSlot};
+use crate::models::{
+    AppearanceBase, AppearanceExportFile, AppearanceProfile, BackgroundMode, ColorSlot,
+};
 use crate::services::default_apps::{self, DefaultAppStatus};
 use crate::services::file_ops::{self, RenameError};
 use crate::services::fonts::{self, SystemFontItem};
@@ -373,7 +375,7 @@ pub enum Message {
     /// 浮窗内切换预览深/浅轨（不改写主设置 state.theme）
     AppearanceSwitchPreviewBase(AppearanceBase),
     /// 浮窗方案管理：新建 / 另存为 / 重命名 / 命名输入 / 确认 / 取消 / 删除 / 重置
-    AppearanceStartCreate,
+    AppearanceSaveProfile,
     AppearanceStartSaveAs,
     AppearanceStartRename,
     AppearanceNameInput(String),
@@ -637,6 +639,7 @@ pub struct App {
     pub appearance_window: Option<window::Id>,
     pub appearance_hwnd: Option<isize>,
     pub appearance_preview_base: Option<AppearanceBase>,
+    pub appearance_draft: Option<AppearanceProfile>,
     pub appearance_selected_slot: Option<ColorSlot>,
     pub appearance_picker_hsv: (f32, f32, f32),
     pub appearance_picker_hex: String,
@@ -889,6 +892,7 @@ impl App {
             appearance_window: None,
             appearance_hwnd: None,
             appearance_preview_base: None,
+            appearance_draft: None,
             appearance_selected_slot: None,
             appearance_picker_hsv: (258.0, 0.62, 0.96),
             appearance_picker_hex: "#8b5cf6".to_string(),
@@ -2153,9 +2157,11 @@ impl App {
                     self.appearance_window = None;
                     self.appearance_hwnd = None;
                     self.appearance_preview_base = None;
+                    self.appearance_draft = None;
                     self.appearance_selected_slot = None;
                     self.appearance_picker_dragging_sv = false;
                     self.appearance_picker_dragging_hue = false;
+                    self.appearance_bg_debounce = None;
                     self.clear_studio_naming();
                     self.refresh_visuals();
                     let bg_task = self.sync_appearance_background();
@@ -2181,7 +2187,9 @@ impl App {
                     if let Some(ap_id) = self.appearance_window.take() {
                         self.appearance_hwnd = None;
                         self.appearance_preview_base = None;
+                        self.appearance_draft = None;
                         self.appearance_selected_slot = None;
+                        self.appearance_bg_debounce = None;
                         self.clear_studio_naming();
                         close_tasks.push(window::close(ap_id));
                     }
@@ -3960,7 +3968,9 @@ impl App {
                 }
                 let base = AppearanceBase::from_is_dark(self.effective_is_dark());
                 self.appearance_preview_base = Some(base);
+                self.appearance_draft = self.state.appearance.active_profile().cloned();
                 self.appearance_selected_slot = None;
+                self.appearance_bg_debounce = None;
                 self.clear_studio_naming();
                 let (id, open_task) = window::open(window::Settings {
                     size: Size::new(400.0, 640.0),
@@ -4005,9 +4015,11 @@ impl App {
                 if let Some(id) = self.appearance_window.take() {
                     self.appearance_hwnd = None;
                     self.appearance_preview_base = None;
+                    self.appearance_draft = None;
                     self.appearance_selected_slot = None;
                     self.appearance_picker_dragging_sv = false;
                     self.appearance_picker_dragging_hue = false;
+                    self.appearance_bg_debounce = None;
                     self.clear_studio_naming();
                     self.refresh_visuals();
                     let bg_task = self.sync_appearance_background();
@@ -4017,6 +4029,8 @@ impl App {
             }
             Message::AppearanceSelectProfile(profile_id) => {
                 self.state.appearance.set_active_profile_id(profile_id);
+                self.appearance_draft = self.state.appearance.active_profile().cloned();
+                self.appearance_bg_debounce = None;
                 self.clear_studio_naming();
                 self.refresh_visuals();
                 if let Some(slot) = self.appearance_selected_slot {
@@ -4034,31 +4048,33 @@ impl App {
                 }
                 self.sync_appearance_background()
             }
-            Message::AppearanceStartCreate => {
-                self.appearance_naming_mode = Some(AppearanceNamingMode::Creating);
-                self.appearance_name_input = self
+            Message::AppearanceSaveProfile => {
+                if !self.is_appearance_draft_dirty() {
+                    return Task::none();
+                }
+                if let Some(id) = self
                     .state
                     .appearance
-                    .unique_profile_name(self.texts.appearance_custom_prefix);
-                self.appearance_name_error = None;
-                text_input::focus(studio_profile_name_input_id())
+                    .active_profile_id()
+                    .map(str::to_string)
+                {
+                    if let Some(draft) = self.appearance_draft.clone() {
+                        if let Some(prof) = self.state.appearance.find_profile_mut(&id) {
+                            prof.dark = draft.dark;
+                            prof.light = draft.light;
+                            self.appearance_draft = Some(prof.clone());
+                        }
+                        self.appearance_bg_debounce = None;
+                        self.refresh_visuals();
+                        storage::save_state_async(self.state.to_persisted());
+                        self.show_toast(self.texts.appearance_save_ok.to_string(), "success");
+                        return self.sync_appearance_background();
+                    }
+                    return Task::none();
+                }
+                self.start_studio_save_as()
             }
-            Message::AppearanceStartSaveAs => {
-                let seed = self
-                    .state
-                    .appearance
-                    .active_profile()
-                    .map(|p| format!("{} {}", p.name, self.texts.appearance_copy_suffix))
-                    .unwrap_or_else(|| {
-                        self.state
-                            .appearance
-                            .unique_profile_name(self.texts.appearance_custom_prefix)
-                    });
-                self.appearance_naming_mode = Some(AppearanceNamingMode::SavingAs);
-                self.appearance_name_input = seed;
-                self.appearance_name_error = None;
-                text_input::focus(studio_profile_name_input_id())
-            }
+            Message::AppearanceStartSaveAs => self.start_studio_save_as(),
             Message::AppearanceStartRename => {
                 if let Some(prof) = self.state.appearance.active_profile() {
                     let id = prof.id.clone();
@@ -4089,6 +4105,8 @@ impl App {
                 {
                     self.state.appearance.profiles.retain(|p| p.id != id);
                     self.state.appearance.set_active_profile_id(None);
+                    self.appearance_draft = None;
+                    self.appearance_bg_debounce = None;
                     self.clear_studio_naming();
                     self.refresh_visuals();
                     if let Some(slot) = self.appearance_selected_slot {
@@ -4100,39 +4118,23 @@ impl App {
                 Task::none()
             }
             Message::AppearanceResetCurrentProfile => {
-                let is_dark = self.studio_base().is_dark();
-                if let Some(id) = self
-                    .state
-                    .appearance
-                    .active_profile_id()
-                    .map(str::to_string)
-                {
-                    if let Some(prof) = self.state.appearance.find_profile_mut(&id) {
-                        prof.variant_mut(is_dark).reset();
-                    }
-                    self.refresh_visuals();
-                    if let Some(slot) = self.appearance_selected_slot {
-                        self.sync_studio_picker_to_slot(slot);
-                    }
-                    storage::save_state_async(self.state.to_persisted());
-                    return self.sync_appearance_background();
+                // 丢弃未保存草稿，恢复为上次保存的方案（或内置默认）
+                self.appearance_draft = self.state.appearance.active_profile().cloned();
+                self.appearance_bg_debounce = None;
+                self.clear_studio_naming();
+                self.refresh_visuals();
+                if let Some(slot) = self.appearance_selected_slot {
+                    self.sync_studio_picker_to_slot(slot);
                 }
-                Task::none()
+                self.sync_appearance_background()
             }
             Message::AppearanceSetBgMode(mode) => {
                 let is_dark = self.studio_base().is_dark();
-                let id = match self.ensure_editable_profile_for_studio() {
-                    Ok(id) => id,
-                    Err(err) => {
-                        self.show_toast(err.to_string(), "error");
-                        return Task::none();
-                    }
-                };
-                if let Some(prof) = self.state.appearance.find_profile_mut(&id) {
-                    prof.variant_mut(is_dark).background.mode = mode;
-                }
+                self.ensure_studio_draft_mut()
+                    .variant_mut(is_dark)
+                    .background
+                    .mode = mode;
                 self.refresh_visuals();
-                storage::save_state_async(self.state.to_persisted());
                 self.sync_appearance_background()
             }
             Message::AppearancePickBgImage => Task::perform(
@@ -4147,20 +4149,13 @@ impl App {
             ),
             Message::AppearanceBgImagePicked(Some(path)) => {
                 let is_dark = self.studio_base().is_dark();
-                let id = match self.ensure_editable_profile_for_studio() {
-                    Ok(id) => id,
-                    Err(err) => {
-                        self.show_toast(err.to_string(), "error");
-                        return Task::none();
-                    }
-                };
-                if let Some(prof) = self.state.appearance.find_profile_mut(&id) {
-                    let bg = &mut prof.variant_mut(is_dark).background;
-                    bg.mode = BackgroundMode::Image;
-                    bg.image_path = Some(path);
-                }
+                let bg = &mut self
+                    .ensure_studio_draft_mut()
+                    .variant_mut(is_dark)
+                    .background;
+                bg.mode = BackgroundMode::Image;
+                bg.image_path = Some(path);
                 self.refresh_visuals();
-                storage::save_state_async(self.state.to_persisted());
                 self.sync_appearance_background()
             }
             Message::AppearanceBgImagePicked(None) => Task::none(),
@@ -4171,64 +4166,41 @@ impl App {
             }
             Message::AppearanceBgBlurChanged(blur) => {
                 let is_dark = self.studio_base().is_dark();
-                let id = match self.ensure_editable_profile_for_studio() {
-                    Ok(id) => id,
-                    Err(err) => {
-                        self.show_toast(err.to_string(), "error");
-                        return Task::none();
-                    }
-                };
-                if let Some(prof) = self.state.appearance.find_profile_mut(&id) {
-                    prof.variant_mut(is_dark).background.blur = blur.clamp(0.0, 40.0);
-                }
+                self.ensure_studio_draft_mut()
+                    .variant_mut(is_dark)
+                    .background
+                    .blur = blur.clamp(0.0, 40.0);
                 self.appearance_bg_debounce = Some(Instant::now() + Duration::from_millis(120));
                 Task::none()
             }
             Message::AppearanceBgBlurReleased => {
                 self.appearance_bg_debounce = None;
-                storage::save_state_async(self.state.to_persisted());
                 self.sync_appearance_background()
             }
             Message::AppearanceBgScrimChanged(scrim) => {
                 let is_dark = self.studio_base().is_dark();
-                let id = match self.ensure_editable_profile_for_studio() {
-                    Ok(id) => id,
-                    Err(err) => {
-                        self.show_toast(err.to_string(), "error");
-                        return Task::none();
-                    }
-                };
-                if let Some(prof) = self.state.appearance.find_profile_mut(&id) {
-                    prof.variant_mut(is_dark).background.scrim = scrim.clamp(0.0, 0.85);
-                }
+                self.ensure_studio_draft_mut()
+                    .variant_mut(is_dark)
+                    .background
+                    .scrim = scrim.clamp(0.0, 0.85);
                 self.appearance_bg_debounce = Some(Instant::now() + Duration::from_millis(120));
                 Task::none()
             }
             Message::AppearanceBgScrimReleased => {
                 self.appearance_bg_debounce = None;
-                storage::save_state_async(self.state.to_persisted());
                 self.sync_appearance_background()
             }
             Message::AppearancePanelOpacityChanged(op) => {
                 let is_dark = self.studio_base().is_dark();
-                let id = match self.ensure_editable_profile_for_studio() {
-                    Ok(id) => id,
-                    Err(err) => {
-                        self.show_toast(err.to_string(), "error");
-                        return Task::none();
-                    }
-                };
-                if let Some(prof) = self.state.appearance.find_profile_mut(&id) {
-                    prof.variant_mut(is_dark).background.panel_opacity = op.clamp(0.25, 1.0);
-                }
+                self.ensure_studio_draft_mut()
+                    .variant_mut(is_dark)
+                    .background
+                    .panel_opacity = op.clamp(0.25, 1.0);
                 self.palette = self.resolve_current_palette();
                 self.cached_iced_theme = self.palette.to_iced_theme();
                 Task::none()
             }
-            Message::AppearancePanelOpacityReleased => {
-                storage::save_state_async(self.state.to_persisted());
-                Task::none()
-            }
+            Message::AppearancePanelOpacityReleased => Task::none(),
             Message::AppearanceBgReady(gen, key, source_path, handle) => {
                 if gen == self.bg_load_gen {
                     self.active_bg_handle = handle.map(|h| appearance::LoadedBackground {
@@ -4250,20 +4222,15 @@ impl App {
             }
             Message::AppearanceResetColorSlot(slot) => {
                 let is_dark = self.studio_base().is_dark();
-                if let Some(id) = self
-                    .state
-                    .appearance
-                    .active_profile_id()
-                    .map(str::to_string)
-                {
-                    if let Some(prof) = self.state.appearance.find_profile_mut(&id) {
-                        prof.variant_mut(is_dark).colors.set(slot, None);
-                    }
+                if self.appearance_draft.is_some() {
+                    self.ensure_studio_draft_mut()
+                        .variant_mut(is_dark)
+                        .colors
+                        .set(slot, None);
                     self.refresh_visuals();
                     if self.appearance_selected_slot == Some(slot) {
                         self.sync_studio_picker_to_slot(slot);
                     }
-                    storage::save_state_async(self.state.to_persisted());
                 }
                 Task::none()
             }
@@ -4321,21 +4288,9 @@ impl App {
             }
             Message::AppearanceExportJson => {
                 let prof = self
-                    .state
-                    .appearance
-                    .active_profile()
+                    .active_appearance_profile()
                     .cloned()
-                    .unwrap_or_else(|| {
-                        let mut p = crate::models::AppearanceProfile::new_default(
-                            crate::models::create_profile_id(),
-                            self.texts.appearance_default_profile.to_string(),
-                        );
-                        if self.state.accent_color != "default" {
-                            p.dark.colors.accent = Some(self.state.accent_color.clone());
-                            p.light.colors.accent = Some(self.state.accent_color.clone());
-                        }
-                        p
-                    });
+                    .unwrap_or_else(|| self.make_default_studio_draft());
                 let file_name = format!(
                     "{}.json",
                     prof.name
@@ -4396,8 +4351,10 @@ impl App {
                     prof.name = self.state.appearance.unique_profile_name(&prof.name);
                 }
                 let id = prof.id.clone();
+                self.appearance_draft = Some(prof.clone());
                 self.state.appearance.profiles.push(prof);
                 self.state.appearance.set_active_profile_id(Some(id));
+                self.appearance_bg_debounce = None;
                 self.refresh_visuals();
                 if let Some(slot) = self.appearance_selected_slot {
                     self.sync_studio_picker_to_slot(slot);

@@ -34,7 +34,6 @@ pub fn studio_hex_input_id() -> text_input::Id {
 /// 浮窗内方案命名操作模式
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppearanceNamingMode {
-    Creating,
     SavingAs,
     Renaming(String),
 }
@@ -58,6 +57,7 @@ pub struct AppearanceStudioProps<'a> {
     pub naming_mode: Option<&'a AppearanceNamingMode>,
     pub name_input: &'a str,
     pub name_error: Option<&'a str>,
+    pub has_unsaved_changes: bool,
     pub scrollbar_visible: bool,
 }
 
@@ -66,7 +66,7 @@ pub struct AppearanceStudioCallbacks<M> {
     pub on_close: M,
     pub on_switch_base: fn(AppearanceBase) -> M,
     pub on_select_profile: fn(Option<String>) -> M,
-    pub on_start_create: M,
+    pub on_save_profile: M,
     pub on_start_save_as: M,
     pub on_start_rename: M,
     pub on_name_input: fn(String) -> M,
@@ -172,6 +172,57 @@ fn small_action_btn<'a, M: Clone + 'a>(
             text_color: if danger { p.danger } else { p.text_primary },
             border: Border {
                 color: p.border,
+                width: 1.0,
+                radius: 5.0.into(),
+            },
+            shadow: Shadow::default(),
+        }
+    });
+    if enabled {
+        btn = btn.on_press(on_press);
+    }
+    btn.into()
+}
+
+fn primary_action_btn<'a, M: Clone + 'a>(
+    p: UiPalette,
+    label: &'a str,
+    enabled: bool,
+    on_press: M,
+) -> Element<'a, M> {
+    let mut btn = button(
+        text(label)
+            .size(fs(11.0))
+            .font(if enabled {
+                font_semibold()
+            } else {
+                font_regular()
+            })
+            .color(if enabled {
+                Color::WHITE
+            } else {
+                p.text_tertiary
+            })
+            .wrapping(Wrapping::None),
+    )
+    .padding([4, 10])
+    .style(move |_theme: &Theme, status: button::Status| {
+        let h = enabled && matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: Some(Background::Color(if !enabled {
+                p.bg_primary
+            } else if h {
+                with_alpha(p.accent, 0.88)
+            } else {
+                p.accent
+            })),
+            text_color: if enabled {
+                Color::WHITE
+            } else {
+                p.text_tertiary
+            },
+            border: Border {
+                color: if enabled { p.accent } else { p.border },
                 width: 1.0,
                 radius: 5.0.into(),
             },
@@ -402,14 +453,6 @@ pub fn view<'a, M: Clone + 'a>(
     let profiles_box = column(profile_rows).spacing(5).width(Length::Fill);
 
     let action_bar = row![
-        small_action_btn(p, t.appearance_new, true, false, cb.on_start_create.clone()),
-        small_action_btn(
-            p,
-            t.appearance_save_as,
-            true,
-            false,
-            cb.on_start_save_as.clone(),
-        ),
         small_action_btn(p, t.rename, is_custom, false, cb.on_start_rename.clone()),
         small_action_btn(
             p,
@@ -853,19 +896,29 @@ pub fn view<'a, M: Clone + 'a>(
         });
     let footer = container(
         row![
-            text(t.appearance_live_hint)
-                .size(fs(10.0))
-                .color(p.text_tertiary)
-                .width(Length::Fill),
             small_action_btn(
                 p,
-                t.appearance_reset_variant,
-                is_custom,
+                t.appearance_reset_profile,
+                props.has_unsaved_changes,
                 false,
                 cb.on_reset_profile.clone(),
             ),
+            Space::with_width(Length::Fill),
+            small_action_btn(
+                p,
+                t.appearance_save_as,
+                true,
+                false,
+                cb.on_start_save_as.clone(),
+            ),
+            primary_action_btn(
+                p,
+                t.appearance_save,
+                props.has_unsaved_changes,
+                cb.on_save_profile.clone(),
+            ),
         ]
-        .spacing(8)
+        .spacing(6)
         .align_y(Alignment::Center),
     )
     .width(Length::Fill)

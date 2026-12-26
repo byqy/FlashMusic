@@ -944,26 +944,28 @@ pub fn view<'a, M: Clone + 'a>(
         ..Default::default()
     });
 
-    container(
-        column![
-            header,
-            header_divider,
-            fixed_top_box,
-            top_divider,
-            body_scroll,
-            footer_divider,
-            footer,
-        ]
+    touch_scroll(
+        container(
+            column![
+                header,
+                header_divider,
+                fixed_top_box,
+                top_divider,
+                body_scroll,
+                footer_divider,
+                footer,
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
         .width(Length::Fill)
-        .height(Length::Fill),
+        .height(Length::Fill)
+        .style(move |_theme: &Theme| container::Style {
+            background: Some(Background::Color(p.bg_primary)),
+            ..Default::default()
+        }),
+        false,
     )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(move |_theme: &Theme| container::Style {
-        background: Some(Background::Color(p.bg_primary)),
-        ..Default::default()
-    })
-    .into()
 }
 
 fn color_slot_row<'a, M: Clone + 'a>(
@@ -1313,21 +1315,23 @@ pub fn view_color_picker<'a, M: Clone + 'a>(
         .padding(10)
         .width(Length::Fill);
 
-    container(
-        column![header, divider, body]
-            .width(Length::Fill)
-            .height(Length::Fill),
+    touch_scroll(
+        container(
+            column![header, divider, body]
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_theme: &Theme| container::Style {
+            background: Some(Background::Color(p.bg_primary)),
+            border: Border {
+                color: p.border_strong,
+                width: 1.0,
+                radius: 0.0.into(),
+            },
+            ..Default::default()
+        }),
+        false,
     )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(move |_theme: &Theme| container::Style {
-        background: Some(Background::Color(p.bg_primary)),
-        border: Border {
-            color: p.border_strong,
-            width: 1.0,
-            radius: 0.0.into(),
-        },
-        ..Default::default()
-    })
-    .into()
 }

@@ -14,7 +14,7 @@ use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Shado
 use crate::i18n::Texts;
 use crate::services::plugins::{ListItemSchema, ModalButton, PluginModalSchema, UiNode};
 use crate::ui::icons::{icon_svg, IconKind};
-use crate::ui::theme::{font_semibold, hex_to_color, ui_text as text, with_alpha, UiPalette};
+use crate::ui::theme::{font_semibold, ui_text as text, with_alpha, UiPalette};
 use crate::ui::widgets::{auto_hide_scroll, touch_scroll};
 
 /// 通用弹窗输入框 ID（支持焦点管理与 Win32 中文 IME 上屏）
@@ -178,7 +178,7 @@ pub fn view_plugin_modal<'a, M: Clone + 'a>(
         if let Some(ref st) = footer.status {
             let st_color = match footer.status_level.as_deref() {
                 Some("error") => p.danger,
-                Some("success") => hex_to_color("#10b981"),
+                Some("success") => p.success,
                 _ => p.text_tertiary,
             };
             footer_row = footer_row.push(
@@ -247,7 +247,9 @@ fn render_ui_node<'a, M: Clone + 'a>(
                 Some("muted") => (11, p.text_tertiary, false),
                 _ => (12, p.text_secondary, false),
             };
-            let mut txt = text(content.clone()).size(size).color(color);
+            let mut txt = text(content.clone())
+                .size(crate::ui::theme::fs(size as f32))
+                .color(color);
             if semibold {
                 txt = txt.font(font_semibold());
             }
@@ -722,7 +724,7 @@ fn render_action_button<'a, M: Clone + 'a>(
 fn render_alert<'a, M: 'a>(p: UiPalette, content: &str, level: Option<&str>) -> Element<'a, M> {
     let accent = match level {
         Some("error") => p.danger,
-        Some("success") => hex_to_color("#10b981"),
+        Some("success") => p.success,
         _ => p.accent,
     };
     container(

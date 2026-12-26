@@ -463,7 +463,7 @@ pub fn view<'a, M: Clone + 'a>(
     .width(Length::Fill)
     .height(36.0)
     .style(move |_theme: &Theme| container::Style {
-        background: Some(Background::Color(p.bg_controls)),
+        background: Some(Background::Color(p.bg_titlebar)),
         text_color: Some(p.text_primary),
         ..Default::default()
     })

@@ -495,7 +495,11 @@ pub fn view<'a, M: Clone + 'a>(
         .width(Length::Fill)
         .height(43.0)
         .padding([0, 14])
-        .align_y(Alignment::Center),
+        .align_y(Alignment::Center)
+        .style(move |_theme: &Theme| container::Style {
+            background: Some(Background::Color(p.bg_titlebar)),
+            ..Default::default()
+        }),
         container(Space::with_height(1.0))
             .width(Length::Fill)
             .height(1.0)
@@ -543,7 +547,7 @@ pub fn view<'a, M: Clone + 'a>(
         .height(Length::Fill)
         .padding(10)
         .style(move |_theme: &Theme| container::Style {
-            background: Some(Background::Color(p.bg_secondary)),
+            background: Some(Background::Color(p.bg_sidebar)),
             ..Default::default()
         });
 
@@ -567,7 +571,7 @@ pub fn view<'a, M: Clone + 'a>(
     };
 
     let on_scroll_msg = cb.on_scroll;
-    let right_scroll = touch_scroll(
+    let right_scroll = container(touch_scroll(
         auto_hide_scroll(
             p,
             container(tab_content).width(Length::Fill).padding([20, 24]),
@@ -577,7 +581,13 @@ pub fn view<'a, M: Clone + 'a>(
         .id(iced::widget::scrollable::Id::new("settings-right-scroll"))
         .on_scroll(move |_| on_scroll_msg.clone()),
         props.eq_dragging_band.is_none() && !props.font_picker_open,
-    );
+    ))
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(move |_theme: &Theme| container::Style {
+        background: Some(Background::Color(p.bg_primary)),
+        ..Default::default()
+    });
 
     let body = row![left_nav, nav_divider, right_scroll]
         .width(Length::Fill)

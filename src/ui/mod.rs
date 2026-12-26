@@ -650,6 +650,7 @@ pub struct App {
     pub appearance_picker_window: Option<window::Id>,
     pub appearance_picker_hwnd: Option<isize>,
     pub appearance_picker_rel_y: Option<i32>,
+    pub focused_window: Option<window::Id>,
     pub appearance_preview_base: Option<AppearanceBase>,
     pub appearance_draft: Option<AppearanceProfile>,
     pub appearance_selected_slot: Option<ColorSlot>,
@@ -913,6 +914,7 @@ impl App {
             appearance_picker_window: None,
             appearance_picker_hwnd: None,
             appearance_picker_rel_y: None,
+            focused_window: None,
             appearance_preview_base: None,
             appearance_draft: None,
             appearance_selected_slot: None,
@@ -1250,11 +1252,27 @@ impl App {
                                 self.pending_restore_maximize = false;
                                 self.main_window = None;
                                 self.main_hwnd = None;
+                                self.focused_window = None;
+                                self.active_bg_handle = None;
+                                self.bg_load_gen = self.bg_load_gen.wrapping_add(1);
+                                let mut close_tasks = vec![window::close(id)];
+                                if self.appearance_picker_window.is_some() {
+                                    close_tasks.push(self.close_appearance_picker_window());
+                                }
+                                if let Some(ap_id) = self.appearance_window.take() {
+                                    self.appearance_hwnd = None;
+                                    self.appearance_preview_base = None;
+                                    self.appearance_draft = None;
+                                    self.appearance_bg_debounce = None;
+                                    self.clear_studio_naming();
+                                    self.refresh_visuals();
+                                    close_tasks.push(window::close(ap_id));
+                                }
                                 #[cfg(target_os = "windows")]
                                 {
                                     self.taskbar = None;
                                 }
-                                return window::close(id);
+                                return Task::batch(close_tasks);
                             }
                             Task::none()
                         } else {
@@ -1678,8 +1696,8 @@ impl App {
         (row_idx as f32 * row_height - viewport_h * 0.5 + row_height * 0.5).max(0.0)
     }
 
-    /// 在已重建的列表缓存中按曲目 ID 定位并滚动居中
-    fn scroll_to_track_id_task(&self, track_id: &str) -> Task<Message> {
+    /// 在已重建的列表缓存中按曲目 ID 定位并滚动居中（同步更新 song_scroll_y 避免虚拟列表空白）
+    fn scroll_to_track_id_task(&mut self, track_id: &str) -> Task<Message> {
         let Some(idx) = self
             .cached_filtered_tracks
             .iter()
@@ -1687,11 +1705,17 @@ impl App {
         else {
             return Task::none();
         };
+        let rh = self.song_row_height();
+        let content_h = self.cached_filtered_tracks.len() as f32 * rh + 12.0;
+        let max_scroll = (content_h - self.song_viewport_h).max(0.0);
+        let target_y =
+            Self::scroll_offset_for_row(idx, self.song_viewport_h, rh).clamp(0.0, max_scroll);
+        self.song_scroll_y = target_y;
         scrollable::scroll_to(
             song_list_scroll_id(),
             scrollable::AbsoluteOffset {
                 x: 0.0,
-                y: Self::scroll_offset_for_row(idx, self.song_viewport_h, self.song_row_height()),
+                y: target_y,
             },
         )
     }
@@ -1731,6 +1755,11 @@ impl App {
         // 显式定位会清空搜索并切回全部歌曲，同时关闭在线结果面板并停止其试听
         self.close_online_search();
         self.state.switch_to_all_songs_for_reveal();
+        if self.state.main_is_lyrics && self.state.side_content != SideContent::Songs {
+            self.state.main_is_lyrics = false;
+            self.state.side_content = SideContent::None;
+            self.sync_panel_targets(false);
+        }
         self.search_focused = false;
         self.search_expanded = false;
         self.sync_search_target(true);
@@ -1784,6 +1813,16 @@ impl App {
     }
 
     fn has_active_text_input(&self) -> bool {
+        let studio_focused =
+            self.appearance_window.is_some() && self.focused_window == self.appearance_window;
+        let picker_focused = self.appearance_picker_window.is_some()
+            && self.focused_window == self.appearance_picker_window;
+        if picker_focused && self.appearance_selected_slot.is_some() {
+            return true;
+        }
+        if studio_focused && self.appearance_naming_mode.is_some() {
+            return true;
+        }
         self.search_focused
             || self.editing_playlist_id.is_some()
             || self.creating_playlist
@@ -1791,34 +1830,38 @@ impl App {
             || self.menu_creating
             || self.eq_saving_preset
             || self.plugin_modal.is_some()
-            || (self.appearance_window.is_some()
-                && (self.appearance_naming_mode.is_some()
-                    || self.appearance_selected_slot.is_some()))
     }
 
     fn should_enable_ime(&self) -> bool {
+        let studio_or_picker_ime = (self.appearance_window.is_some()
+            && self.focused_window == self.appearance_window
+            && self.appearance_naming_mode.is_some())
+            || (self.appearance_picker_window.is_some()
+                && self.focused_window == self.appearance_picker_window
+                && self.appearance_selected_slot.is_some());
         compute_should_enable_ime(
             self.recording_shortcut.is_some(),
             self.has_active_text_input(),
             self.font_picker_open,
-            self.appearance_window.is_some()
-                && (self.appearance_naming_mode.is_some()
-                    || self.appearance_selected_slot.is_some()),
+            studio_or_picker_ime,
             self.show_settings && self.settings_tab == SettingsTab::Plugins,
         )
     }
 
     fn hovered_needs_marquee(&self) -> bool {
-        if self.main_window.is_none() || self.show_settings {
+        if self.main_window.is_none() || self.show_settings || self.has_blocking_overlay() {
             return false;
         }
+        let scaled_fs = crate::ui::theme::fs(12.0);
         if let Some((ref tid, _)) = self.hovered_track {
             if let Some(tr) = self
                 .cached_track_index
                 .get(tid)
                 .and_then(|&i| self.state.tracks.get(i))
             {
-                let est = crate::ui::widgets::marquee_text::estimate_text_width_px(&tr.title, 12.0);
+                let est =
+                    crate::ui::widgets::marquee_text::estimate_text_width_px(&tr.title, scaled_fs)
+                        * 0.85;
                 let is_compact =
                     self.state.main_is_lyrics && self.state.side_content == SideContent::Songs;
                 let budget = if is_compact {
@@ -1834,8 +1877,10 @@ impl App {
         if let Some(ref oid) = self.hovered_online_item {
             if let Some(panel) = self.online_search.as_ref() {
                 if let Some(item) = panel.items.iter().find(|it| &it.id == oid) {
-                    let est =
-                        crate::ui::widgets::marquee_text::estimate_text_width_px(&item.title, 12.0);
+                    let est = crate::ui::widgets::marquee_text::estimate_text_width_px(
+                        &item.title,
+                        scaled_fs,
+                    ) * 0.85;
                     let is_compact =
                         self.state.main_is_lyrics && self.state.side_content == SideContent::Songs;
                     let budget = if is_compact {
@@ -1851,7 +1896,9 @@ impl App {
         }
         if let Some(ref pid) = self.hovered_playlist_id {
             if let Some(pl) = self.state.playlists.iter().find(|p| &p.id == pid) {
-                let est = crate::ui::widgets::marquee_text::estimate_text_width_px(&pl.name, 12.0);
+                let est =
+                    crate::ui::widgets::marquee_text::estimate_text_width_px(&pl.name, scaled_fs)
+                        * 0.85;
                 if est > 110.0 {
                     return true;
                 }
@@ -1874,7 +1921,17 @@ impl App {
 
     /// 仅在确实存在周期性后台任务/倒计时/活跃流时开启 160ms 轮询，空闲时完全由事件唤醒（0% CPU）
     pub(super) fn needs_background_poll(&self) -> bool {
-        self.preview_plugin_id.is_some()
+        let scrollbar_pending_hide = [
+            self.song_last_scroll,
+            self.sidebar_last_scroll,
+            self.settings_last_scroll,
+            self.appearance_scroll_last,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|ts| ts.elapsed() < Duration::from_millis(2100));
+        scrollbar_pending_hide
+            || self.preview_plugin_id.is_some()
             || (self.main_window.is_none() && self.state.is_playing)
             || self.mini_window.is_some()
             || self.window_state_save_deadline.is_some()
@@ -1922,11 +1979,11 @@ impl App {
             .collect();
     }
 
-    fn scroll_to_current_track_task(&self) -> Task<Message> {
-        let Some(cur) = self.state.current_track() else {
+    fn scroll_to_current_track_task(&mut self) -> Task<Message> {
+        let Some(cur_id) = self.state.current_track().map(|t| t.id.clone()) else {
             return Task::none();
         };
-        self.scroll_to_track_id_task(&cur.id)
+        self.scroll_to_track_id_task(&cur_id)
     }
 
     /// Iced 更新函数（高频交互/动画消息跳过列表缓存重建，确保万首曲库 O(1) 零卡顿）
@@ -2006,6 +2063,7 @@ impl App {
         match message {
             Message::MainWindowOpened(id) => {
                 self.main_window = Some(id);
+                self.focused_window = Some(id);
                 self.close_btn_hovered = false;
                 win::mark_system_theme_changed();
                 let handle_task = window::run_with_handle(id, |handle| {
@@ -2258,8 +2316,10 @@ impl App {
                         self.appearance_draft = None;
                         self.appearance_bg_debounce = None;
                         self.clear_studio_naming();
+                        self.refresh_visuals();
                         close_tasks.push(window::close(ap_id));
                     }
+                    self.focused_window = None;
                     if self.state.close_behavior != "exit" {
                         // 最小化到托盘：关闭主窗与调色浮窗并释放背景图，内存瞬间回落至 ~12MB
                         self.close_btn_hovered = false;
@@ -2927,12 +2987,13 @@ impl App {
                     && !self.show_settings
                     && (self.search_focused || self.search_expanded)
                 {
-                    // 触摸搜索框以外任意区域（含顶部栏、列表、歌词与控制栏）即失焦并在无词时收起
+                    // 触摸搜索框以外任意区域（含顶部栏、列表、歌词与控制栏）即失焦并在无词时收起，同时释放真实键盘焦点
                     self.search_focused = false;
                     if self.state.search_query.is_empty() && self.search_expanded {
                         self.search_expanded = false;
                         self.sync_search_target(true);
                     }
+                    return unfocus_all_inputs();
                 }
                 // 仅在主体区边缘或已展开侧栏区域起始触摸时跟踪横滑手势
                 let in_body_y = pt.y >= 40.0 && pt.y <= self.window_size.height - 76.0;
@@ -3003,6 +3064,9 @@ impl App {
                 Task::none()
             }
             Message::WindowUnfocused(id) => {
+                if self.focused_window == Some(id) {
+                    self.focused_window = None;
+                }
                 if Some(id) == self.mini_window {
                     // 迷你窗失焦后 80ms 快速自动关闭（兼顾防瞬间焦点抖动与点击外部干脆收起）
                     self.mini_unfocus_deadline = Some(Instant::now() + Duration::from_millis(80));
@@ -3018,11 +3082,17 @@ impl App {
                 self.drop_target_slot = None;
                 self.dragging_playlist_id = None;
                 self.drop_playlist_slot = None;
+                self.appearance_picker_dragging_sv = false;
+                self.appearance_picker_dragging_hue = false;
+                self.seeking = false;
+                self.volume_dragging = false;
+                self.eq_dragging_band = None;
                 self.clear_compact_float();
                 self.cancel_shortcut_recording();
                 Task::none()
             }
             Message::WindowFocused(id) => {
+                self.focused_window = Some(id);
                 if Some(id) == self.mini_window {
                     self.mini_unfocus_deadline = None;
                     return Task::none();
@@ -3264,6 +3334,9 @@ impl App {
                 self.show_settings = self.state.toggle_full_lyrics(self.show_settings);
                 if !self.show_settings {
                     self.font_picker_open = false;
+                    self.eq_saving_preset = false;
+                    self.eq_preset_error = None;
+                    self.cancel_shortcut_recording();
                 }
                 self.sync_panel_targets(true);
                 let songs_now_visible = !self.show_settings
@@ -3383,6 +3456,8 @@ impl App {
             Message::SettingsSelectTab(tab) => {
                 self.settings_tab = tab;
                 self.font_picker_open = false;
+                self.eq_saving_preset = false;
+                self.eq_preset_error = None;
                 if tab != SettingsTab::Shortcuts {
                     self.cancel_shortcut_recording();
                 }
@@ -4078,6 +4153,7 @@ impl App {
             }
             Message::AppearanceWindowOpened(id) => {
                 self.appearance_window = Some(id);
+                self.focused_window = Some(id);
                 window::run_with_handle(id, |handle| {
                     use raw_window_handle::RawWindowHandle;
                     if let RawWindowHandle::Win32(win32) = handle.as_raw() {
@@ -4159,7 +4235,9 @@ impl App {
                     return Task::none();
                 }
                 if let Some(mut draft) = self.appearance_draft.clone() {
-                    if let Err(err) = appearance::materialize_profile_backgrounds(&mut draft) {
+                    if let Err(err) =
+                        appearance::materialize_profile_backgrounds_for_active(&mut draft, is_dark)
+                    {
                         self.show_toast(
                             format!("{}: {err}", self.texts.appearance_bg_save_failed),
                             "error",
@@ -4337,6 +4415,7 @@ impl App {
             }
             Message::AppearancePickerWindowOpened(id) => {
                 self.appearance_picker_window = Some(id);
+                self.focused_window = Some(id);
                 window::run_with_handle(id, |handle| {
                     use raw_window_handle::RawWindowHandle;
                     if let RawWindowHandle::Win32(win32) = handle.as_raw() {
@@ -4362,33 +4441,12 @@ impl App {
             Message::AppearanceCloseColorPicker => self.close_appearance_picker_window(),
             Message::AppearanceMatchControlsToPrimary => {
                 let is_dark = self.studio_base().is_dark();
-                let target_hex = self
-                    .active_appearance_variant()
-                    .and_then(|v| v.colors.bg_primary.clone())
-                    .unwrap_or_else(|| crate::ui::theme::color_to_hex(self.palette.bg_primary));
-                let cur_controls_hex = self
-                    .active_appearance_variant()
-                    .and_then(|v| v.colors.bg_controls.as_deref())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| crate::ui::theme::color_to_hex(self.palette.bg_controls));
-                let saved_has_controls = self
-                    .state
-                    .appearance
-                    .active_profile(is_dark)
-                    .and_then(|p| p.variant(is_dark).colors.bg_controls.as_deref())
-                    .is_some();
-                if !cur_controls_hex.eq_ignore_ascii_case(&target_hex) {
-                    let next_val = if saved_has_controls {
-                        Some(target_hex)
-                    } else {
-                        None
-                    };
-                    self.ensure_studio_draft_mut()
-                        .variant_mut(is_dark)
-                        .colors
-                        .set(ColorSlot::BgControls, next_val);
-                    self.refresh_visuals();
-                }
+                // 置为 None 始终保持与 bg_primary 自动同色派生，且后续修改主背景色也会联动
+                self.ensure_studio_draft_mut()
+                    .variant_mut(is_dark)
+                    .colors
+                    .set(ColorSlot::BgControls, None);
+                self.refresh_visuals();
                 if self.appearance_selected_slot == Some(ColorSlot::BgControls) {
                     self.sync_studio_picker_to_slot(ColorSlot::BgControls);
                 }
@@ -4421,11 +4479,12 @@ impl App {
                 self.appearance_picker_dragging_sv = dragging;
                 let (h, _, _) = self.appearance_picker_hsv;
                 self.appearance_picker_hsv = (h, s.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
-                let hex = crate::ui::widgets::color_picker::hsv_to_hex(
+                let rgb_hex = crate::ui::widgets::color_picker::hsv_to_hex(
                     self.appearance_picker_hsv.0,
                     self.appearance_picker_hsv.1,
                     self.appearance_picker_hsv.2,
                 );
+                let hex = self.merge_picker_alpha(rgb_hex);
                 self.appearance_picker_hex = hex.clone();
                 self.apply_studio_slot_color(hex, !dragging);
                 Task::none()
@@ -4434,11 +4493,12 @@ impl App {
                 self.appearance_picker_dragging_hue = dragging;
                 let (_, s, v) = self.appearance_picker_hsv;
                 self.appearance_picker_hsv = (h.rem_euclid(360.0), s, v);
-                let hex = crate::ui::widgets::color_picker::hsv_to_hex(
+                let rgb_hex = crate::ui::widgets::color_picker::hsv_to_hex(
                     self.appearance_picker_hsv.0,
                     self.appearance_picker_hsv.1,
                     self.appearance_picker_hsv.2,
                 );
+                let hex = self.merge_picker_alpha(rgb_hex);
                 self.appearance_picker_hex = hex.clone();
                 self.apply_studio_slot_color(hex, !dragging);
                 Task::none()
@@ -4518,24 +4578,28 @@ impl App {
                     return Task::none();
                 }
                 let mut prof = file.profile;
-                for variant in [&mut prof.dark, &mut prof.light] {
-                    if variant.background.mode == BackgroundMode::Image {
-                        let missing = variant
-                            .background
-                            .image_path
-                            .as_deref()
-                            .is_none_or(|s| !std::path::Path::new(s).is_file());
-                        if missing {
+                if let Ok(bg_dir) = storage::appearance_backgrounds_dir() {
+                    for variant in [&mut prof.dark, &mut prof.light] {
+                        if variant.background.mode == BackgroundMode::Image {
+                            let res = variant.background.image_path.clone().and_then(|raw| {
+                                let p = std::path::Path::new(&raw);
+                                p.is_file().then(|| {
+                                    appearance::materialize_background_image_in(p, &bg_dir)
+                                })
+                            });
+                            variant.background.image_path = match res {
+                                Some(Ok(managed)) => Some(managed.to_string_lossy().to_string()),
+                                _ => None,
+                            };
+                        } else {
                             variant.background.image_path = None;
                         }
-                    } else {
-                        variant.background.image_path = None;
                     }
-                }
-                if appearance::materialize_profile_backgrounds(&mut prof).is_err() {
+                } else {
                     prof.dark.background.image_path = None;
                     prof.light.background.image_path = None;
                 }
+                appearance::gc_unused_backgrounds(&self.state.appearance.profiles);
                 prof.id = crate::models::create_profile_id();
                 if self.state.appearance.is_name_taken(&prof.name, None) {
                     prof.name = self.state.appearance.unique_profile_name(&prof.name);
@@ -5021,19 +5085,25 @@ impl App {
                 }
                 use crate::ui::widgets::splice_ime_at_focused_cursor;
                 if let Some(ref mut modal) = self.plugin_modal {
+                    if self.focused_window != self.main_window {
+                        return Task::none();
+                    }
                     if let Some(ref key) = modal.active_input_key {
                         let entry = modal.form.entry(key.clone()).or_default();
                         let pos = splice_ime_at_focused_cursor(entry, &committed);
                         return text_input::move_cursor_to(plugin_modal_input_id(key), pos);
                     }
                     return Task::none();
-                } else if self.appearance_window.is_some() && self.appearance_naming_mode.is_some()
+                } else if self.appearance_window.is_some()
+                    && self.focused_window == self.appearance_window
+                    && self.appearance_naming_mode.is_some()
                 {
                     let pos =
                         splice_ime_at_focused_cursor(&mut self.appearance_name_input, &committed);
                     self.appearance_name_error = None;
                     return text_input::move_cursor_to(studio_profile_name_input_id(), pos);
-                } else if self.appearance_window.is_some()
+                } else if self.appearance_picker_window.is_some()
+                    && self.focused_window == self.appearance_picker_window
                     && self.appearance_selected_slot.is_some()
                 {
                     let normalized_commit = committed.replace('＃', "#");
@@ -5044,11 +5114,16 @@ impl App {
                     return text_input::move_cursor_to(studio_hex_input_id(), clamped_pos);
                 } else if self.font_picker_open {
                     let pos = splice_ime_at_focused_cursor(&mut self.font_search, &committed);
+                    self.rebuild_filtered_fonts_cache();
                     return text_input::move_cursor_to(font_search_input_id(), pos);
                 } else if self.eq_saving_preset {
                     let pos = splice_ime_at_focused_cursor(&mut self.eq_preset_name, &committed);
+                    if self.eq_preset_name.chars().count() > 24 {
+                        self.eq_preset_name = self.eq_preset_name.chars().take(24).collect();
+                    }
                     self.eq_preset_error = None;
-                    return text_input::move_cursor_to(eq_preset_input_id(), pos);
+                    let clamped = pos.min(self.eq_preset_name.chars().count());
+                    return text_input::move_cursor_to(eq_preset_input_id(), clamped);
                 } else if self.renaming_track_id.is_some() {
                     let pos =
                         splice_ime_at_focused_cursor(&mut self.renaming_track_text, &committed);
@@ -5057,27 +5132,52 @@ impl App {
                 } else if self.creating_playlist {
                     let pos =
                         splice_ime_at_focused_cursor(&mut self.creating_playlist_name, &committed);
+                    if self.creating_playlist_name.chars().count() > 40 {
+                        self.creating_playlist_name =
+                            self.creating_playlist_name.chars().take(40).collect();
+                    }
                     self.creating_playlist_error = None;
-                    return text_input::move_cursor_to(create_playlist_input_id(), pos);
+                    let clamped = pos.min(self.creating_playlist_name.chars().count());
+                    return text_input::move_cursor_to(create_playlist_input_id(), clamped);
                 } else if self.editing_playlist_id.is_some() {
                     let pos =
                         splice_ime_at_focused_cursor(&mut self.editing_playlist_name, &committed);
+                    if self.editing_playlist_name.chars().count() > 40 {
+                        self.editing_playlist_name =
+                            self.editing_playlist_name.chars().take(40).collect();
+                    }
                     self.editing_playlist_error = None;
-                    return text_input::move_cursor_to(rename_playlist_input_id(), pos);
+                    let clamped = pos.min(self.editing_playlist_name.chars().count());
+                    return text_input::move_cursor_to(rename_playlist_input_id(), clamped);
                 } else if self.menu_creating {
                     let pos = splice_ime_at_focused_cursor(&mut self.menu_create_name, &committed);
+                    if self.menu_create_name.chars().count() > 40 {
+                        self.menu_create_name = self.menu_create_name.chars().take(40).collect();
+                    }
                     self.menu_create_error = None;
-                    return text_input::move_cursor_to(menu_create_playlist_input_id(), pos);
+                    let clamped = pos.min(self.menu_create_name.chars().count());
+                    return text_input::move_cursor_to(menu_create_playlist_input_id(), clamped);
                 } else if self.search_focused && !self.show_settings {
                     let pos =
                         splice_ime_at_focused_cursor(&mut self.state.search_query, &committed);
+                    if !self.search_expanded {
+                        self.search_expanded = true;
+                        self.sync_search_target(true);
+                    }
+                    self.song_scroll_y = 0.0;
                     // IME 上屏绕过 text_input on_input，搜索词变化时同样关闭在线面板
                     if self.online_search.as_ref().is_some_and(|p| {
                         online_search_query_changed(&p.query, &self.state.search_query)
                     }) {
                         self.close_online_search();
                     }
-                    return text_input::move_cursor_to(search_input_id(), pos);
+                    return Task::batch([
+                        text_input::move_cursor_to(search_input_id(), pos),
+                        scrollable::scroll_to(
+                            song_list_scroll_id(),
+                            scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
+                        ),
+                    ]);
                 }
                 Task::none()
             }

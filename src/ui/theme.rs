@@ -169,6 +169,7 @@ impl UiPalette {
         // 对比度护栏：防止误配黑底黑字或白底白字导致界面完全不可读
         palette.text_primary =
             ensure_readable_contrast(palette.bg_primary, palette.text_primary, is_dark);
+        palette.tooltip_text = palette.text_primary;
         palette
     }
 

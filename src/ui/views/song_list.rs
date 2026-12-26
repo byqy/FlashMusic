@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke};
 use iced::widget::{
-    button, column, container, mouse_area, row, scrollable, stack, text, text_input, tooltip, Space,
+    button, column, container, mouse_area, row, scrollable, stack, text_input, tooltip, Space,
 };
 use iced::{
     Alignment, Background, Border, Color, Element, Length, Padding, Point, Rectangle, Renderer,
@@ -17,7 +17,7 @@ use crate::models::{Playlist, Track};
 use crate::services::plugins::ListItemSchema;
 use crate::ui::icons::{icon_svg, IconKind};
 use crate::ui::plugin_runtime::{OnlineSearchPhase, OnlineSearchRuntime};
-use crate::ui::theme::{hex_to_color, scale_alpha, with_alpha, UiPalette};
+use crate::ui::theme::{scale_alpha, ui_text as text, with_alpha, UiPalette};
 use crate::ui::widgets::{
     app_tooltip, auto_hide_scroll, inline_confirm, marquee_text, marquee_text_styled,
     nav_item_button, playing_bars, touch_scroll,
@@ -388,7 +388,7 @@ fn song_row<'a, 'b, M: Clone + 'a>(
 
     let title_color = with_alpha(
         if is_current_here {
-            p.accent
+            p.active_row_text
         } else {
             p.text_primary
         },
@@ -461,7 +461,7 @@ fn song_row<'a, 'b, M: Clone + 'a>(
         };
         (props.panel_width - 32.0 - 48.0 - lead_w - right_w).max(80.0)
     };
-    let title_gradient = if is_current_here {
+    let title_gradient = if is_current_here && p.active_row_text == p.accent {
         Some((
             scale_alpha(p.brand_from, alpha),
             scale_alpha(p.brand_to, alpha),
@@ -1151,7 +1151,7 @@ fn pending_download_button<'a, M: Clone + 'a>(
 fn online_status_color(p: UiPalette, level: Option<&str>) -> Color {
     match level {
         Some("error") => p.danger,
-        Some("success") => hex_to_color("#10b981"),
+        Some("success") => p.success,
         _ => p.text_tertiary,
     }
 }

@@ -196,11 +196,7 @@ impl App {
             titlebar,
             container(body_clickable)
                 .width(Length::Fill)
-                .height(Length::Fill)
-                .style(move |_theme: &Theme| container::Style {
-                    background: Some(Background::Color(p.bg_primary)),
-                    ..Default::default()
-                }),
+                .height(Length::Fill),
             controls,
         ]
         .width(Length::Fill)
@@ -492,6 +488,10 @@ impl App {
                 container(row![content, right_gutter, divider].height(Length::Fill))
                     .width(Length::Fixed(w_pl))
                     .height(Length::Fill)
+                    .style(move |_theme: &Theme| container::Style {
+                        background: Some(Background::Color(p.bg_sidebar)),
+                        ..Default::default()
+                    })
                     .clip(true),
             )
             .on_enter(Message::PanelEntered(PanelKind::Playlists))
@@ -624,10 +624,23 @@ impl App {
                 );
             }
 
+            let songs_bg = if is_compact {
+                p.bg_sidebar
+            } else {
+                p.bg_primary
+            };
             let panel = mouse_area(
                 container(inner)
-                    .width(Length::Fixed(w_songs))
+                    .width(if w_lyrics < 2.0 {
+                        Length::Fill
+                    } else {
+                        Length::Fixed(w_songs)
+                    })
                     .height(Length::Fill)
+                    .style(move |_theme: &Theme| container::Style {
+                        background: Some(Background::Color(songs_bg)),
+                        ..Default::default()
+                    })
                     .clip(true),
             )
             .on_enter(Message::PanelEntered(PanelKind::Songs))
@@ -681,8 +694,12 @@ impl App {
 
             let panel = mouse_area(
                 container(row![left_gutter, content].height(Length::Fill))
-                    .width(Length::Fixed(w_lyrics))
+                    .width(Length::Fill)
                     .height(Length::Fill)
+                    .style(move |_theme: &Theme| container::Style {
+                        background: Some(Background::Color(p.bg_lyrics)),
+                        ..Default::default()
+                    })
                     .clip(true),
             )
             .on_enter(Message::PanelEntered(PanelKind::Lyrics))

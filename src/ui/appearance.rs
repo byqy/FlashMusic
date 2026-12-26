@@ -9,11 +9,24 @@ use crate::models::{
     create_profile_id, AppearanceBase, AppearanceProfile, BackgroundMode, ColorSlot,
     MAX_APPEARANCE_PROFILES,
 };
-use crate::ui::theme::color_to_hex;
 use crate::ui::views::appearance_studio::AppearanceNamingMode;
 use crate::ui::{App, Message};
 use crate::win;
 
+/// 将 `iced::Color` 格式化为 `#rrggbb`，若含透明度（`a < 0.999`）则格式化为 `#rrggbbaa`
+pub fn color_to_hex_or_rgba(c: iced::Color) -> String {
+    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let a = (c.a.clamp(0.0, 1.0) * 255.0).round() as u8;
+    if a < 255 {
+        format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
+    } else {
+        format!("#{r:02x}{g:02x}{b:02x}")
+    }
+}
+
+/// 同步取色板当前色值为指定色槽的实际颜色（保留半透明色槽的 Alpha 通道）
 /// 托管背景图片缩放上限（长边不超过 2560px，保持 2K/4K 屏清晰度同时控制体积）
 pub const MANAGED_BG_MAX_EDGE: u32 = 2560;
 /// 托管背景图片 JPEG 压缩质量
@@ -155,6 +168,7 @@ pub fn materialize_background_image_in(src: &Path, bg_dir: &Path) -> Result<Path
 }
 
 /// 托管指定外观方案双变体中引用的自定义图片（非 Image 模式清空残留 image_path 以便 GC 回收）
+#[cfg(test)]
 pub fn materialize_profile_backgrounds_in(
     prof: &mut AppearanceProfile,
     bg_dir: &Path,
@@ -209,10 +223,28 @@ pub fn gc_unused_backgrounds_in(profiles: &[AppearanceProfile], bg_dir: &Path) {
     }
 }
 
-/// 托管外观方案内引用的图片到应用数据目录 `%APPDATA%\xyz.byqy.flashmusic\backgrounds`
-pub fn materialize_profile_backgrounds(prof: &mut AppearanceProfile) -> Result<(), String> {
+/// 托管外观方案内引用的图片（严格校验当前编辑变体 `active_is_dark`；未编辑的另一变体若外部原图已丢失则清空避免阻塞保存）
+pub fn materialize_profile_backgrounds_for_active(
+    prof: &mut AppearanceProfile,
+    active_is_dark: bool,
+) -> Result<(), String> {
     let bg_dir = crate::storage::appearance_backgrounds_dir()?;
-    materialize_profile_backgrounds_in(prof, &bg_dir)
+    for (is_dark, variant) in [(true, &mut prof.dark), (false, &mut prof.light)] {
+        if variant.background.mode == BackgroundMode::Image {
+            if let Some(raw) = variant.background.image_path.clone() {
+                match materialize_background_image_in(Path::new(&raw), &bg_dir) {
+                    Ok(managed) => {
+                        variant.background.image_path = Some(managed.to_string_lossy().to_string());
+                    }
+                    Err(err) if is_dark == active_is_dark => return Err(err),
+                    Err(_) => variant.background.image_path = None,
+                }
+            }
+        } else {
+            variant.background.image_path = None;
+        }
+    }
+    Ok(())
 }
 
 /// 清理应用数据目录中不再被引用的孤儿托管背景图片
@@ -500,14 +532,14 @@ impl App {
         )
     }
 
-    /// 同步取色板当前色值为指定色槽的实际颜色
+    /// 同步取色板当前色值为指定色槽的实际颜色（保留半透明色槽的 Alpha 通道）
     pub(super) fn sync_studio_picker_to_slot(&mut self, slot: ColorSlot) {
         let col = self.palette.resolved_slot_color(slot);
         let hex = self
             .active_appearance_variant()
             .and_then(|v| v.colors.get(slot))
             .map(|s| s.to_string())
-            .unwrap_or_else(|| color_to_hex(col));
+            .unwrap_or_else(|| color_to_hex_or_rgba(col));
         let rgb_hex = if hex.len() >= 7 { &hex[..7] } else { "#8b5cf6" };
         self.appearance_picker_hsv = crate::ui::widgets::color_picker::hex_to_hsv(rgb_hex);
         self.appearance_picker_hex = hex;
@@ -544,6 +576,15 @@ impl App {
         }
     }
 
+    /// 保留当前 HEX 输入中的 8 位 Alpha 后缀（拖动 SV/色相时不抹掉半透明通道）
+    pub(super) fn merge_picker_alpha(&self, rgb_hex: String) -> String {
+        let cur = self.appearance_picker_hex.trim();
+        if rgb_hex.len() == 7 && cur.len() == 9 && cur.starts_with('#') {
+            format!("{rgb_hex}{}", cur[7..9].to_ascii_lowercase())
+        } else {
+            rgb_hex
+        }
+    }
     /// 取消浮窗内方案命名状态
     pub(super) fn clear_studio_naming(&mut self) {
         self.appearance_naming_mode = None;
@@ -700,7 +741,8 @@ impl App {
                     .active_appearance_profile()
                     .cloned()
                     .unwrap_or_else(|| self.make_default_studio_draft());
-                if let Err(err) = materialize_profile_backgrounds(&mut prof) {
+                let is_dark = self.studio_base().is_dark();
+                if let Err(err) = materialize_profile_backgrounds_for_active(&mut prof, is_dark) {
                     self.show_toast(
                         format!("{}: {err}", self.texts.appearance_bg_save_failed),
                         "error",
@@ -710,7 +752,6 @@ impl App {
                 prof.id = create_profile_id();
                 prof.name = name;
                 let id = prof.id.clone();
-                let is_dark = self.studio_base().is_dark();
                 self.appearance_draft = Some(prof.clone());
                 self.state.appearance.profiles.push(prof);
                 self.state

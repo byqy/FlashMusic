@@ -520,6 +520,10 @@ pub fn view<'a, M: Clone + 'a>(
         left: 12.0,
     });
 
+    let opaque_bg = Color {
+        a: 1.0,
+        ..p.bg_controls
+    };
     container(
         column![
             header,
@@ -534,7 +538,7 @@ pub fn view<'a, M: Clone + 'a>(
     .width(Length::Fill)
     .height(Length::Fill)
     .style(move |_theme: &Theme| container::Style {
-        background: Some(Background::Color(p.bg_controls)),
+        background: Some(Background::Color(opaque_bg)),
         border: Border {
             color: p.border,
             width: 1.0,

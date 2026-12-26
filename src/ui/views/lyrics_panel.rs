@@ -291,22 +291,30 @@ impl<M: Clone> canvas::Program<M> for LyricsCanvas<'_, M> {
                 let split_w = (text_w * fill).clamp(0.0, text_w);
                 let line_top = cy - line_h * 0.5;
 
-                // 左半已唱部分（played_from -> played_to 水平多段裁剪渐变，右边界严格对齐 x0 + split_w）
+                // 左半已唱部分（played_from -> played_to 水平多段裁剪渐变，首段左边界放宽至 0.0 防宽字体被裁）
                 if split_w > 0.5 && text_w > 0.5 {
                     const SLICES: usize = 5;
                     let sweep_end = x0 + split_w;
                     let slice_w = text_w / SLICES as f32;
                     for s in 0..SLICES {
-                        let sx0 = x0 + s as f32 * slice_w;
+                        let sx0 = if s == 0 { 0.0 } else { x0 + s as f32 * slice_w };
                         if sx0 >= sweep_end {
                             break;
                         }
                         let raw_sx1 = if s + 1 == SLICES {
-                            x0 + text_w
+                            if fill >= 0.999 {
+                                w
+                            } else {
+                                x0 + text_w
+                            }
                         } else {
                             x0 + (s + 1) as f32 * slice_w + 0.5
                         };
-                        let sx1 = raw_sx1.min(sweep_end);
+                        let sx1 = if s + 1 == SLICES && fill >= 0.999 {
+                            w
+                        } else {
+                            raw_sx1.min(sweep_end)
+                        };
                         let seg_w = sx1 - sx0;
                         if seg_w <= 0.25 {
                             continue;
@@ -338,12 +346,13 @@ impl<M: Clone> canvas::Program<M> for LyricsCanvas<'_, M> {
                         });
                     }
                 }
-                // 右半未唱部分（inactive_color）
+                // 右半未唱部分（inactive_color；fill==0 时放宽左边界至 0.0 防宽字体首字被裁）
                 if text_w - split_w > 0.5 {
+                    let rx0 = if fill <= 0.001 { 0.0 } else { x0 + split_w };
                     let right_clip = Rectangle {
-                        x: x0 + split_w,
+                        x: rx0,
                         y: line_top,
-                        width: (w - (x0 + split_w)).max(0.0),
+                        width: (w - rx0).max(0.0),
                         height: line_h,
                     };
                     frame.with_clip(right_clip, |f| {

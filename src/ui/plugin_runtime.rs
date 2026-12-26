@@ -452,7 +452,7 @@ impl App {
         };
         let border_col = match level {
             "error" => self.palette.danger,
-            "success" => crate::ui::theme::hex_to_color("#10b981"),
+            "success" => self.palette.success,
             _ => self.palette.accent,
         };
         let font_family = self

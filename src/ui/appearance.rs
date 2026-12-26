@@ -138,6 +138,28 @@ pub fn is_draft_dirty(
     draft.dark != baseline.dark || draft.light != baseline.light
 }
 
+/// 解析调色浮窗 HEX 输入（支持全角 `＃`、无 `#` 前缀、`#rrggbb` / `#rrggbbaa`，回车提交时额外支持 `#rgb` 简写展开）
+pub fn parse_studio_hex_input(raw: &str, allow_shorthand: bool) -> Option<String> {
+    let trimmed = raw.replace('＃', "#").trim().to_string();
+    let body = trimmed.strip_prefix('#').unwrap_or(&trimmed);
+    if allow_shorthand && body.len() == 3 && body.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut expanded = String::with_capacity(7);
+        expanded.push('#');
+        for ch in body.chars() {
+            let low = ch.to_ascii_lowercase();
+            expanded.push(low);
+            expanded.push(low);
+        }
+        return Some(expanded);
+    }
+    let candidate = if trimmed.starts_with('#') {
+        trimmed
+    } else {
+        format!("#{trimmed}")
+    };
+    crate::utils::accent::normalize_hex_rgba(&candidate)
+}
+
 impl App {
     /// 获取当前编辑的目标基底（浮窗打开时优先取预览轨）
     pub(super) fn studio_base(&self) -> AppearanceBase {
@@ -310,6 +332,19 @@ impl App {
         }
     }
 
+    /// 处理调色浮窗 HEX 文本输入或回车确认（支持粘贴空白与全角 `＃`，回车时展开 3 位简写并规范化显示）
+    pub(super) fn apply_studio_hex_text(&mut self, raw: &str, commit_shorthand: bool) {
+        let cleaned: String = raw.replace('＃', "#").trim().chars().take(9).collect();
+        self.appearance_picker_hex = cleaned.clone();
+        if let Some(norm) = parse_studio_hex_input(&cleaned, commit_shorthand) {
+            self.appearance_picker_hsv = crate::ui::widgets::color_picker::hex_to_hsv(&norm[..7]);
+            if commit_shorthand {
+                self.appearance_picker_hex = norm.clone();
+            }
+            self.apply_studio_slot_color(norm, true);
+        }
+    }
+
     /// 取消浮窗内方案命名状态
     pub(super) fn clear_studio_naming(&mut self) {
         self.appearance_naming_mode = None;
@@ -458,5 +493,37 @@ mod tests {
         assert!(!is_draft_dirty(Some(&accent_draft), None, "#10b981"));
         accent_draft.dark.colors.accent = Some("#222222".to_string());
         assert!(is_draft_dirty(Some(&accent_draft), None, "#10b981"));
+    }
+
+    #[test]
+    fn parse_studio_hex_input_handles_rgb_rrggbb_rrggbbaa_and_fullwidth() {
+        assert_eq!(
+            parse_studio_hex_input("#FF5500", false).as_deref(),
+            Some("#ff5500")
+        );
+        assert_eq!(
+            parse_studio_hex_input("  10b981  ", false).as_deref(),
+            Some("#10b981")
+        );
+        assert_eq!(
+            parse_studio_hex_input("＃1A2B3C", false).as_deref(),
+            Some("#1a2b3c")
+        );
+        assert_eq!(
+            parse_studio_hex_input("#11223380", false).as_deref(),
+            Some("#11223380")
+        );
+        // 输入过程中不展开 3 位简写，避免刚敲到 3 个字符就跳变
+        assert_eq!(parse_studio_hex_input("#f0a", false), None);
+        assert_eq!(
+            parse_studio_hex_input("#f0a", true).as_deref(),
+            Some("#ff00aa")
+        );
+        assert_eq!(
+            parse_studio_hex_input("09C", true).as_deref(),
+            Some("#0099cc")
+        );
+        assert_eq!(parse_studio_hex_input("#zzzzzz", true), None);
+        assert_eq!(parse_studio_hex_input("", true), None);
     }
 }

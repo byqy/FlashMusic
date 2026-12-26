@@ -920,6 +920,7 @@ impl App {
                 on_color_sv_change: Message::AppearanceColorSvChanged,
                 on_color_hue_change: Message::AppearanceColorHueChanged,
                 on_color_hex_input: Message::AppearanceColorHexInput,
+                on_color_hex_submit: Message::AppearanceColorHexSubmit,
                 on_preset_accent: Message::AppearanceColorPresetAccent,
                 on_scroll: Message::AppearanceScrolled,
             },

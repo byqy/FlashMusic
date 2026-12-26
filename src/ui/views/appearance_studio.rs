@@ -92,6 +92,7 @@ pub struct AppearanceStudioCallbacks<M> {
     pub on_color_sv_change: fn(f32, f32, bool) -> M,
     pub on_color_hue_change: fn(f32, bool) -> M,
     pub on_color_hex_input: fn(String) -> M,
+    pub on_color_hex_submit: M,
     pub on_preset_accent: fn(String) -> M,
     pub on_scroll: M,
 }
@@ -1078,19 +1079,35 @@ fn color_slot_block<'a, M: Clone + 'a>(
     .width(Length::Fill)
     .height(18.0);
 
+    let hex_body = props
+        .picker_hex
+        .trim()
+        .strip_prefix('#')
+        .or_else(|| props.picker_hex.trim().strip_prefix('＃'))
+        .unwrap_or(props.picker_hex.trim());
+    let hex_has_invalid_char = !hex_body.bytes().all(|b| b.is_ascii_hexdigit());
+
     let hex_input = text_input("#8b5cf6", props.picker_hex)
         .id(studio_hex_input_id())
         .on_input(cb.on_color_hex_input)
+        .on_submit(cb.on_color_hex_submit.clone())
         .font(font_regular())
         .size(fs(11.0))
         .padding([4, 7])
-        .width(96.0)
+        .width(100.0)
         .style(move |_theme: &Theme, status: text_input::Status| {
             let focused = matches!(status, text_input::Status::Focused);
+            let border_color = if hex_has_invalid_char {
+                p.danger
+            } else if focused {
+                p.accent
+            } else {
+                p.border
+            };
             text_input::Style {
                 background: Background::Color(p.bg_secondary),
                 border: Border {
-                    color: if focused { p.accent } else { p.border },
+                    color: border_color,
                     width: 1.0,
                     radius: 5.0.into(),
                 },
@@ -1101,9 +1118,13 @@ fn color_slot_block<'a, M: Clone + 'a>(
             }
         });
 
-    let mut bottom_row = row![hex_input, Space::with_width(Length::Fill)]
-        .spacing(6)
-        .align_y(Alignment::Center);
+    let mut bottom_row = row![
+        text("HEX").size(fs(10.0)).color(p.text_tertiary),
+        hex_input,
+        Space::with_width(Length::Fill),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
 
     if slot == ColorSlot::Accent {
         for &(_, hex) in &ACCENT_PRESETS {

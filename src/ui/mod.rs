@@ -41,7 +41,9 @@ use crate::services::updater::{self, DownloadEvent, UpdateCheckOutcome};
 use crate::state::{PlayerState, SideContent};
 use crate::storage;
 use crate::ui::theme::UiPalette;
-use crate::ui::views::appearance_studio::{studio_profile_name_input_id, AppearanceNamingMode};
+use crate::ui::views::appearance_studio::{
+    studio_hex_input_id, studio_profile_name_input_id, AppearanceNamingMode,
+};
 use crate::ui::views::playlist_sidebar::{create_playlist_input_id, rename_playlist_input_id};
 use crate::ui::views::plugin_modal::{plugin_modal_input_id, MountedSlotItem};
 use crate::ui::views::settings_view::{
@@ -403,6 +405,7 @@ pub enum Message {
     AppearanceColorSvChanged(f32, f32, bool),
     AppearanceColorHueChanged(f32, bool),
     AppearanceColorHexInput(String),
+    AppearanceColorHexSubmit,
     AppearanceColorPresetAccent(String),
     /// 外观方案单文件 JSON 导出 / 导入
     AppearanceExportJson,
@@ -1742,6 +1745,9 @@ impl App {
             || self.menu_creating
             || self.eq_saving_preset
             || self.plugin_modal.is_some()
+            || (self.appearance_window.is_some()
+                && (self.appearance_naming_mode.is_some()
+                    || self.appearance_selected_slot.is_some()))
     }
 
     fn should_enable_ime(&self) -> bool {
@@ -4308,19 +4314,12 @@ impl App {
                 Task::none()
             }
             Message::AppearanceColorHexInput(raw) => {
-                let cleaned: String = raw.chars().take(9).collect();
-                self.appearance_picker_hex = cleaned.clone();
-                let trimmed = cleaned.trim();
-                let candidate = if trimmed.starts_with('#') {
-                    trimmed.to_string()
-                } else {
-                    format!("#{trimmed}")
-                };
-                if let Some(norm) = crate::utils::accent::normalize_hex_rgba(&candidate) {
-                    self.appearance_picker_hsv =
-                        crate::ui::widgets::color_picker::hex_to_hsv(&norm[..7]);
-                    self.apply_studio_slot_color(norm, true);
-                }
+                self.apply_studio_hex_text(&raw, false);
+                Task::none()
+            }
+            Message::AppearanceColorHexSubmit => {
+                let raw = self.appearance_picker_hex.clone();
+                self.apply_studio_hex_text(&raw, true);
                 Task::none()
             }
             Message::AppearanceColorPresetAccent(hex) => {
@@ -4886,6 +4885,15 @@ impl App {
                         splice_ime_at_focused_cursor(&mut self.appearance_name_input, &committed);
                     self.appearance_name_error = None;
                     return text_input::move_cursor_to(studio_profile_name_input_id(), pos);
+                } else if self.appearance_window.is_some()
+                    && self.appearance_selected_slot.is_some()
+                {
+                    let normalized_commit = committed.replace('＃', "#");
+                    let mut buf = self.appearance_picker_hex.clone();
+                    let pos = splice_ime_at_focused_cursor(&mut buf, &normalized_commit);
+                    self.apply_studio_hex_text(&buf, false);
+                    let clamped_pos = pos.min(self.appearance_picker_hex.chars().count());
+                    return text_input::move_cursor_to(studio_hex_input_id(), clamped_pos);
                 } else if self.font_picker_open {
                     let pos = splice_ime_at_focused_cursor(&mut self.font_search, &committed);
                     return text_input::move_cursor_to(font_search_input_id(), pos);

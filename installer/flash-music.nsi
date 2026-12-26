@@ -69,7 +69,7 @@ Function .onInit
   Pop $0
   Pop $1
   ${If} $0 == 0
-    MessageBox MB_ICONQUESTION|MB_YESNO /SD IDYES "$(MsgRunningInstall)" IDYES close_running
+    MessageBox MB_ICONQUESTION|MB_YESNO "$(MsgRunningInstall)" /SD IDYES IDYES close_running
     Abort
   close_running:
     nsExec::ExecToStack 'taskkill /F /T /IM "${EXE_NAME}"'
@@ -92,7 +92,7 @@ Function un.onInit
   Pop $0
   Pop $1
   ${If} $0 == 0
-    MessageBox MB_ICONQUESTION|MB_YESNO /SD IDYES "$(MsgRunningUninstall)" IDYES un_close_running
+    MessageBox MB_ICONQUESTION|MB_YESNO "$(MsgRunningUninstall)" /SD IDYES IDYES un_close_running
     Abort
   un_close_running:
     nsExec::ExecToStack 'taskkill /F /T /IM "${EXE_NAME}"'

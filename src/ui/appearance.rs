@@ -427,18 +427,28 @@ impl App {
         self.appearance_draft.as_mut().expect("草稿已初始化")
     }
 
-    /// 修改当前调色浮窗变体（用户自建方案同步镜像至深浅两轨，实现所见即所得）
-    pub(super) fn mutate_studio_variant<F: FnOnce(&mut crate::models::AppearanceVariant)>(
+    /// 修改当前调色浮窗背景配置（深浅两轨共享同一套背景材质，避免切换主题时丢失壁纸/模糊/透明度）
+    pub(super) fn mutate_studio_background<
+        F: FnOnce(&mut crate::models::AppearanceBackgroundConfig),
+    >(
         &mut self,
         f: F,
     ) {
         let is_dark = self.studio_base().is_dark();
         let draft = self.ensure_studio_draft_mut();
-        f(draft.variant_mut(is_dark));
-        if !crate::models::is_builtin_preset_id(&draft.id) {
-            let unified = draft.variant(is_dark).clone();
-            draft.set_unified_variant(unified);
-        }
+        f(&mut draft.variant_mut(is_dark).background);
+        let shared = draft.variant(is_dark).background.clone();
+        draft.set_shared_background(shared);
+    }
+
+    /// 修改当前调色浮窗颜色覆写（仅作用于当前深/浅轨，防止深色底色与浅色底色互相污染）
+    pub(super) fn mutate_studio_colors<F: FnOnce(&mut crate::models::AppearanceColorOverrides)>(
+        &mut self,
+        f: F,
+    ) {
+        let is_dark = self.studio_base().is_dark();
+        let draft = self.ensure_studio_draft_mut();
+        f(&mut draft.variant_mut(is_dark).colors);
     }
 
     /// 判断当前调色浮窗草稿相对当前深/浅轨已保存方案是否存在未保存改动
@@ -570,7 +580,7 @@ impl App {
         let Some(slot) = self.appearance_selected_slot else {
             return;
         };
-        self.mutate_studio_variant(|v| v.colors.set(slot, Some(hex)));
+        self.mutate_studio_colors(|c| c.set(slot, Some(hex)));
         self.palette = self.resolve_current_palette();
         self.cached_iced_theme = self.palette.to_iced_theme();
         self.push_desktop_lyrics_snapshot();
@@ -821,8 +831,12 @@ impl App {
                     );
                     return Task::none();
                 }
-                let unified = prof.variant(is_dark).clone();
-                prof.set_unified_variant(unified);
+                let shared_bg = prof.variant(is_dark).background.clone();
+                prof.set_shared_background(shared_bg);
+                if prof.variant(!is_dark).colors.accent.is_none() {
+                    let seed_accent = prof.variant(is_dark).colors.accent.clone();
+                    prof.variant_mut(!is_dark).colors.accent = seed_accent;
+                }
                 prof.id = create_profile_id();
                 prof.name = name;
                 let id = prof.id.clone();

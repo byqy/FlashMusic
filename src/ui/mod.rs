@@ -4420,8 +4420,10 @@ impl App {
                         return Task::none();
                     }
                     if let Some(prof) = self.state.appearance.find_profile_mut(&id) {
-                        let unified = draft.variant(is_dark).clone();
-                        prof.set_unified_variant(unified);
+                        let shared_bg = draft.variant(is_dark).background.clone();
+                        draft.set_shared_background(shared_bg);
+                        prof.dark = draft.dark;
+                        prof.light = draft.light;
                         self.appearance_draft = Some(prof.clone());
                     }
                     appearance::gc_unused_backgrounds(&self.state.appearance.profiles);
@@ -4498,7 +4500,7 @@ impl App {
                 self.sync_appearance_background()
             }
             Message::AppearanceSetBgMode(mode) => {
-                self.mutate_studio_variant(|v| v.background.mode = mode);
+                self.mutate_studio_background(|bg| bg.mode = mode);
                 self.refresh_visuals();
                 self.sync_appearance_background()
             }
@@ -4513,9 +4515,9 @@ impl App {
                 Message::AppearanceBgImagePicked,
             ),
             Message::AppearanceBgImagePicked(Some(path)) => {
-                self.mutate_studio_variant(|v| {
-                    v.background.mode = BackgroundMode::Image;
-                    v.background.image_path = Some(path);
+                self.mutate_studio_background(|bg| {
+                    bg.mode = BackgroundMode::Image;
+                    bg.image_path = Some(path);
                 });
                 self.refresh_visuals();
                 self.sync_appearance_background()
@@ -4528,7 +4530,7 @@ impl App {
             }
             Message::AppearanceBgBlurChanged(blur) => {
                 let clamped = blur.clamp(0.0, 40.0);
-                self.mutate_studio_variant(|v| v.background.blur = clamped);
+                self.mutate_studio_background(|bg| bg.blur = clamped);
                 self.appearance_bg_debounce = Some(Instant::now() + Duration::from_millis(120));
                 Task::none()
             }
@@ -4538,7 +4540,7 @@ impl App {
             }
             Message::AppearanceBgScrimChanged(scrim) => {
                 let clamped = scrim.clamp(0.0, 0.85);
-                self.mutate_studio_variant(|v| v.background.scrim = clamped);
+                self.mutate_studio_background(|bg| bg.scrim = clamped);
                 self.appearance_bg_debounce = Some(Instant::now() + Duration::from_millis(120));
                 Task::none()
             }
@@ -4548,7 +4550,7 @@ impl App {
             }
             Message::AppearancePanelOpacityChanged(op) => {
                 let clamped = op.clamp(0.25, 1.0);
-                self.mutate_studio_variant(|v| v.background.panel_opacity = clamped);
+                self.mutate_studio_background(|bg| bg.panel_opacity = clamped);
                 self.palette = self.resolve_current_palette();
                 self.cached_iced_theme = self.palette.to_iced_theme();
                 Task::none()
@@ -4600,7 +4602,7 @@ impl App {
             Message::AppearanceCloseColorPicker => self.close_appearance_picker_window(),
             Message::AppearanceMatchControlsToPrimary => {
                 // 置为 None 始终保持与 bg_primary 自动同色派生，且后续修改主背景色也会联动
-                self.mutate_studio_variant(|v| v.colors.set(ColorSlot::BgControls, None));
+                self.mutate_studio_colors(|c| c.set(ColorSlot::BgControls, None));
                 self.refresh_visuals();
                 if self.appearance_selected_slot == Some(ColorSlot::BgControls) {
                     self.sync_studio_picker_to_slot(ColorSlot::BgControls);
@@ -4616,7 +4618,7 @@ impl App {
                     .active_profile(is_dark)
                     .and_then(|p| p.variant(is_dark).colors.get(slot))
                     .map(str::to_string);
-                self.mutate_studio_variant(|v| v.colors.set(slot, saved_hex));
+                self.mutate_studio_colors(|c| c.set(slot, saved_hex));
                 self.refresh_visuals();
                 if self.appearance_selected_slot == Some(slot) {
                     self.sync_studio_picker_to_slot(slot);

@@ -572,10 +572,10 @@ impl AppearanceProfile {
         }
     }
 
-    /// 将同一套配置同步写入深色与浅色两轨（用于用户自建方案的所见即所得语义）
-    pub fn set_unified_variant(&mut self, variant: AppearanceVariant) {
-        self.dark = variant.clone();
-        self.light = variant;
+    /// 将背景配置同步写入深色与浅色两轨（同一套方案内背景材质共享，深/浅颜色各自独立）
+    pub fn set_shared_background(&mut self, bg: AppearanceBackgroundConfig) {
+        self.dark.background = bg.clone();
+        self.light.background = bg;
     }
 
     pub fn normalize(&mut self) {
@@ -590,34 +590,26 @@ impl AppearanceProfile {
                 .is_dark();
             let legacy_bg = self.legacy_background.take();
             let legacy_colors = self.legacy_colors.take();
-            if is_builtin {
-                let target = self.variant_mut(target_dark);
-                if let Some(bg) = legacy_bg {
-                    target.background = bg;
+            if let Some(bg) = legacy_bg {
+                if is_builtin {
+                    self.variant_mut(target_dark).background = bg;
+                } else {
+                    self.set_shared_background(bg);
                 }
-                if let Some(colors) = legacy_colors {
-                    target.colors = colors;
-                }
-            } else {
-                let mut merged = self.variant(target_dark).clone();
-                if let Some(bg) = legacy_bg {
-                    merged.background = bg;
-                }
-                if let Some(colors) = legacy_colors {
-                    merged.colors = colors;
-                }
-                self.set_unified_variant(merged);
+            }
+            if let Some(colors) = legacy_colors {
+                self.variant_mut(target_dark).colors = colors;
             }
         }
         self.dark.normalize();
         self.light.normalize();
-        // 自动修复旧版仅写入单轨的用户自建方案（保留内置预置方案的双轨差异）
+        // 自动补齐旧版仅在一侧配置了背景材质的用户自建方案，但绝不跨轨覆盖颜色
         if !is_builtin {
-            let default_variant = AppearanceVariant::default();
-            if self.dark == default_variant && self.light != default_variant {
-                self.dark = self.light.clone();
-            } else if self.light == default_variant && self.dark != default_variant {
-                self.light = self.dark.clone();
+            let default_bg = AppearanceBackgroundConfig::default();
+            if self.dark.background == default_bg && self.light.background != default_bg {
+                self.dark.background = self.light.background.clone();
+            } else if self.light.background == default_bg && self.dark.background != default_bg {
+                self.light.background = self.dark.background.clone();
             }
         }
     }
@@ -1303,11 +1295,12 @@ mod tests {
         assert_eq!(p.light.background.scrim, 0.0);
         assert_eq!(p.light.colors.accent.as_deref(), Some("#aabbcc"));
         assert_eq!(p.light.colors.bg_primary, None);
-        // 用户自建方案在 normalize 后深浅两轨保持统一
-        assert_eq!(p.dark, p.light);
+        // 用户自建方案：背景材质共享，但深浅颜色各自独立
+        assert_eq!(p.dark.background, p.light.background);
         assert_eq!(p.dark.background.mode, BackgroundMode::Wallpaper);
         assert_eq!(p.dark.background.blur, 40.0);
         assert_eq!(p.dark.background.scrim, 0.0);
+        assert_eq!(p.dark.colors.accent, None);
 
         // 深浅两轨可分别绑定不同方案，任意方案均可通用
         s.profiles.push(AppearanceProfile::new_default(
@@ -1378,7 +1371,10 @@ mod tests {
     #[test]
     fn appearance_export_file_roundtrip_and_validation() {
         let mut profile = AppearanceProfile::new_default("p1".to_string(), "夜雾".to_string());
-        profile.dark.background.mode = BackgroundMode::Wallpaper;
+        profile.set_shared_background(AppearanceBackgroundConfig {
+            mode: BackgroundMode::Wallpaper,
+            ..Default::default()
+        });
         profile.dark.colors.accent = Some("#38bdf8".to_string());
         profile.light.colors.accent = Some("#0284c7".to_string());
         let file = AppearanceExportFile::from_profile(profile.clone());
@@ -1396,22 +1392,27 @@ mod tests {
     }
 
     #[test]
-    fn user_profile_with_only_light_variant_syncs_dark_and_preserves_builtin_dual_tracks() {
+    fn user_profile_shares_background_across_tracks_while_keeping_colors_independent() {
         let mut user =
             AppearanceProfile::new_default("prof_custom".to_string(), "晨雾".to_string());
         user.light.background.mode = BackgroundMode::Wallpaper;
         user.light.background.blur = 22.0;
         user.light.background.panel_opacity = 0.62;
         user.light.colors.accent = Some("#0ea5e9".to_string());
+        user.light.colors.bg_primary = Some("#f6f8fa".to_string());
         user.normalize();
-        assert_eq!(user.dark, user.light);
+        assert_eq!(user.dark.background, user.light.background);
         assert_eq!(user.dark.background.mode, BackgroundMode::Wallpaper);
         assert_eq!(user.dark.background.blur, 22.0);
         assert_eq!(user.dark.background.panel_opacity, 0.62);
+        // 颜色不跨轨覆盖，避免浅色底色/深色底色互相污染
+        assert_eq!(user.dark.colors.bg_primary, None);
+        assert_eq!(user.dark.colors.accent, None);
 
         // 内置预置方案保持深浅双轨各自独立
         let mut builtin =
             AppearanceProfile::new_default("builtin_test".to_string(), "预置测试".to_string());
+        builtin.light.background.mode = BackgroundMode::Wallpaper;
         builtin.light.colors.bg_primary = Some("#ffffff".to_string());
         builtin.normalize();
         assert_ne!(builtin.dark, builtin.light);

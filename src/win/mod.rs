@@ -177,11 +177,15 @@ mod ime_hook {
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowRect, HTCAPTION, WM_CHAR, WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
-        WM_IME_STARTCOMPOSITION, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SETTINGCHANGE,
+        WM_IME_STARTCOMPOSITION, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
+        WM_SETTINGCHANGE,
     };
 
     const IME_SUBCLASS_ID: usize = 0x464D_494D;
     const MAX_IME_RESULT_BYTES: i32 = 64 * 1024;
+    pub const WINDOW_MODE_AUX: usize = 0;
+    pub const WINDOW_MODE_MAIN: usize = 1;
+    pub const WINDOW_MODE_STUDIO: usize = 2;
 
     static HOOKED_HWND: AtomicIsize = AtomicIsize::new(0);
     static IME_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -274,13 +278,13 @@ mod ime_hook {
         }
     }
 
-    pub fn install(hwnd_raw: isize, is_main: bool) {
+    pub fn install(hwnd_raw: isize, mode: usize) {
         if hwnd_raw == 0 {
             return;
         }
         unsafe {
             let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
-            if is_main {
+            if mode == WINDOW_MODE_MAIN {
                 // 主窗默认解绑 IME 上下文，避免无输入框聚焦时单字母快捷键被中文输入法拦截；
                 // 输入框聚焦时由 set_active(true) 动态恢复。
                 let _ = ImmAssociateContextEx(hwnd, HIMC::default(), 0);
@@ -289,12 +293,7 @@ mod ime_hook {
             } else {
                 let _ = ImmAssociateContextEx(hwnd, HIMC::default(), IACE_DEFAULT);
             }
-            let _ = SetWindowSubclass(
-                hwnd,
-                Some(ime_subclass_proc),
-                IME_SUBCLASS_ID,
-                if is_main { 1 } else { 0 },
-            );
+            let _ = SetWindowSubclass(hwnd, Some(ime_subclass_proc), IME_SUBCLASS_ID, mode);
         }
     }
 
@@ -328,7 +327,9 @@ mod ime_hook {
         _uid: usize,
         ref_data: usize,
     ) -> LRESULT {
-        let is_main = ref_data != 0;
+        let mode = ref_data;
+        let is_main = mode == WINDOW_MODE_MAIN;
+        let is_studio = mode == WINDOW_MODE_STUDIO;
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if is_main && msg == WM_NCHITTEST && !TITLEBAR_MODAL_OPEN.load(Ordering::Relaxed) {
                 let mut rect = RECT::default();
@@ -351,6 +352,24 @@ mod ime_hook {
                         }
                     }
                 }
+            } else if is_studio && msg == WM_NCHITTEST {
+                let mut rect = RECT::default();
+                if GetWindowRect(hwnd, &mut rect).is_ok() {
+                    let dpi = GetDpiForWindow(hwnd);
+                    let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
+                    let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let lx = (sx - rect.left) as f32 / scale;
+                    let ly = (sy - rect.top) as f32 / scale;
+                    let win_w = (rect.right - rect.left) as f32 / scale;
+                    let win_h = (rect.bottom - rect.top) as f32 / scale;
+                    if let Some(hit) = super::studio_nchittest(lx, ly, win_w, win_h) {
+                        return Some(LRESULT(hit as isize));
+                    }
+                }
+            } else if is_studio && msg == WM_NCLBUTTONDBLCLK && wparam.0 == HTCAPTION as usize {
+                // 浮窗双击标题栏不触发系统最大化
+                return Some(LRESULT(0));
             } else if is_main && msg == WM_NCLBUTTONDOWN && wparam.0 == HTCAPTION as usize {
                 TITLEBAR_PRESSED.store(true, Ordering::Release);
                 super::notify_background_wake();
@@ -468,10 +487,68 @@ pub fn register_ime_sender(tx: tokio::sync::mpsc::UnboundedSender<String>) {
     let _ = tx;
 }
 
+/// 自定义外观浮窗的原生 WM_NCHITTEST 命中判定（逻辑像素）：
+/// 标题栏空白区返回 HTCAPTION 供 DWM 原生接管鼠标/触摸拖动；外缘 5px（四角 10px）返回缩放命中码；关闭按钮内区保持客户区
+pub fn studio_nchittest(lx: f32, ly: f32, win_w: f32, win_h: f32) -> Option<u32> {
+    const HTCAPTION: u32 = 2;
+    const HTLEFT: u32 = 10;
+    const HTRIGHT: u32 = 11;
+    const HTTOP: u32 = 12;
+    const HTTOPLEFT: u32 = 13;
+    const HTTOPRIGHT: u32 = 14;
+    const HTBOTTOM: u32 = 15;
+    const HTBOTTOMLEFT: u32 = 16;
+    const HTBOTTOMRIGHT: u32 = 17;
+
+    let edge = 5.0;
+    let corner = 10.0;
+    let header_h = 38.0;
+    let close_w = 44.0;
+
+    let on_left = lx >= 0.0 && lx < edge;
+    let on_right = lx <= win_w && lx > win_w - edge;
+    let on_top = ly >= 0.0 && ly < edge;
+    let on_bottom = ly <= win_h && ly > win_h - edge;
+
+    if lx >= 0.0 && lx < corner && ly >= 0.0 && ly < corner && (on_left || on_top) {
+        return Some(HTTOPLEFT);
+    }
+    if lx <= win_w && lx > win_w - corner && ly >= 0.0 && ly < corner && (on_right || on_top) {
+        return Some(HTTOPRIGHT);
+    }
+    if lx >= 0.0 && lx < corner && ly <= win_h && ly > win_h - corner && (on_left || on_bottom) {
+        return Some(HTBOTTOMLEFT);
+    }
+    if lx <= win_w
+        && lx > win_w - corner
+        && ly <= win_h
+        && ly > win_h - corner
+        && (on_right || on_bottom)
+    {
+        return Some(HTBOTTOMRIGHT);
+    }
+    if on_left {
+        return Some(HTLEFT);
+    }
+    if on_right {
+        return Some(HTRIGHT);
+    }
+    if on_top {
+        return Some(HTTOP);
+    }
+    if on_bottom {
+        return Some(HTBOTTOM);
+    }
+    if (edge..=header_h).contains(&ly) && lx >= edge && lx < (win_w - close_w).max(0.0) {
+        return Some(HTCAPTION);
+    }
+    None
+}
+
 /// 为主窗口挂接 WM_IME_COMPOSITION / WM_NCHITTEST / WM_SETTINGCHANGE 子类化（默认解绑 IME）
 pub fn enable_window_ime(hwnd_raw: isize) {
     #[cfg(target_os = "windows")]
-    ime_hook::install(hwnd_raw, true);
+    ime_hook::install(hwnd_raw, ime_hook::WINDOW_MODE_MAIN);
     #[cfg(not(target_os = "windows"))]
     let _ = hwnd_raw;
 }
@@ -487,7 +564,15 @@ pub fn set_window_ime_active(enabled: bool) {
 /// 为迷你小窗挂接 IME 上屏捕获（不启用主窗口标题栏 HTCAPTION 命中测试）
 pub fn enable_mini_window_ime(hwnd_raw: isize) {
     #[cfg(target_os = "windows")]
-    ime_hook::install(hwnd_raw, false);
+    ime_hook::install(hwnd_raw, ime_hook::WINDOW_MODE_AUX);
+    #[cfg(not(target_os = "windows"))]
+    let _ = hwnd_raw;
+}
+
+/// 为自定义外观浮窗挂接 IME 上屏捕获与原生 HTCAPTION / 边缘缩放命中测试（适配触摸屏拖动）
+pub fn enable_studio_window_ime(hwnd_raw: isize) {
+    #[cfg(target_os = "windows")]
+    ime_hook::install(hwnd_raw, ime_hook::WINDOW_MODE_STUDIO);
     #[cfg(not(target_os = "windows"))]
     let _ = hwnd_raw;
 }
@@ -1519,5 +1604,25 @@ mod tests {
         assert_eq!(l4.studio_x, 440);
         assert_eq!(l4.studio_w, 360);
         assert_eq!(l4.studio_h, 600);
+    }
+
+    #[test]
+    fn test_studio_nchittest_caption_close_button_and_edges() {
+        let (w, h) = (400.0, 640.0);
+        // 标题栏空白区返回 HTCAPTION (2)
+        assert_eq!(studio_nchittest(80.0, 20.0, w, h), Some(2));
+        // 右上关闭按钮内区保持客户区
+        assert_eq!(studio_nchittest(375.0, 20.0, w, h), None);
+        // 主体区域保持客户区
+        assert_eq!(studio_nchittest(200.0, 200.0, w, h), None);
+        // 四边与四角返回对应缩放命中码
+        assert_eq!(studio_nchittest(2.0, 200.0, w, h), Some(10));
+        assert_eq!(studio_nchittest(398.0, 200.0, w, h), Some(11));
+        assert_eq!(studio_nchittest(200.0, 2.0, w, h), Some(12));
+        assert_eq!(studio_nchittest(2.0, 2.0, w, h), Some(13));
+        assert_eq!(studio_nchittest(398.0, 2.0, w, h), Some(14));
+        assert_eq!(studio_nchittest(200.0, 638.0, w, h), Some(15));
+        assert_eq!(studio_nchittest(2.0, 638.0, w, h), Some(16));
+        assert_eq!(studio_nchittest(398.0, 638.0, w, h), Some(17));
     }
 }

@@ -4330,7 +4330,7 @@ impl App {
                         let hwnd = win32.hwnd.get();
                         win::apply_window_icon(hwnd);
                         win::apply_win11_rounded_corners(hwnd);
-                        win::enable_mini_window_ime(hwnd);
+                        win::enable_studio_window_ime(hwnd);
                         win::force_window_foreground(hwnd);
                         Some(hwnd)
                     } else {

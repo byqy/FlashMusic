@@ -4420,8 +4420,8 @@ impl App {
                         return Task::none();
                     }
                     if let Some(prof) = self.state.appearance.find_profile_mut(&id) {
-                        prof.dark = draft.dark;
-                        prof.light = draft.light;
+                        let unified = draft.variant(is_dark).clone();
+                        prof.set_unified_variant(unified);
                         self.appearance_draft = Some(prof.clone());
                     }
                     appearance::gc_unused_backgrounds(&self.state.appearance.profiles);
@@ -4498,11 +4498,7 @@ impl App {
                 self.sync_appearance_background()
             }
             Message::AppearanceSetBgMode(mode) => {
-                let is_dark = self.studio_base().is_dark();
-                self.ensure_studio_draft_mut()
-                    .variant_mut(is_dark)
-                    .background
-                    .mode = mode;
+                self.mutate_studio_variant(|v| v.background.mode = mode);
                 self.refresh_visuals();
                 self.sync_appearance_background()
             }
@@ -4517,13 +4513,10 @@ impl App {
                 Message::AppearanceBgImagePicked,
             ),
             Message::AppearanceBgImagePicked(Some(path)) => {
-                let is_dark = self.studio_base().is_dark();
-                let bg = &mut self
-                    .ensure_studio_draft_mut()
-                    .variant_mut(is_dark)
-                    .background;
-                bg.mode = BackgroundMode::Image;
-                bg.image_path = Some(path);
+                self.mutate_studio_variant(|v| {
+                    v.background.mode = BackgroundMode::Image;
+                    v.background.image_path = Some(path);
+                });
                 self.refresh_visuals();
                 self.sync_appearance_background()
             }
@@ -4534,11 +4527,8 @@ impl App {
                 self.sync_appearance_background()
             }
             Message::AppearanceBgBlurChanged(blur) => {
-                let is_dark = self.studio_base().is_dark();
-                self.ensure_studio_draft_mut()
-                    .variant_mut(is_dark)
-                    .background
-                    .blur = blur.clamp(0.0, 40.0);
+                let clamped = blur.clamp(0.0, 40.0);
+                self.mutate_studio_variant(|v| v.background.blur = clamped);
                 self.appearance_bg_debounce = Some(Instant::now() + Duration::from_millis(120));
                 Task::none()
             }
@@ -4547,11 +4537,8 @@ impl App {
                 self.sync_appearance_background()
             }
             Message::AppearanceBgScrimChanged(scrim) => {
-                let is_dark = self.studio_base().is_dark();
-                self.ensure_studio_draft_mut()
-                    .variant_mut(is_dark)
-                    .background
-                    .scrim = scrim.clamp(0.0, 0.85);
+                let clamped = scrim.clamp(0.0, 0.85);
+                self.mutate_studio_variant(|v| v.background.scrim = clamped);
                 self.appearance_bg_debounce = Some(Instant::now() + Duration::from_millis(120));
                 Task::none()
             }
@@ -4560,11 +4547,8 @@ impl App {
                 self.sync_appearance_background()
             }
             Message::AppearancePanelOpacityChanged(op) => {
-                let is_dark = self.studio_base().is_dark();
-                self.ensure_studio_draft_mut()
-                    .variant_mut(is_dark)
-                    .background
-                    .panel_opacity = op.clamp(0.25, 1.0);
+                let clamped = op.clamp(0.25, 1.0);
+                self.mutate_studio_variant(|v| v.background.panel_opacity = clamped);
                 self.palette = self.resolve_current_palette();
                 self.cached_iced_theme = self.palette.to_iced_theme();
                 Task::none()
@@ -4615,12 +4599,8 @@ impl App {
             }
             Message::AppearanceCloseColorPicker => self.close_appearance_picker_window(),
             Message::AppearanceMatchControlsToPrimary => {
-                let is_dark = self.studio_base().is_dark();
                 // 置为 None 始终保持与 bg_primary 自动同色派生，且后续修改主背景色也会联动
-                self.ensure_studio_draft_mut()
-                    .variant_mut(is_dark)
-                    .colors
-                    .set(ColorSlot::BgControls, None);
+                self.mutate_studio_variant(|v| v.colors.set(ColorSlot::BgControls, None));
                 self.refresh_visuals();
                 if self.appearance_selected_slot == Some(ColorSlot::BgControls) {
                     self.sync_studio_picker_to_slot(ColorSlot::BgControls);
@@ -4636,10 +4616,7 @@ impl App {
                     .active_profile(is_dark)
                     .and_then(|p| p.variant(is_dark).colors.get(slot))
                     .map(str::to_string);
-                self.ensure_studio_draft_mut()
-                    .variant_mut(is_dark)
-                    .colors
-                    .set(slot, saved_hex);
+                self.mutate_studio_variant(|v| v.colors.set(slot, saved_hex));
                 self.refresh_visuals();
                 if self.appearance_selected_slot == Some(slot) {
                     self.sync_studio_picker_to_slot(slot);

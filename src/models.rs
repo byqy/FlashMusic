@@ -572,9 +572,16 @@ impl AppearanceProfile {
         }
     }
 
+    /// 将同一套配置同步写入深色与浅色两轨（用于用户自建方案的所见即所得语义）
+    pub fn set_unified_variant(&mut self, variant: AppearanceVariant) {
+        self.dark = variant.clone();
+        self.light = variant;
+    }
+
     pub fn normalize(&mut self) {
         self.id = self.id.trim().to_string();
         self.name = self.name.trim().chars().take(48).collect();
+        let is_builtin = is_builtin_preset_id(&self.id);
         if self.legacy_background.is_some() || self.legacy_colors.is_some() {
             let target_dark = self
                 .legacy_base
@@ -583,16 +590,36 @@ impl AppearanceProfile {
                 .is_dark();
             let legacy_bg = self.legacy_background.take();
             let legacy_colors = self.legacy_colors.take();
-            let target = self.variant_mut(target_dark);
-            if let Some(bg) = legacy_bg {
-                target.background = bg;
-            }
-            if let Some(colors) = legacy_colors {
-                target.colors = colors;
+            if is_builtin {
+                let target = self.variant_mut(target_dark);
+                if let Some(bg) = legacy_bg {
+                    target.background = bg;
+                }
+                if let Some(colors) = legacy_colors {
+                    target.colors = colors;
+                }
+            } else {
+                let mut merged = self.variant(target_dark).clone();
+                if let Some(bg) = legacy_bg {
+                    merged.background = bg;
+                }
+                if let Some(colors) = legacy_colors {
+                    merged.colors = colors;
+                }
+                self.set_unified_variant(merged);
             }
         }
         self.dark.normalize();
         self.light.normalize();
+        // 自动修复旧版仅写入单轨的用户自建方案（保留内置预置方案的双轨差异）
+        if !is_builtin {
+            let default_variant = AppearanceVariant::default();
+            if self.dark == default_variant && self.light != default_variant {
+                self.dark = self.light.clone();
+            } else if self.light == default_variant && self.dark != default_variant {
+                self.light = self.dark.clone();
+            }
+        }
     }
 }
 
@@ -1276,7 +1303,11 @@ mod tests {
         assert_eq!(p.light.background.scrim, 0.0);
         assert_eq!(p.light.colors.accent.as_deref(), Some("#aabbcc"));
         assert_eq!(p.light.colors.bg_primary, None);
-        assert_eq!(p.dark.background.mode, BackgroundMode::Solid);
+        // 用户自建方案在 normalize 后深浅两轨保持统一
+        assert_eq!(p.dark, p.light);
+        assert_eq!(p.dark.background.mode, BackgroundMode::Wallpaper);
+        assert_eq!(p.dark.background.blur, 40.0);
+        assert_eq!(p.dark.background.scrim, 0.0);
 
         // 深浅两轨可分别绑定不同方案，任意方案均可通用
         s.profiles.push(AppearanceProfile::new_default(
@@ -1362,5 +1393,28 @@ mod tests {
             profile,
         };
         assert_eq!(bad.validate(), Err("invalid_format"));
+    }
+
+    #[test]
+    fn user_profile_with_only_light_variant_syncs_dark_and_preserves_builtin_dual_tracks() {
+        let mut user =
+            AppearanceProfile::new_default("prof_custom".to_string(), "晨雾".to_string());
+        user.light.background.mode = BackgroundMode::Wallpaper;
+        user.light.background.blur = 22.0;
+        user.light.background.panel_opacity = 0.62;
+        user.light.colors.accent = Some("#0ea5e9".to_string());
+        user.normalize();
+        assert_eq!(user.dark, user.light);
+        assert_eq!(user.dark.background.mode, BackgroundMode::Wallpaper);
+        assert_eq!(user.dark.background.blur, 22.0);
+        assert_eq!(user.dark.background.panel_opacity, 0.62);
+
+        // 内置预置方案保持深浅双轨各自独立
+        let mut builtin =
+            AppearanceProfile::new_default("builtin_test".to_string(), "预置测试".to_string());
+        builtin.light.colors.bg_primary = Some("#ffffff".to_string());
+        builtin.normalize();
+        assert_ne!(builtin.dark, builtin.light);
+        assert_eq!(builtin.dark, AppearanceVariant::default());
     }
 }

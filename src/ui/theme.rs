@@ -242,7 +242,7 @@ fn apply_profile_colors(palette: &mut UiPalette, colors: &AppearanceColorOverrid
         palette.bg_titlebar = bg;
         palette.bg_controls = bg;
         let rgb = color_to_rgb(bg);
-        if palette.is_dark {
+        if is_color_dark(bg) {
             palette.bg_input = with_alpha(rgb_to_color(shade_rgb(rgb, 0.08)), bg.a);
         } else {
             palette.bg_input = with_alpha(rgb_to_color(shade_rgb(rgb, -0.06)), bg.a);
@@ -251,7 +251,7 @@ fn apply_profile_colors(palette: &mut UiPalette, colors: &AppearanceColorOverrid
     if let Some(panel) = parse(&colors.bg_panel) {
         palette.bg_secondary = panel;
         let rgb = color_to_rgb(panel);
-        if palette.is_dark {
+        if is_color_dark(panel) {
             palette.bg_elevated = with_alpha(rgb_to_color(shade_rgb(rgb, 0.10)), panel.a);
         } else {
             palette.bg_elevated = panel;
@@ -337,6 +337,11 @@ fn relative_luminance(c: Color) -> f32 {
     0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
 }
 
+/// 根据实际颜色相对亮度判断底色是否偏深（用于跨深浅模式复用自定义方案时的派生与遮罩）
+pub fn is_color_dark(c: Color) -> bool {
+    relative_luminance(c) < 0.35
+}
+
 /// 计算前景色与背景色的 WCAG 对比度比值（1.0..=21.0）
 pub fn contrast_ratio(bg: Color, fg: Color) -> f32 {
     let l_bg = relative_luminance(bg);
@@ -344,13 +349,15 @@ pub fn contrast_ratio(bg: Color, fg: Color) -> f32 {
     (l_bg.max(l_fg) + 0.05) / (l_bg.min(l_fg) + 0.05)
 }
 
-/// 对比度护栏：当主文字与背景对比度 < 2.2 时回退到基准深浅色默认主文字色
-pub fn ensure_readable_contrast(bg: Color, fg: Color, is_dark: bool) -> Color {
+/// 对比度护栏：当主文字与背景对比度 < 2.2 时按实际背景亮度选择对比度更高的默认文字色
+pub fn ensure_readable_contrast(bg: Color, fg: Color, _is_dark: bool) -> Color {
     if contrast_ratio(bg, fg) < 2.2 {
-        if is_dark {
-            hex_to_color("#e0e0e0")
+        let light_fg = hex_to_color("#e0e0e0");
+        let dark_fg = hex_to_color("#2a2a3c");
+        if contrast_ratio(bg, light_fg) >= contrast_ratio(bg, dark_fg) {
+            light_fg
         } else {
-            hex_to_color("#2a2a3c")
+            dark_fg
         }
     } else {
         fg
@@ -657,6 +664,17 @@ mod tests {
             hex_to_color("#2a2a3c")
         );
         assert_eq!(ensure_readable_contrast(black, white, true), white);
+    }
+
+    #[test]
+    fn light_custom_profile_in_dark_mode_uses_actual_surface_luminance() {
+        let mut prof = AppearanceProfile::new_default("prof_l".to_string(), "浅暖".to_string());
+        prof.dark.colors.bg_primary = Some("#f6f1e7".to_string());
+        prof.dark.colors.text_primary = Some("#f5f5f5".to_string());
+        let p = UiPalette::resolve_with_profile("dark", true, "default", Some(&prof), None);
+        // 尽管外层是深色模式，浅底色仍应回退到深色文字与压暗派生输入框底色
+        assert_eq!(p.text_primary, hex_to_color("#2a2a3c"));
+        assert!(relative_luminance(p.bg_input) < relative_luminance(p.bg_primary));
     }
 
     #[test]

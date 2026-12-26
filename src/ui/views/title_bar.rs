@@ -593,7 +593,7 @@ fn search_box_style_tokens(
             0.28
         };
         with_alpha(p.bg_input, a)
-    } else if p.is_dark {
+    } else if crate::ui::theme::is_color_dark(p.bg_titlebar) {
         let a = if focused {
             0.18
         } else if has_query {

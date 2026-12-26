@@ -427,6 +427,20 @@ impl App {
         self.appearance_draft.as_mut().expect("草稿已初始化")
     }
 
+    /// 修改当前调色浮窗变体（用户自建方案同步镜像至深浅两轨，实现所见即所得）
+    pub(super) fn mutate_studio_variant<F: FnOnce(&mut crate::models::AppearanceVariant)>(
+        &mut self,
+        f: F,
+    ) {
+        let is_dark = self.studio_base().is_dark();
+        let draft = self.ensure_studio_draft_mut();
+        f(draft.variant_mut(is_dark));
+        if !crate::models::is_builtin_preset_id(&draft.id) {
+            let unified = draft.variant(is_dark).clone();
+            draft.set_unified_variant(unified);
+        }
+    }
+
     /// 判断当前调色浮窗草稿相对当前深/浅轨已保存方案是否存在未保存改动
     pub(super) fn is_appearance_draft_dirty(&self) -> bool {
         let is_dark = self.studio_base().is_dark();
@@ -507,7 +521,9 @@ impl App {
         if mode == BackgroundMode::Wallpaper {
             self.cached_wallpaper_sig = sig_full;
         }
-        let key = build_bg_cache_key(&path, blur, scrim, is_dark, sig_pair);
+        // 按当前实际主背景色亮度决定遮罩深浅，避免浅色自定义方案在深色模式下被压成暗遮罩
+        let scrim_is_dark = crate::ui::theme::is_color_dark(self.palette.bg_primary);
+        let key = build_bg_cache_key(&path, blur, scrim, scrim_is_dark, sig_pair);
         if self
             .active_bg_handle
             .as_ref()
@@ -524,7 +540,7 @@ impl App {
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    process_appearance_background(&task_path, blur, scrim, is_dark)
+                    process_appearance_background(&task_path, blur, scrim, scrim_is_dark)
                 })
                 .await
                 .ok()
@@ -554,11 +570,7 @@ impl App {
         let Some(slot) = self.appearance_selected_slot else {
             return;
         };
-        let is_dark = self.studio_base().is_dark();
-        self.ensure_studio_draft_mut()
-            .variant_mut(is_dark)
-            .colors
-            .set(slot, Some(hex));
+        self.mutate_studio_variant(|v| v.colors.set(slot, Some(hex)));
         self.palette = self.resolve_current_palette();
         self.cached_iced_theme = self.palette.to_iced_theme();
         self.push_desktop_lyrics_snapshot();
@@ -809,6 +821,8 @@ impl App {
                     );
                     return Task::none();
                 }
+                let unified = prof.variant(is_dark).clone();
+                prof.set_unified_variant(unified);
                 prof.id = create_profile_id();
                 prof.name = name;
                 let id = prof.id.clone();

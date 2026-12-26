@@ -736,9 +736,6 @@ pub struct AppearanceSettings {
     pub active_light_profile_id: Option<String>,
     #[serde(default)]
     pub profiles: Vec<AppearanceProfile>,
-    /// 是否已完成首次预置方案注入（避免用户主动删除预置后每次重启又被强行补回）
-    #[serde(default)]
-    pub builtin_presets_seeded: bool,
     // 兼容单槽位旧格式（normalize 时若双轨均为空则迁入深/浅两轨）
     #[serde(default, skip_serializing, rename = "activeProfileId")]
     legacy_active_profile_id: Option<String>,
@@ -776,31 +773,8 @@ impl AppearanceSettings {
         }
     }
 
-    /// 首次启动或老版本升级时自动注入内置 8 套预置方案（不覆盖已有方案，已注入过则跳过）
-    pub fn ensure_builtin_presets(&mut self) {
-        if self.builtin_presets_seeded {
-            return;
-        }
-        let existing: std::collections::HashSet<String> =
-            self.profiles.iter().map(|p| p.id.clone()).collect();
-        let mut merged = Vec::with_capacity(self.profiles.len() + 8);
-        for preset in builtin_appearance_presets() {
-            if !existing.contains(&preset.id) {
-                merged.push(preset);
-            }
-        }
-        merged.append(&mut self.profiles);
-        if merged.len() > MAX_APPEARANCE_PROFILES {
-            merged.truncate(MAX_APPEARANCE_PROFILES);
-        }
-        self.profiles = merged;
-        self.builtin_presets_seeded = true;
-    }
-
-    /// 恢复全部内置预置方案至出厂配色与名称（补回被删预置、还原被改预置，保留用户自建方案）
-    ///
-    /// 返回值表示方案列表是否发生了实际变化。
-    pub fn restore_builtin_presets(&mut self) -> bool {
+    /// 启动时同步 8 套内置只读预置方案到列表头部，同时完整保留用户自建方案
+    pub fn sync_builtin_presets(&mut self) {
         let user_profiles: Vec<AppearanceProfile> = self
             .profiles
             .iter()
@@ -812,11 +786,8 @@ impl AppearanceSettings {
         if rebuilt.len() > MAX_APPEARANCE_PROFILES {
             rebuilt.truncate(MAX_APPEARANCE_PROFILES);
         }
-        let changed = self.profiles != rebuilt || !self.builtin_presets_seeded;
         self.profiles = rebuilt;
-        self.builtin_presets_seeded = true;
         self.normalize();
-        changed
     }
 
     pub fn active_profile_id(&self, is_dark: bool) -> Option<&str> {
@@ -1353,28 +1324,23 @@ mod tests {
     }
 
     #[test]
-    fn builtin_presets_seed_and_restore_preserves_user_profiles() {
+    fn sync_builtin_presets_keeps_factory_presets_and_user_profiles() {
         let mut s = AppearanceSettings::default();
         s.profiles.push(AppearanceProfile::new_default(
             "user_custom_1".to_string(),
             "我的自建".to_string(),
         ));
-        s.ensure_builtin_presets();
-        assert!(s.builtin_presets_seeded);
+        s.sync_builtin_presets();
         assert_eq!(s.profiles.len(), 9);
         assert!(s.profiles.iter().any(|p| p.id == "user_custom_1"));
 
-        // 用户删除一套并改坏一套后，再次 ensure 不会强制复活
+        // 模拟旧数据里预置被改坏或缺失，启动同步应自动还原并保留用户自建方案
         s.profiles.retain(|p| p.id != "builtin_rose_vinyl");
         if let Some(p) = s.find_profile_mut("builtin_amber_paper") {
             p.name = "改名".to_string();
             p.dark.colors.accent = Some("#000000".to_string());
         }
-        s.ensure_builtin_presets();
-        assert!(s.find_profile("builtin_rose_vinyl").is_none());
-
-        // restore_builtin_presets 补回被删预置、还原被改预置，同时保留用户自建方案
-        assert!(s.restore_builtin_presets());
+        s.sync_builtin_presets();
         assert_eq!(s.profiles.len(), 9);
         assert!(s.find_profile("builtin_rose_vinyl").is_some());
         assert!(s.find_profile("user_custom_1").is_some());
@@ -1383,8 +1349,6 @@ mod tests {
                 .map(|p| p.name.as_str()),
             Some("暖咖纸墨")
         );
-        // 再次调用应返回 false（幂等）
-        assert!(!s.restore_builtin_presets());
     }
 
     #[test]

@@ -46,6 +46,7 @@ pub struct AppearanceStudioProps<'a> {
     pub preview_base: AppearanceBase,
     pub active_profile_id: Option<&'a str>,
     pub active_variant: Option<&'a AppearanceVariant>,
+    pub saved_variant: Option<&'a AppearanceVariant>,
     pub profiles: &'a [AppearanceProfile],
     pub background_source_name: Option<&'a str>,
     pub wallpaper_missing: bool,
@@ -75,7 +76,6 @@ pub struct AppearanceStudioCallbacks<M> {
     pub on_name_cancel: M,
     pub on_delete_profile: M,
     pub on_reset_profile: M,
-    pub on_restore_defaults: M,
     pub on_export_json: M,
     pub on_import_json: M,
     pub on_set_bg_mode: fn(BackgroundMode) -> M,
@@ -317,7 +317,9 @@ pub fn view<'a, M: Clone + 'a>(
 ) -> Element<'a, M> {
     let p = studio_surface_palette(props.palette);
     let t = props.texts;
-    let is_custom = props.active_profile_id.is_some();
+    let is_user_custom = props
+        .active_profile_id
+        .is_some_and(|id| !crate::models::is_builtin_preset_id(id));
 
     // 1. 顶部无边框标题栏（38px）
     let header_drag = mouse_area(
@@ -466,22 +468,21 @@ pub fn view<'a, M: Clone + 'a>(
     };
 
     let action_bar = row![
-        small_action_btn(p, t.rename, is_custom, false, cb.on_start_rename.clone()),
+        small_action_btn(
+            p,
+            t.rename,
+            is_user_custom,
+            false,
+            cb.on_start_rename.clone()
+        ),
         small_action_btn(
             p,
             t.appearance_delete,
-            is_custom,
+            is_user_custom,
             true,
             cb.on_delete_profile.clone(),
         ),
         Space::with_width(Length::Fill),
-        small_action_btn(
-            p,
-            t.appearance_restore_defaults,
-            true,
-            false,
-            cb.on_restore_defaults.clone(),
-        ),
         small_action_btn(
             p,
             t.appearance_import,
@@ -927,7 +928,7 @@ pub fn view<'a, M: Clone + 'a>(
             small_action_btn(
                 p,
                 t.appearance_save,
-                props.has_unsaved_changes,
+                is_user_custom && props.has_unsaved_changes,
                 false,
                 cb.on_save_profile.clone(),
             ),
@@ -974,6 +975,8 @@ fn color_slot_block<'a, M: Clone + 'a>(
     let t = props.texts;
     let is_expanded = props.selected_slot == Some(slot);
     let override_hex = props.active_variant.and_then(|v| v.colors.get(slot));
+    let saved_hex = props.saved_variant.and_then(|v| v.colors.get(slot));
+    let is_slot_dirty = override_hex != saved_hex;
     let current_col = props.palette.resolved_slot_color(slot);
     let display_hex = override_hex
         .map(|s| s.to_string())
@@ -1008,7 +1011,7 @@ fn color_slot_block<'a, M: Clone + 'a>(
     .spacing(8)
     .align_y(Alignment::Center);
 
-    if override_hex.is_some() {
+    if is_slot_dirty {
         row_items = row_items.push(
             button(
                 text(t.appearance_reset_slot)

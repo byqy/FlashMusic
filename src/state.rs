@@ -194,7 +194,7 @@ impl PlayerState {
 
         let mut appearance = p.appearance;
         appearance.normalize();
-        appearance.ensure_builtin_presets();
+        appearance.sync_builtin_presets();
         let mut state = Self {
             tracks: p.tracks,
             watched_folders: p.watched_folders,

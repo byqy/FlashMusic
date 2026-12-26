@@ -381,6 +381,10 @@ impl App {
                 saved_toast = true;
             }
             AppearanceNamingMode::Renaming(id) => {
+                if crate::models::is_builtin_preset_id(&id) {
+                    self.clear_studio_naming();
+                    return Task::none();
+                }
                 if let Some(prof) = self.state.appearance.find_profile_mut(&id) {
                     prof.name = name.clone();
                 }

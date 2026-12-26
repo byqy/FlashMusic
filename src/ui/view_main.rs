@@ -828,7 +828,6 @@ impl App {
                 on_import_plugin_zip: Message::SettingsImportPluginZip,
                 on_uninstall_plugin: Message::SettingsUninstallPlugin,
                 on_select_appearance_profile: Message::AppearanceSelectProfile,
-                on_restore_appearance_defaults: Message::AppearanceRestoreDefaults,
                 on_open_appearance_studio: Message::OpenAppearanceStudio,
                 on_install_preset_plugin: Message::SettingsInstallPresetPlugin,
                 on_check_preset_plugin_update: Message::SettingsCheckPresetPluginUpdate,
@@ -855,6 +854,11 @@ impl App {
         let active_variant = self
             .active_appearance_profile()
             .map(|p| p.variant(preview_base.is_dark()));
+        let saved_variant = self
+            .state
+            .appearance
+            .active_profile(preview_base.is_dark())
+            .map(|p| p.variant(preview_base.is_dark()));
         let has_unsaved_changes = self.is_appearance_draft_dirty();
         let wallpaper_missing = active_variant.is_some_and(|v| {
             v.background.mode == BackgroundMode::Wallpaper && self.active_bg_handle.is_none()
@@ -876,6 +880,7 @@ impl App {
                 preview_base,
                 active_profile_id,
                 active_variant,
+                saved_variant,
                 profiles: &self.state.appearance.profiles,
                 background_source_name: bg_source_name,
                 wallpaper_missing,
@@ -904,7 +909,6 @@ impl App {
                 on_name_cancel: Message::AppearanceNameCancel,
                 on_delete_profile: Message::AppearanceDeleteProfile,
                 on_reset_profile: Message::AppearanceResetCurrentProfile,
-                on_restore_defaults: Message::AppearanceRestoreDefaults,
                 on_export_json: Message::AppearanceExportJson,
                 on_import_json: Message::AppearanceImportJson,
                 on_set_bg_mode: Message::AppearanceSetBgMode,

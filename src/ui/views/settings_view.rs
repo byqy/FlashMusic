@@ -201,7 +201,6 @@ pub struct SettingsViewCallbacks<M> {
     pub on_check_preset_plugin_update: fn(String) -> M,
     pub on_uninstall_plugin: fn(String) -> M,
     pub on_select_appearance_profile: fn(Option<String>) -> M,
-    pub on_restore_appearance_defaults: M,
     pub on_open_appearance_studio: M,
     pub on_open_plugins_dir: M,
     pub on_refresh_plugins: M,
@@ -1292,35 +1291,12 @@ fn view_general<'a, M: Clone + 'a>(
     })
     .on_press(cb.on_open_appearance_studio.clone());
 
-    let restore_defaults_btn = button(
-        text(t.appearance_restore_defaults)
-            .size(crate::ui::theme::fs(11.0))
-            .color(p.text_secondary)
-            .wrapping(Wrapping::None),
-    )
-    .padding([4, 10])
-    .style(move |_theme: &Theme, status: button::Status| {
-        let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
-        button::Style {
-            background: Some(Background::Color(if h { p.hover } else { p.bg_secondary })),
-            text_color: if h { p.text_primary } else { p.text_secondary },
-            border: Border {
-                color: p.border,
-                width: 1.0,
-                radius: 6.0.into(),
-            },
-            shadow: Shadow::default(),
-        }
-    })
-    .on_press(cb.on_restore_appearance_defaults.clone());
-
     let profile_header = row![
         text(t.appearance_profile_label)
             .size(crate::ui::theme::fs(11.0))
             .color(p.text_secondary)
             .wrapping(Wrapping::None),
         Space::with_width(Length::Fill),
-        restore_defaults_btn,
         customize_btn,
     ]
     .spacing(8)

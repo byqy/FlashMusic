@@ -385,7 +385,6 @@ pub enum Message {
     AppearanceNameCancel,
     AppearanceDeleteProfile,
     AppearanceResetCurrentProfile,
-    AppearanceRestoreDefaults,
     /// 浮窗背景管理
     AppearanceSetBgMode(BackgroundMode),
     AppearancePickBgImage,
@@ -4099,32 +4098,39 @@ impl App {
                     return Task::none();
                 }
                 let is_dark = self.studio_base().is_dark();
-                if let Some(id) = self
+                let Some(id) = self
                     .state
                     .appearance
                     .active_profile_id(is_dark)
                     .map(str::to_string)
-                {
-                    if let Some(draft) = self.appearance_draft.clone() {
-                        if let Some(prof) = self.state.appearance.find_profile_mut(&id) {
-                            prof.dark = draft.dark;
-                            prof.light = draft.light;
-                            self.appearance_draft = Some(prof.clone());
-                        }
-                        self.appearance_bg_debounce = None;
-                        self.refresh_visuals();
-                        storage::save_state_async(self.state.to_persisted());
-                        self.show_toast(self.texts.appearance_save_ok.to_string(), "success");
-                        return self.sync_appearance_background();
-                    }
+                else {
+                    return Task::none();
+                };
+                // 内置预置方案只读，仅允许另存为，禁止直接保存覆写
+                if crate::models::is_builtin_preset_id(&id) {
                     return Task::none();
                 }
-                self.start_studio_save_as()
+                if let Some(draft) = self.appearance_draft.clone() {
+                    if let Some(prof) = self.state.appearance.find_profile_mut(&id) {
+                        prof.dark = draft.dark;
+                        prof.light = draft.light;
+                        self.appearance_draft = Some(prof.clone());
+                    }
+                    self.appearance_bg_debounce = None;
+                    self.refresh_visuals();
+                    storage::save_state_async(self.state.to_persisted());
+                    self.show_toast(self.texts.appearance_save_ok.to_string(), "success");
+                    return self.sync_appearance_background();
+                }
+                Task::none()
             }
             Message::AppearanceStartSaveAs => self.start_studio_save_as(),
             Message::AppearanceStartRename => {
                 let is_dark = self.studio_base().is_dark();
                 if let Some(prof) = self.state.appearance.active_profile(is_dark) {
+                    if crate::models::is_builtin_preset_id(&prof.id) {
+                        return Task::none();
+                    }
                     let id = prof.id.clone();
                     let name = prof.name.clone();
                     self.appearance_naming_mode = Some(AppearanceNamingMode::Renaming(id));
@@ -4152,6 +4158,9 @@ impl App {
                     .active_profile_id(is_dark)
                     .map(str::to_string)
                 {
+                    if crate::models::is_builtin_preset_id(&id) {
+                        return Task::none();
+                    }
                     self.state.appearance.profiles.retain(|p| p.id != id);
                     self.state.appearance.normalize();
                     self.appearance_draft = None;
@@ -4176,45 +4185,6 @@ impl App {
                 if let Some(slot) = self.appearance_selected_slot {
                     self.sync_studio_picker_to_slot(slot);
                 }
-                self.sync_appearance_background()
-            }
-            Message::AppearanceRestoreDefaults => {
-                let is_dark = self.effective_is_dark();
-                let cur_id = self
-                    .state
-                    .appearance
-                    .active_profile_id(is_dark)
-                    .map(str::to_string);
-                let had_dirty = self.is_appearance_draft_dirty();
-                let old_profile = cur_id
-                    .as_deref()
-                    .and_then(|id| self.state.appearance.find_profile(id).cloned());
-                let _presets_changed = self.state.appearance.restore_builtin_presets();
-                let cur_preset_modified = cur_id
-                    .as_deref()
-                    .is_some_and(crate::models::is_builtin_preset_id)
-                    && (had_dirty
-                        || old_profile.as_ref()
-                            != cur_id
-                                .as_deref()
-                                .and_then(|id| self.state.appearance.find_profile(id)));
-                if !cur_preset_modified {
-                    self.state.appearance.set_active_profile_id(is_dark, None);
-                    self.appearance_draft = None;
-                } else {
-                    self.appearance_draft = self.state.appearance.active_profile(is_dark).cloned();
-                }
-                self.appearance_bg_debounce = None;
-                self.clear_studio_naming();
-                self.refresh_visuals();
-                if let Some(slot) = self.appearance_selected_slot {
-                    self.sync_studio_picker_to_slot(slot);
-                }
-                storage::save_state_async(self.state.to_persisted());
-                self.show_toast(
-                    self.texts.appearance_restore_defaults_ok.to_string(),
-                    "success",
-                );
                 self.sync_appearance_background()
             }
             Message::AppearanceSetBgMode(mode) => {
@@ -4310,16 +4280,21 @@ impl App {
                 Task::none()
             }
             Message::AppearanceResetColorSlot(slot) => {
+                // 复位为该色槽在已保存方案/预置/默认中的原色值，而非清空为内置默认紫
                 let is_dark = self.studio_base().is_dark();
-                if self.appearance_draft.is_some() {
-                    self.ensure_studio_draft_mut()
-                        .variant_mut(is_dark)
-                        .colors
-                        .set(slot, None);
-                    self.refresh_visuals();
-                    if self.appearance_selected_slot == Some(slot) {
-                        self.sync_studio_picker_to_slot(slot);
-                    }
+                let saved_hex = self
+                    .state
+                    .appearance
+                    .active_profile(is_dark)
+                    .and_then(|p| p.variant(is_dark).colors.get(slot))
+                    .map(str::to_string);
+                self.ensure_studio_draft_mut()
+                    .variant_mut(is_dark)
+                    .colors
+                    .set(slot, saved_hex);
+                self.refresh_visuals();
+                if self.appearance_selected_slot == Some(slot) {
+                    self.sync_studio_picker_to_slot(slot);
                 }
                 Task::none()
             }

@@ -25,9 +25,11 @@ pub fn init_taskbar_channel() -> mpsc::UnboundedReceiver<TaskbarAction> {
 #[cfg(target_os = "windows")]
 mod imp {
     use super::*;
+    use std::cell::RefCell;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::sync::Mutex;
+    use windows::core::w;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
@@ -44,10 +46,21 @@ mod imp {
         THBF_ENABLED, THBN_CLICKED, THB_FLAGS, THB_ICON, THB_TOOLTIP, THUMBBUTTON,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateIconIndirect, DestroyIcon, GetWindowRect, IsZoomed, SetWindowPos, HICON, HTBOTTOM,
-        HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICONINFO,
-        SWP_NOACTIVATE, SWP_NOZORDER, WM_COMMAND, WM_NCDESTROY, WM_NCHITTEST, WM_TOUCH,
+        CreateIconIndirect, DestroyIcon, GetWindowRect, IsZoomed, RegisterWindowMessageW,
+        SetWindowPos, HICON, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP,
+        HTTOPLEFT, HTTOPRIGHT, ICONINFO, SWP_NOACTIVATE, SWP_NOZORDER, WM_COMMAND, WM_NCDESTROY,
+        WM_NCHITTEST, WM_TOUCH,
     };
+
+    struct ReattachState {
+        list: ITaskbarList3,
+        buttons: [THUMBBUTTON; 3],
+    }
+
+    thread_local! {
+        static TASKBAR_CREATED_MSG: RefCell<u32> = const { RefCell::new(0) };
+        static REATTACH_STATE: RefCell<Option<ReattachState>> = const { RefCell::new(None) };
+    }
 
     const BTN_PREV: u32 = 1001;
     const BTN_PLAY_PAUSE: u32 = 1002;
@@ -303,7 +316,9 @@ mod imp {
                 pixels[idx + 3] = alpha;
             }
         }
-        let hbm_mask = unsafe { CreateBitmap(SIZE, SIZE, 1, 1, None) };
+        // 32x32 1bpp 位图每行 4 字节（32-bit 对齐），共 128 字节全零掩码
+        let mask_bits = [0u8; (SIZE as usize) * 4];
+        let hbm_mask = unsafe { CreateBitmap(SIZE, SIZE, 1, 1, Some(mask_bits.as_ptr().cast())) };
         if hbm_mask.is_invalid() {
             unsafe {
                 let _ = DeleteObject(hbm_color.into());
@@ -511,7 +526,20 @@ mod imp {
             if let Ok(mut guard) = TOUCH_RESIZE.lock() {
                 *guard = None;
             }
+            REATTACH_STATE.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
             let _ = RemoveWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID);
+        } else {
+            let tb_created = TASKBAR_CREATED_MSG.with(|cell| *cell.borrow());
+            if tb_created != 0 && msg == tb_created {
+                REATTACH_STATE.with(|cell| {
+                    if let Some(st) = cell.borrow().as_ref() {
+                        let _ = st.list.HrInit();
+                        let _ = st.list.ThumbBarAddButtons(hwnd, &st.buttons);
+                    }
+                });
+            }
         }
         DefSubclassProc(hwnd, msg, wparam, lparam)
     }
@@ -550,6 +578,16 @@ mod imp {
             ];
             let tb = Self { hwnd, list, icons };
             let btns = tb.build_buttons(is_playing, prev_tip, play_tip, pause_tip, next_tip);
+            let tb_msg = unsafe { RegisterWindowMessageW(w!("TaskbarButtonCreated")) };
+            TASKBAR_CREATED_MSG.with(|cell| {
+                *cell.borrow_mut() = tb_msg;
+            });
+            REATTACH_STATE.with(|cell| {
+                *cell.borrow_mut() = Some(ReattachState {
+                    list: tb.list.clone(),
+                    buttons: btns,
+                });
+            });
             unsafe {
                 let _ = tb.list.ThumbBarAddButtons(hwnd, &btns);
                 let _ = SetWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID, 0);
@@ -626,6 +664,11 @@ mod imp {
                 None
             };
             let btns = self.build_buttons(is_playing, prev_tip, play_tip, pause_tip, next_tip);
+            REATTACH_STATE.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    st.buttons = btns;
+                }
+            });
             unsafe {
                 let _ = self.list.ThumbBarUpdateButtons(self.hwnd, &btns);
             }
@@ -642,6 +685,9 @@ mod imp {
 
     impl Drop for TaskbarToolbar {
         fn drop(&mut self) {
+            REATTACH_STATE.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
             unsafe {
                 let _ = RemoveWindowSubclass(self.hwnd, Some(subclass_proc), SUBCLASS_ID);
             }

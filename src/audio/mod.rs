@@ -235,10 +235,21 @@ impl AudioEngine {
         start_pos: f64,
         volume: f32,
     ) -> Result<Option<u64>, String> {
-        // 切歌时仅释放旧 Sink，复用现有 WASAPI OutputStream（仅在流失效或默认设备变更时重建），消除切歌重建延迟与爆音
+        self.load_internal(path, start_pos, volume, false)
+    }
+
+    fn load_internal(
+        &mut self,
+        path: &str,
+        start_pos: f64,
+        volume: f32,
+        start_paused: bool,
+    ) -> Result<Option<u64>, String> {
+        // 切歌时仅释放旧 Sink 并立即清除 loaded_path，避免加载失败后 play() 误播上一首
         if let Some(sink) = self.sink.take() {
             sink.stop();
         }
+        self.loaded_path = None;
         if self.is_output_failed() || self.default_device_changed() {
             self.output = None;
         }
@@ -281,11 +292,17 @@ impl AudioEngine {
         let handle = self.ensure_output()?;
         let sink = Sink::try_new(handle).map_err(|e| format!("创建音频输出通道失败: {e}"))?;
         sink.set_volume(volume.clamp(0.0, 1.0));
+        if start_paused {
+            sink.pause();
+        }
         sink.append(eq_source);
         if start_pos.is_finite() && start_pos > 0.0 {
-            let _ = sink.try_seek(Duration::from_secs_f64(start_pos));
+            let safe_pos = start_pos.min(1e12);
+            let _ = sink.try_seek(Duration::from_secs_f64(safe_pos));
         }
-        sink.play();
+        if !start_paused {
+            sink.play();
+        }
 
         self.sink = Some(sink);
         self.reset_stall_watchdog(Instant::now());
@@ -318,7 +335,7 @@ impl AudioEngine {
         }
     }
 
-    /// 播放期健康巡检：检测 WASAPI 流报错、无设备后恢复或输出线程无声卡死（>750ms 未拉取新样本），自动重建输出流续播
+    /// 播放期健康巡检：检测 WASAPI 流报错、无设备后恢复或输出线程无声卡死（>1200ms 未拉取新样本），自动重建输出流续播
     pub fn poll_health(&mut self, now: Instant, fallback_pos: f64, volume: f32) -> bool {
         let stalled = match self.sink.as_ref() {
             None => self.loaded_path.is_some(),
@@ -379,7 +396,7 @@ impl AudioEngine {
         if !seconds.is_finite() {
             return;
         }
-        let target_secs = seconds.max(0.0);
+        let target_secs = seconds.clamp(0.0, 1e12);
         let need_recover = if self.is_output_failed() || self.default_device_changed() {
             self.sink.as_ref().map(|s| (s.is_paused(), s.volume()))
         } else if let Some(sink) = &self.sink {
@@ -392,14 +409,12 @@ impl AudioEngine {
             None
         };
 
-        // 若当前音频输出流已失效（报错/切换设备/try_seek 超时），自动在最新默认音频设备上重建并定位继续
+        // 若当前音频输出流已失效（报错/切换设备/try_seek 超时），自动在最新默认音频设备上重建并定位继续（暂停态先 pause 再 append 避免短暂发声）
         if let Some((was_paused, vol)) = need_recover {
             if let Some(path) = self.loaded_path.clone() {
                 // try_seek 超时/流异常恢复必须强制重建 WASAPI OutputStream
                 self.output = None;
-                if self.load_and_play(&path, target_secs, vol).is_ok() && was_paused {
-                    self.pause();
-                }
+                let _ = self.load_internal(&path, target_secs, vol, was_paused);
             }
         } else if self.sink.is_some() {
             // 慢速 seek 完成后重置卡死计时器，避免误判为输出流卡顿

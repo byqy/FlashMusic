@@ -1,6 +1,7 @@
 use crate::models::{LyricFile, ScanResult, Track};
 use crate::services::single_instance::is_audio_file;
 use lofty::file::AudioFile;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -85,9 +86,14 @@ fn entry_kind(entry: &fs::DirEntry, path: &Path) -> Option<(bool, bool)> {
     }
 }
 
-fn scan_recursive(dir: &Path, depth: usize, out: &mut Vec<Track>) {
+fn scan_recursive(dir: &Path, depth: usize, visited: &mut HashSet<PathBuf>, out: &mut Vec<Track>) {
     if depth > MAX_DEPTH {
         return;
+    }
+    if let Ok(canon) = fs::canonicalize(dir) {
+        if !visited.insert(canon) {
+            return;
+        }
     }
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -99,7 +105,7 @@ fn scan_recursive(dir: &Path, depth: usize, out: &mut Vec<Track>) {
             continue;
         };
         if is_dir {
-            scan_recursive(&path, depth + 1, out);
+            scan_recursive(&path, depth + 1, visited, out);
         } else if is_file && is_audio_file(&path) {
             out.push(track_from_path(&path));
         }
@@ -109,10 +115,11 @@ fn scan_recursive(dir: &Path, depth: usize, out: &mut Vec<Track>) {
 /// 同步扫描文件夹列表（兼容直接传入单曲路径，供 backfill_durations 复用）
 pub fn scan_folders_sync(folders: &[String]) -> ScanResult {
     let mut tracks = Vec::new();
+    let mut visited = HashSet::new();
     for folder in folders {
         let path = PathBuf::from(folder);
         if path.is_dir() {
-            scan_recursive(&path, 0, &mut tracks);
+            scan_recursive(&path, 0, &mut visited, &mut tracks);
         } else if path.is_file() && is_audio_file(&path) {
             tracks.push(track_from_path(&path));
         }
@@ -171,9 +178,19 @@ fn is_lyric_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn scan_lyric_recursive(dir: &Path, depth: usize, out: &mut Vec<LyricFile>) {
+fn scan_lyric_recursive(
+    dir: &Path,
+    depth: usize,
+    visited: &mut HashSet<PathBuf>,
+    out: &mut Vec<LyricFile>,
+) {
     if depth > MAX_DEPTH {
         return;
+    }
+    if let Ok(canon) = fs::canonicalize(dir) {
+        if !visited.insert(canon) {
+            return;
+        }
     }
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -185,7 +202,7 @@ fn scan_lyric_recursive(dir: &Path, depth: usize, out: &mut Vec<LyricFile>) {
             continue;
         };
         if is_dir {
-            scan_lyric_recursive(&path, depth + 1, out);
+            scan_lyric_recursive(&path, depth + 1, visited, out);
         } else if is_file && is_lyric_file(&path) {
             let name = path
                 .file_stem()
@@ -203,10 +220,11 @@ fn scan_lyric_recursive(dir: &Path, depth: usize, out: &mut Vec<LyricFile>) {
 /// 同步扫描歌词文件夹
 pub fn scan_lyric_folders_sync(folders: &[String]) -> Vec<LyricFile> {
     let mut files = Vec::new();
+    let mut visited = HashSet::new();
     for folder in folders {
         let path = PathBuf::from(folder);
         if path.is_dir() {
-            scan_lyric_recursive(&path, 0, &mut files);
+            scan_lyric_recursive(&path, 0, &mut visited, &mut files);
         } else if path.is_file() && is_lyric_file(&path) {
             let name = path
                 .file_stem()

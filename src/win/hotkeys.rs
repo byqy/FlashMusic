@@ -191,11 +191,6 @@ mod imp {
     const VK_MEDIA_STOP: u32 = 0xB2;
     const VK_MEDIA_PLAY_PAUSE: u32 = 0xB3;
 
-    struct LoopState {
-        event_tx: mpsc::UnboundedSender<HotkeyEvent>,
-        registered_ids: Vec<i32>,
-    }
-
     pub(super) fn wake_hwnd(raw: isize) {
         if raw != 0 {
             let hwnd = HWND(raw as *mut core::ffi::c_void);
@@ -299,9 +294,10 @@ mod imp {
         settings: &ShortcutSettings,
         suspended: bool,
         smtc_available: bool,
-        state: &mut LoopState,
+        registered_ids: &mut Vec<i32>,
+        event_tx: &mpsc::UnboundedSender<HotkeyEvent>,
     ) {
-        unregister_all(hwnd, &mut state.registered_ids);
+        unregister_all(hwnd, registered_ids);
 
         let mut failed_global = HashSet::new();
         if !suspended && settings.global_enabled {
@@ -324,7 +320,7 @@ mod imp {
                 let id = action.win32_hotkey_id();
                 let res = unsafe { RegisterHotKey(Some(hwnd), id, HOT_KEY_MODIFIERS(mods), vk) };
                 if res.is_ok() {
-                    state.registered_ids.push(id);
+                    registered_ids.push(id);
                 } else {
                     failed_global.insert(action);
                 }
@@ -341,12 +337,12 @@ mod imp {
             ];
             for (id, vk) in media_keys {
                 if unsafe { RegisterHotKey(Some(hwnd), id, MOD_NOREPEAT, vk) }.is_ok() {
-                    state.registered_ids.push(id);
+                    registered_ids.push(id);
                 }
             }
         }
 
-        let _ = state.event_tx.send(HotkeyEvent::RegistrationReport {
+        let _ = event_tx.send(HotkeyEvent::RegistrationReport {
             failed_global,
             smtc_available,
         });
@@ -369,9 +365,10 @@ mod imp {
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         if msg == WM_HOTKEY {
-            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut LoopState;
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }
+                as *const mpsc::UnboundedSender<HotkeyEvent>;
             if !ptr.is_null() {
-                let state = unsafe { &*ptr };
+                let tx = unsafe { &*ptr };
                 let id = wparam.0 as i32;
                 let ev = match id {
                     MEDIA_HOTKEY_PLAY_PAUSE => Some(HotkeyEvent::MediaPlayPause),
@@ -381,7 +378,7 @@ mod imp {
                     _ => ShortcutAction::from_win32_hotkey_id(id).map(HotkeyEvent::Action),
                 };
                 if let Some(ev) = ev {
-                    let _ = state.event_tx.send(ev);
+                    let _ = tx.send(ev);
                     crate::win::notify_background_wake();
                 }
             }
@@ -413,11 +410,9 @@ mod imp {
             let _ = RegisterClassW(&wc);
         }
 
-        let mut state = Box::new(LoopState {
-            event_tx: event_tx.clone(),
-            registered_ids: Vec::new(),
-        });
-        let state_ptr = (&mut *state) as *mut LoopState;
+        // 仅向 GWLP_USERDATA 存放只读的 sender 指针，杜绝 Box<LoopState> 别名 UB
+        let tx_raw = Box::into_raw(Box::new(event_tx.clone()));
+        let mut registered_ids: Vec<i32> = Vec::new();
 
         // 必须创建真实隐藏顶级窗口（严禁用 HWND_MESSAGE），否则 SMTC GetForWindow 会失败
         let hwnd = unsafe {
@@ -433,11 +428,12 @@ mod imp {
                 None,
                 None,
                 Some(hinst.into()),
-                Some(state_ptr.cast()),
+                Some(tx_raw.cast()),
             )
         };
         let Ok(hwnd) = hwnd else {
             unsafe {
+                drop(Box::from_raw(tx_raw));
                 CoUninitialize();
             }
             return;
@@ -455,7 +451,14 @@ mod imp {
         }
 
         let mut suspended = false;
-        apply_hotkeys(hwnd, &settings, suspended, smtc_available, &mut state);
+        apply_hotkeys(
+            hwnd,
+            &settings,
+            suspended,
+            smtc_available,
+            &mut registered_ids,
+            &event_tx,
+        );
 
         // 先消费创建窗口期间可能已经入队的命令
         let mut should_quit = false;
@@ -463,7 +466,14 @@ mod imp {
             match cmd {
                 HotkeyCmd::ApplySettings(next) => {
                     settings = next;
-                    apply_hotkeys(hwnd, &settings, suspended, smtc_available, &mut state);
+                    apply_hotkeys(
+                        hwnd,
+                        &settings,
+                        suspended,
+                        smtc_available,
+                        &mut registered_ids,
+                        &event_tx,
+                    );
                     if let Some((ref smtc, _)) = smtc_state {
                         let mut snap = smtc_snapshot.clone();
                         snap.enabled = settings.media_keys_enabled;
@@ -473,7 +483,14 @@ mod imp {
                 }
                 HotkeyCmd::SetSuspended(s) => {
                     suspended = s;
-                    apply_hotkeys(hwnd, &settings, suspended, smtc_available, &mut state);
+                    apply_hotkeys(
+                        hwnd,
+                        &settings,
+                        suspended,
+                        smtc_available,
+                        &mut registered_ids,
+                        &event_tx,
+                    );
                 }
                 HotkeyCmd::UpdateSmtc(snap) => {
                     smtc_snapshot = snap;
@@ -505,7 +522,8 @@ mod imp {
                                     &settings,
                                     suspended,
                                     smtc_available,
-                                    &mut state,
+                                    &mut registered_ids,
+                                    &event_tx,
                                 );
                                 if let Some((ref smtc, _)) = smtc_state {
                                     let mut snap = smtc_snapshot.clone();
@@ -521,7 +539,8 @@ mod imp {
                                     &settings,
                                     suspended,
                                     smtc_available,
-                                    &mut state,
+                                    &mut registered_ids,
+                                    &event_tx,
                                 );
                             }
                             HotkeyCmd::UpdateSmtc(snap) => {
@@ -548,7 +567,7 @@ mod imp {
             }
         }
 
-        unregister_all(hwnd, &mut state.registered_ids);
+        unregister_all(hwnd, &mut registered_ids);
         if let Some((smtc, token)) = smtc_state {
             let _ = smtc.SetPlaybackStatus(MediaPlaybackStatus::Closed);
             let _ = smtc.SetIsEnabled(false);
@@ -556,7 +575,9 @@ mod imp {
         }
         hwnd_out.store(0, Ordering::Release);
         unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(hwnd);
+            drop(Box::from_raw(tx_raw));
             PostQuitMessage(0);
             CoUninitialize();
         }

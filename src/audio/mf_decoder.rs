@@ -172,25 +172,36 @@ mod imp {
                         self.eof = true;
                         return false;
                     }
-                    if (flags
-                        & (MF_SOURCE_READERF_ENDOFSTREAM.0 | MF_SOURCE_READERF_ERROR.0) as u32)
-                        != 0
-                    {
+                    if (flags & MF_SOURCE_READERF_ERROR.0 as u32) != 0 {
                         self.eof = true;
                         return false;
                     }
+                    let is_eos = (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0;
+                    if is_eos {
+                        self.eof = true;
+                        if sample_opt.is_none() {
+                            return false;
+                        }
+                    }
                     // 格式变更通知为正常行为（AAC/WMA/MP3 首帧常触发），重新确认浮点 PCM 输出与声道/采样率后继续读取
                     if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 {
+                        let mut skip_sample = false;
                         if let Ok(actual) = reader.GetCurrentMediaType(AUDIO_STREAM) {
                             let is_float = actual
                                 .GetGUID(&MF_MT_SUBTYPE)
                                 .is_ok_and(|g| g == MFAudioFormat_Float);
                             if !is_float {
-                                if let Ok(out_type) = MFCreateMediaType() {
-                                    let _ = out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
-                                    let _ = out_type.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float);
-                                    let _ =
-                                        reader.SetCurrentMediaType(AUDIO_STREAM, None, &out_type);
+                                skip_sample = true;
+                                let set_ok = MFCreateMediaType()
+                                    .and_then(|out_type| {
+                                        out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+                                        out_type.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float)?;
+                                        reader.SetCurrentMediaType(AUDIO_STREAM, None, &out_type)
+                                    })
+                                    .is_ok();
+                                if !set_ok {
+                                    self.eof = true;
+                                    return false;
                                 }
                             }
                             if let Ok(cur_type) = reader.GetCurrentMediaType(AUDIO_STREAM) {
@@ -207,7 +218,7 @@ mod imp {
                                 }
                             }
                         }
-                        if sample_opt.is_none() {
+                        if skip_sample || sample_opt.is_none() {
                             empty_retries += 1;
                             if empty_retries >= MAX_EMPTY_READ_RETRIES {
                                 self.eof = true;
@@ -282,7 +293,13 @@ mod imp {
 
     impl Source for MediaFoundationSource {
         fn current_frame_len(&self) -> Option<usize> {
-            None
+            let rem = self.buffer.len().saturating_sub(self.cursor);
+            if rem > 0 {
+                Some(rem)
+            } else {
+                // 返回 Some(0) 会令部分 rodio 版本提前结束；仅在缓冲为空时触发一次安全 refill，确保格式变更后 rodio 重新读取采样率/声道
+                None
+            }
         }
 
         fn channels(&self) -> u16 {

@@ -699,11 +699,17 @@ pub fn set_window_owner(hwnd_raw: isize, owner_hwnd_raw: isize) {
     #[cfg(target_os = "windows")]
     unsafe {
         use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::WindowsAndMessaging::{SetWindowLongPtrW, GWLP_HWNDPARENT};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsWindow, SetWindowLongPtrW, GWLP_HWNDPARENT,
+        };
         if hwnd_raw == 0 || owner_hwnd_raw == 0 {
             return;
         }
         let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        let owner = HWND(owner_hwnd_raw as *mut core::ffi::c_void);
+        if !IsWindow(Some(hwnd)).as_bool() || !IsWindow(Some(owner)).as_bool() {
+            return;
+        }
         SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner_hwnd_raw);
     }
     #[cfg(not(target_os = "windows"))]
@@ -956,6 +962,9 @@ pub fn begin_window_resize(hwnd_raw: isize, dir: ResizeDirection) {
             ResizeDirection::SouthWest => 7,
             ResizeDirection::SouthEast => 8,
         };
+        if hwnd_raw == 0 {
+            return;
+        }
         let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
         let _ = PostMessageW(
             Some(hwnd),

@@ -191,8 +191,31 @@ fn private_updates_dir() -> PathBuf {
     std::env::temp_dir()
 }
 
+fn prune_old_updates_dir(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if name.ends_with(".exe") || name.ends_with(".part") {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
 fn unique_download_path(file_name: &str) -> (PathBuf, PathBuf) {
     let dir = private_updates_dir();
+    if file_name.to_ascii_lowercase().ends_with(".exe") {
+        prune_old_updates_dir(&dir);
+    }
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -505,17 +528,18 @@ pub fn check_plugin_release(
 ) -> Result<UpdateCheckOutcome, String> {
     let api_url = format!("https://api.github.com/repos/{owner}/{repo}/releases/latest");
     let page_url = format!("https://github.com/{owner}/{repo}/releases/latest");
-    match winhttp_get_bytes(&api_url, true)
-        .and_then(|bytes| parse_plugin_release_response(&bytes, owner, repo, current_version))
-    {
-        Ok(outcome) => Ok(outcome),
-        Err(api_err) => match winhttp_head_redirect_location(&page_url).and_then(|loc| {
-            parse_plugin_redirect_location(&loc, owner, repo, asset_template, current_version)
-        }) {
-            Ok(outcome) => Ok(outcome),
-            Err(_) => Err(api_err),
-        },
-    }
+    let api_bytes = match winhttp_get_bytes(&api_url, true) {
+        Ok(bytes) => bytes,
+        Err(api_err) => {
+            return match winhttp_head_redirect_location(&page_url).and_then(|loc| {
+                parse_plugin_redirect_location(&loc, owner, repo, asset_template, current_version)
+            }) {
+                Ok(outcome) => Ok(outcome),
+                Err(_) => Err(api_err),
+            };
+        }
+    };
+    parse_plugin_release_response(&api_bytes, owner, repo, current_version)
 }
 
 /// 流式下载 `.fmplugin` 插件包至 `%TEMP%`，通过 `tx` 持续上报进度与完成路径

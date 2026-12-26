@@ -175,12 +175,15 @@ impl PlayerState {
             .current_path
             .as_deref()
             .and_then(|path| p.tracks.iter().position(|t| t.path == path));
-        // 同步恢复时长，防止启动未点播放时进度条停在 0
-        let duration = current_index
-            .and_then(|idx| p.tracks.get(idx))
-            .map(|t| t.duration as f64)
-            .unwrap_or(0.0);
-        let position = p.position.max(0.0);
+        let (current_path, position, duration) = if let Some(idx) = current_index {
+            (
+                p.current_path,
+                p.position.max(0.0),
+                p.tracks.get(idx).map(|t| t.duration as f64).unwrap_or(0.0),
+            )
+        } else {
+            (None, 0.0, 0.0)
+        };
         let needs_resume = current_index.is_some() && position > 0.0;
         let side_content = if p.sidebar_collapsed {
             SideContent::None
@@ -199,7 +202,7 @@ impl PlayerState {
             tracks: p.tracks,
             watched_folders: p.watched_folders,
             lyric_folders: p.lyric_folders,
-            current_path: p.current_path,
+            current_path,
             current_index,
             position,
             duration,
@@ -468,12 +471,14 @@ impl PlayerState {
     pub fn remove_next_up_at(&mut self, queue_idx: usize) {
         if queue_idx < self.next_up_queue.len() {
             self.next_up_queue.remove(queue_idx);
+            self.prune_orphan_standalone_tracks();
         }
     }
 
     /// 清空全部待播放队列
     pub fn clear_next_up(&mut self) {
         self.next_up_queue.clear();
+        self.prune_orphan_standalone_tracks();
     }
 
     /// 消费并取出待播放队列中指定索引项对应的全局曲目索引（同步更新播放来源视图）
@@ -542,6 +547,7 @@ impl PlayerState {
     /// 计算上一曲目标索引（取消未生效 next_up；随机模式仅在历史命中队列时弹出）
     pub fn resolve_prev_track(&mut self) -> Option<usize> {
         self.next_up_queue.clear();
+        self.prune_orphan_standalone_tracks();
         let queue = self.queue_tracks();
         if self.mode == PlayMode::Shuffle {
             for i in (0..self.play_history.len()).rev() {
@@ -694,8 +700,14 @@ impl PlayerState {
         merge_scanned_tracks(&mut self.tracks, scanned);
         self.relocate_current(path_before.as_deref(), id_before.as_deref());
 
+        let norm_folder = |s: &str| {
+            s.replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase()
+        };
         for folder in folders {
-            if !self.watched_folders.contains(folder) {
+            let nf = norm_folder(folder);
+            if !self.watched_folders.iter().any(|f| norm_folder(f) == nf) {
                 self.watched_folders.push(folder.clone());
             }
         }
@@ -768,14 +780,29 @@ impl PlayerState {
             .retain(|item| !removed_ids.contains(&item.track_id));
 
         if was_current_removed && auto_play_next {
-            if self.tracks.is_empty() {
-                self.is_playing = false;
-                self.current_index = None;
-                self.current_path = None;
-                return (removed, None);
+            let queue = self.queue_tracks();
+            if let Some(target) = queue.first() {
+                if let Some(next_idx) = self.tracks.iter().position(|t| t.id == target.id) {
+                    self.current_index = Some(next_idx);
+                    self.current_path = Some(self.tracks[next_idx].path.clone());
+                    self.position = 0.0;
+                    self.duration = self.tracks[next_idx].duration as f64;
+                    return (removed, Some(next_idx));
+                }
             }
-            let next_idx = old_current_idx.min(self.tracks.len() - 1);
-            return (removed, Some(next_idx));
+            if old_current_idx < self.tracks.len() && self.tracks[old_current_idx].in_library {
+                self.current_index = Some(old_current_idx);
+                self.current_path = Some(self.tracks[old_current_idx].path.clone());
+                self.position = 0.0;
+                self.duration = self.tracks[old_current_idx].duration as f64;
+                return (removed, Some(old_current_idx));
+            }
+            self.is_playing = false;
+            self.current_index = None;
+            self.current_path = None;
+            self.position = 0.0;
+            self.duration = 0.0;
+            return (removed, None);
         }
 
         self.current_index = self
@@ -785,6 +812,8 @@ impl PlayerState {
         if self.current_index.is_none() {
             self.current_path = None;
             self.is_playing = false;
+            self.position = 0.0;
+            self.duration = 0.0;
         }
         (removed, None)
     }
@@ -793,6 +822,11 @@ impl PlayerState {
     /// 返回 is_current（若为 true 且原在播放，调用方应以新路径在原 position 无缝重载音频）
     pub fn apply_rename_result(&mut self, old_id: &str, result: RenameResult) -> bool {
         self.apply_track_path_change(old_id, result, true, true)
+    }
+
+    /// 同步 pending 缓存曲目的路径变更（保留 pending 标记且不清空搜索词）
+    pub fn apply_pending_cache_sync(&mut self, old_id: &str, result: RenameResult) -> bool {
+        self.apply_track_path_change(old_id, result, false, true)
     }
 
     /// 联网缓存曲目正式下载迁移：按缓存路径定位 pending 曲目并迁移到正式路径，
@@ -898,21 +932,29 @@ impl PlayerState {
                 t.id = new_id.clone();
                 target_idx_after = new_tracks.len();
                 new_tracks.push(t);
-            } else if t.id != new_id && t.path != result.path {
+            } else if t.id != new_id && !t.path.eq_ignore_ascii_case(&result.path) {
                 new_tracks.push(t);
             } else {
                 ghost_ids.push(t.id);
             }
         }
         self.tracks = new_tracks;
-        for ghost_id in ghost_ids {
-            self.pending_downloads.remove(&ghost_id);
+        for ghost_id in &ghost_ids {
+            self.pending_downloads.remove(ghost_id);
+            if ghost_id != &new_id {
+                for pl in &mut self.playlists {
+                    remove_track_id(&mut pl.track_ids, ghost_id);
+                }
+                remove_track_id(&mut self.favorite_track_ids, ghost_id);
+                self.play_history.retain(|h| h != ghost_id);
+                self.next_up_queue.retain(|item| &item.track_id != ghost_id);
+            }
         }
 
         if current_was_pos {
             self.current_index = Some(target_idx_after);
         } else if let Some(cid) = current_before_id {
-            // 若当前曲本身是刚被清除的幽灵（cid == new_id），自动指向新改名曲
+            // 若当前曲本身是刚被清除的幽灵（cid == new_id 或位于 ghost_ids），自动指向新改名曲
             self.current_index = self
                 .tracks
                 .iter()
@@ -927,9 +969,19 @@ impl PlayerState {
         }
         replace_track_id(&mut self.favorite_track_ids, old_id, &new_id);
         replace_track_id(&mut self.play_history, old_id, &new_id);
-        for item in &mut self.next_up_queue {
+        let mut seen_next = HashSet::with_capacity(self.next_up_queue.len());
+        self.next_up_queue.retain_mut(|item| {
             if item.track_id == old_id {
                 item.track_id = new_id.clone();
+            }
+            seen_next.insert(item.track_id.clone())
+        });
+        if let Some(ref mut undo) = self.deleted_playlist_undo {
+            replace_track_id(&mut undo.playlist.track_ids, old_id, &new_id);
+            for ghost_id in &ghost_ids {
+                if ghost_id != &new_id {
+                    remove_track_id(&mut undo.playlist.track_ids, ghost_id);
+                }
             }
         }
         if is_current || self.current_path.as_deref() == Some(old_path.as_str()) {
@@ -966,15 +1018,23 @@ impl PlayerState {
         let was_current = self.current_index == Some(idx);
         self.tracks.remove(idx);
 
-        if self.tracks.is_empty() {
+        if was_current {
+            let queue = self.queue_tracks();
+            if let Some(target) = queue.first() {
+                if let Some(next_idx) = self.tracks.iter().position(|t| t.id == target.id) {
+                    self.current_index = Some(next_idx);
+                    self.current_path = Some(self.tracks[next_idx].path.clone());
+                    self.position = 0.0;
+                    self.duration = self.tracks[next_idx].duration as f64;
+                    return Some(next_idx);
+                }
+            }
             self.is_playing = false;
             self.current_index = None;
             self.current_path = None;
             self.position = 0.0;
             self.duration = 0.0;
             None
-        } else if was_current {
-            Some(idx.min(self.tracks.len() - 1))
         } else {
             if let Some(cur) = self.current_index {
                 if idx < cur {
@@ -987,18 +1047,36 @@ impl PlayerState {
 
     /// 移除监控文件夹并清理其下歌曲及全部引用；返回当前曲是否被删除（需停止音频）
     pub fn remove_folder(&mut self, folder: &str) -> bool {
-        self.watched_folders.retain(|f| f != folder);
-        let prefix = format!("{}\\", folder.trim_end_matches(['\\', '/'])).to_lowercase();
+        let norm_dir = |s: &str| {
+            format!(
+                "{}\\",
+                s.replace('/', "\\")
+                    .trim_end_matches('\\')
+                    .to_ascii_lowercase()
+            )
+        };
+        let target_prefix = norm_dir(folder);
+        self.watched_folders
+            .retain(|f| norm_dir(f) != target_prefix);
+        let remaining_prefixes: Vec<String> =
+            self.watched_folders.iter().map(|f| norm_dir(f)).collect();
+        let should_remove = |t: &Track| {
+            if !t.in_library {
+                return false;
+            }
+            let p_norm = t.path.replace('/', "\\").to_ascii_lowercase();
+            p_norm.starts_with(&target_prefix)
+                && !remaining_prefixes.iter().any(|rp| p_norm.starts_with(rp))
+        };
         let removed_ids: HashSet<String> = self
             .tracks
             .iter()
-            .filter(|t| t.in_library && t.path.to_lowercase().starts_with(&prefix))
+            .filter(|t| should_remove(t))
             .map(|t| t.id.clone())
             .collect();
         let current_before = self.current_track().map(|t| t.id.clone());
 
-        self.tracks
-            .retain(|t| !(t.in_library && t.path.to_lowercase().starts_with(&prefix)));
+        self.tracks.retain(|t| !should_remove(t));
         let valid_ids: HashSet<&str> = self.tracks.iter().map(|t| t.id.as_str()).collect();
         self.pending_downloads
             .retain(|id, _| valid_ids.contains(id.as_str()));
@@ -1131,6 +1209,10 @@ impl PlayerState {
         let Some(index) = self.playlists.iter().position(|p| p.id == id) else {
             return false;
         };
+        if self.deleted_playlist_undo.is_some() {
+            self.deleted_playlist_undo = None;
+            self.prune_orphan_standalone_tracks();
+        }
         let snapshot = self.playlists.remove(index);
         let was_active = self.active_playlist_id.as_deref() == Some(id);
         let was_source = self.playing_from_playlist_id.as_deref() == Some(id);
@@ -1242,6 +1324,7 @@ impl PlayerState {
                 }
                 SideContent::Playlists => {
                     self.main_is_lyrics = false;
+                    self.sidebar_collapsed = false;
                 }
             }
         }
@@ -1325,12 +1408,14 @@ impl PlayerState {
         {
             return false;
         }
+        let id = create_preset_id();
         self.eq.custom_presets.push(EqPreset {
-            id: create_preset_id(),
+            id: id.clone(),
             name: trimmed.to_string(),
             gains: normalize_eq_gains(&self.eq.gains),
             builtin: false,
         });
+        self.eq.active_preset_id = Some(id);
         true
     }
 

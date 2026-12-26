@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
@@ -817,6 +817,8 @@ pub fn scan_plugins_in(root: &Path) -> Vec<PluginPack> {
         return Vec::new();
     };
     let mut out = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut dirs_by_id: Vec<(String, PathBuf, PluginManifest)> = Vec::new();
     for entry in entries.flatten() {
         let dir = entry.path();
         if !dir.is_dir() {
@@ -846,11 +848,18 @@ pub fn scan_plugins_in(root: &Path) -> Vec<PluginPack> {
         if !is_valid_plugin_id(&manifest.id) {
             manifest.id = dir_id.clone();
         }
-        out.push(PluginPack {
-            id: manifest.id.clone(),
-            dir,
-            manifest,
-        });
+        dirs_by_id.push((dir_id, dir, manifest));
+    }
+    dirs_by_id.sort_by(|a, b| a.0.cmp(&b.0));
+    for (dir_id, dir, manifest) in dirs_by_id {
+        let id = if is_valid_plugin_id(&manifest.id) {
+            manifest.id.clone()
+        } else {
+            dir_id
+        };
+        if seen_ids.insert(id.to_ascii_lowercase()) {
+            out.push(PluginPack { id, dir, manifest });
+        }
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
@@ -926,7 +935,28 @@ pub fn validate_import_audio_path(
     if !matches!(ext.as_str(), "mp3" | "flac" | "wav" | "m4a" | "ogg") {
         return Err(format!("不支持的音频格式: .{ext}"));
     }
-    Ok(canon_file)
+    // Windows 下 canonicalize 必带 \\?\ 前缀，对短路径剥离以与 scanner 保持统一 Track.id / path
+    let raw = canon_file.to_string_lossy().replace('/', "\\");
+    let clean = if let Some(rest) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+    {
+        let unc = format!(r"\\{rest}");
+        if unc.encode_utf16().count() < 260 {
+            PathBuf::from(unc)
+        } else {
+            canon_file
+        }
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        if rest.encode_utf16().count() < 260 {
+            PathBuf::from(rest)
+        } else {
+            canon_file
+        }
+    } else {
+        canon_file
+    };
+    Ok(clean)
 }
 
 /// 校验 `pending_download` 的缓存文件必须位于该插件的宿主缓存目录内
@@ -1032,6 +1062,10 @@ pub fn parse_final_ndjson_effects(stdout: &str) -> Result<Vec<HostEffect>, Strin
 
 /// 解析并校验插件可执行命令路径（拦截 UNC、`C:evil.exe`、ADS、`..` 及越界软链；返回非 verbatim 路径以兼容 `.bat`/`.cmd`）
 fn resolve_plugin_command(plugin_dir: &Path, program: &str) -> Result<String, String> {
+    let program = program.trim();
+    if program.is_empty() {
+        return Err("安全拦截：插件启动路径为空".to_string());
+    }
     if program.starts_with(r"\\") || program.starts_with("//") {
         return Err("安全拦截：禁止从网络路径启动插件".to_string());
     }
@@ -1039,10 +1073,12 @@ fn resolve_plugin_command(plugin_dir: &Path, program: &str) -> Result<String, St
         return Err("安全拦截：插件启动路径禁止包含盘符或冒号".to_string());
     }
     let prog_path = Path::new(program);
-    if prog_path
-        .components()
-        .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
-    {
+    if prog_path.components().any(|c| {
+        matches!(
+            c,
+            Component::ParentDir | Component::Prefix(_) | Component::RootDir
+        )
+    }) {
         return Err("安全拦截：插件启动路径禁止包含越界组件".to_string());
     }
     let has_sep = program.contains('/') || program.contains('\\');
@@ -1136,6 +1172,48 @@ async fn run_plugin_process(
         .spawn()
         .map_err(|e| format!("启动插件进程失败 ({resolved_program}): {e}"))?;
 
+    // Windows 绑定 Job Object(KILL_ON_JOB_CLOSE)，超时/取消/退出时连同孙进程整树销毁
+    #[cfg(target_os = "windows")]
+    let _job_guard = {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        struct JobGuard(HANDLE);
+        unsafe impl Send for JobGuard {}
+        impl Drop for JobGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+        unsafe {
+            CreateJobObjectW(None, None).ok().and_then(|job| {
+                let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+                .is_ok();
+                if ok {
+                    if let Some(raw_proc) = child.raw_handle() {
+                        let _ = AssignProcessToJobObject(job, HANDLE(raw_proc));
+                    }
+                    Some(JobGuard(job))
+                } else {
+                    let _ = CloseHandle(job);
+                    None
+                }
+            })
+        }
+    };
+
     let req_line =
         serde_json::to_string(request).map_err(|e| format!("序列化插件请求失败: {e}"))?;
 
@@ -1196,9 +1274,7 @@ async fn run_plugin_process(
             drop(reader);
             Ok(last_final)
         };
-        let writer_handle = tokio::spawn(write_fut);
-        let read_res = read_fut.await;
-        writer_handle.abort();
+        let (_, read_res) = iced::futures::future::join(write_fut, read_fut).await;
         match read_res {
             Ok(last_final) => {
                 let _ = child.wait().await;
@@ -1363,8 +1439,9 @@ pub fn install_plugin_archive_with_expected_id(
         ));
     }
 
-    // 1. 第一遍扫描：校验全部路径合法性、查找 plugin.json 与可选顶层目录前缀
+    // 1. 第一遍扫描：校验全部路径合法性、拒绝重复条目（含大小写变体）、查找 plugin.json 与可选顶层目录前缀
     let mut manifest_candidates: Vec<(usize, Option<String>)> = Vec::new();
+    let mut seen_entries: HashSet<String> = HashSet::new();
     for i in 0..archive.len() {
         let entry = archive
             .by_index(i)
@@ -1372,6 +1449,16 @@ pub fn install_plugin_archive_with_expected_id(
         let rel = sanitize_archive_rel_path(entry.name())?;
         if entry.is_dir() {
             continue;
+        }
+        let norm_key = rel
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        if !seen_entries.insert(norm_key) {
+            return Err(format!(
+                "安全拦截：插件压缩包包含重复文件路径 ({})",
+                entry.name()
+            ));
         }
         let comps: Vec<String> = rel
             .components()
@@ -1433,20 +1520,26 @@ pub fn install_plugin_archive_with_expected_id(
         return Err("无效插件：plugin.json 必须配置非空的 command 字段".to_string());
     }
 
-    // 确定合法 plugin_id（清单 id -> 顶层目录名 -> 压缩包文件名 stem）
+    // 确定合法 plugin_id（禁止带大写字符的 manifest.id 静默回退导致目录名与清单 ID 不一致）
     let fallback_id = root_prefix.clone().or_else(|| {
         zip_path
             .file_stem()
             .and_then(|s| s.to_str())
             .map(str::to_string)
     });
-    let plugin_id = if is_lowercase_plugin_id(&manifest.id) {
+    let plugin_id = if manifest.id.trim().is_empty() {
+        if let Some(fb) = fallback_id.filter(|id| is_lowercase_plugin_id(id)) {
+            manifest.id = fb.clone();
+            fb
+        } else {
+            return Err(
+                "plugin.json 缺少合法的 id（仅允许小写 ASCII 字母数字与 - / _）".to_string(),
+            );
+        }
+    } else if is_lowercase_plugin_id(&manifest.id) {
         manifest.id.clone()
-    } else if let Some(fb) = fallback_id.filter(|id| is_lowercase_plugin_id(id)) {
-        manifest.id = fb.clone();
-        fb
     } else {
-        return Err("plugin.json 缺少合法的 id（仅允许小写 ASCII 字母数字与 - / _）".to_string());
+        return Err("plugin.json 中的 id 必须仅包含小写 ASCII 字母数字与 - / _".to_string());
     };
     if let Some(exp) = expected_id {
         if plugin_id != exp {
@@ -1475,10 +1568,19 @@ pub fn install_plugin_archive_with_expected_id(
                 .map_err(|e| format!("读取压缩包条目失败: {e}"))?;
             let rel = sanitize_archive_rel_path(entry.name())?;
             let stripped = match root_prefix.as_deref() {
-                Some(prefix) => match rel.strip_prefix(prefix) {
-                    Ok(sub) => sub.to_path_buf(),
-                    Err(_) => continue,
-                },
+                Some(prefix) => {
+                    let mut comps = rel.components();
+                    match comps.next() {
+                        Some(Component::Normal(first))
+                            if first
+                                .to_str()
+                                .is_some_and(|s| s.eq_ignore_ascii_case(prefix)) =>
+                        {
+                            comps.as_path().to_path_buf()
+                        }
+                        _ => continue,
+                    }
+                }
                 None => rel,
             };
             if stripped.as_os_str().is_empty() {
@@ -1562,12 +1664,16 @@ pub fn install_plugin_from_zip_with_expected_id(
     install_plugin_archive_with_expected_id(zip_path, &root, expected_id)
 }
 
-/// 从指定插件根目录卸载插件
+/// 从指定插件根目录卸载插件（优先按扫描到的真实目录卸载，避免 manifest.id 与目录名不一致时误删）
 pub fn uninstall_plugin_in(plugins_root: &Path, plugin_id: &str) -> Result<(), String> {
     if !is_valid_plugin_id(plugin_id) {
         return Err("非法的插件 ID".to_string());
     }
-    let dir = plugins_root.join(plugin_id);
+    let dir = scan_plugins_in(plugins_root)
+        .into_iter()
+        .find(|p| p.id == plugin_id)
+        .map(|p| p.dir)
+        .unwrap_or_else(|| plugins_root.join(plugin_id));
     if dir.exists() {
         fs::remove_dir_all(&dir).map_err(|e| format!("卸载插件失败: {e}"))?;
     }

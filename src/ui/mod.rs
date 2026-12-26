@@ -687,6 +687,7 @@ pub struct App {
     pub lyrics_ctx_menu: Option<(f32, f32)>,
     pub plugin_request_seq: u64,
     pub active_plugin_request_id: Option<u64>,
+    pub active_plugin_id: Option<String>,
     pub active_plugin_abort: Option<tokio::task::AbortHandle>,
     pub plugin_stream_tx: tokio::sync::mpsc::UnboundedSender<PluginStreamEvent>,
     pub plugin_stream_rx: tokio::sync::mpsc::UnboundedReceiver<PluginStreamEvent>,
@@ -943,6 +944,7 @@ impl App {
             lyrics_ctx_menu: None,
             plugin_request_seq: 0,
             active_plugin_request_id: None,
+            active_plugin_id: None,
             active_plugin_abort: None,
             plugin_stream_tx,
             plugin_stream_rx,
@@ -1618,9 +1620,11 @@ impl App {
                 if self.state.duration <= 0.0 {
                     self.state.duration = dur as f64;
                 }
-                if let Some(t) = self.state.tracks.get_mut(index) {
-                    if t.duration == 0 {
-                        t.duration = dur;
+                if let Some(cur_idx) = self.state.current_index {
+                    if let Some(t) = self.state.tracks.get_mut(cur_idx) {
+                        if t.duration == 0 {
+                            t.duration = dur;
+                        }
                     }
                 }
                 self.state.is_playing = true;
@@ -2271,9 +2275,10 @@ impl App {
                         close_tasks.push(window::close(id));
                         return Task::batch(close_tasks);
                     }
-                    // 退出应用前停止应用内试听并释放独立音频输出
+                    // 退出应用前停止应用内试听、中止插件子进程并释放独立音频输出
                     self.close_online_search();
                     self.stop_preview_audio();
+                    self.abort_all_plugin_tasks();
                     self.hotkeys.shutdown();
                     self.desktop_lyrics.shutdown();
                     self.tray = None;
@@ -3849,11 +3854,12 @@ impl App {
                     {
                         self.close_online_search();
                     }
-                    // 禁用插件时取消其进行中的在线动作请求
+                    // 禁用插件时取消其进行中的在线动作或普通槽位前台请求
                     if self
                         .search_action_in_flight
                         .as_ref()
                         .is_some_and(|c| c.plugin_id == plugin_id)
+                        || self.active_plugin_id.as_deref() == Some(plugin_id.as_str())
                     {
                         self.cancel_active_plugin_request();
                     }
@@ -3996,6 +4002,7 @@ impl App {
                     .search_action_in_flight
                     .as_ref()
                     .is_some_and(|c| c.plugin_id == plugin_id)
+                    || self.active_plugin_id.as_deref() == Some(plugin_id.as_str())
                 {
                     self.cancel_active_plugin_request();
                 }
@@ -5459,6 +5466,7 @@ impl App {
                             if self.flush_persist().is_ok() {
                                 self.close_online_search();
                                 self.stop_preview_audio();
+                                self.abort_all_plugin_tasks();
                                 tray::mark_quit_confirmed();
                                 self.hotkeys.shutdown();
                                 self.desktop_lyrics.shutdown();
@@ -5643,6 +5651,7 @@ impl App {
                             self.audio.stop();
                             self.close_online_search();
                             self.stop_preview_audio();
+                            self.abort_all_plugin_tasks();
                             match updater::launch_installer(&setup_path) {
                                 Ok(()) => {
                                     tray::mark_quit_confirmed();
@@ -5778,6 +5787,7 @@ impl App {
                         } => {
                             if self.active_plugin_request_id == Some(request_id) {
                                 self.active_plugin_request_id = None;
+                                self.active_plugin_id = None;
                                 self.active_plugin_abort = None;
                                 if let Some(ref mut modal) = self.plugin_modal {
                                     if modal.plugin_id == plugin_id {

@@ -55,36 +55,45 @@ pub fn normalize_eq_gains(gains: &[f64]) -> Vec<f64> {
 
 /// 归一化完整 EQ 设置（兼容缺字段与越界数据）
 pub fn normalize_eq_settings(raw: &EqSettings) -> EqSettings {
-    let custom_presets = raw
+    let mut seen_ids = std::collections::HashSet::new();
+    let custom_presets: Vec<EqPreset> = raw
         .custom_presets
         .iter()
         .take(MAX_CUSTOM_PRESETS)
-        .map(|p| EqPreset {
-            id: if p.id.is_empty() {
+        .filter_map(|p| {
+            let id = if p.id.is_empty() {
                 create_preset_id()
             } else {
                 p.id.clone()
-            },
-            name: {
-                let t = p.name.trim();
-                if t.is_empty() {
-                    "custom".to_string()
-                } else {
-                    t.to_string()
-                }
-            },
-            gains: normalize_eq_gains(&p.gains),
-            builtin: false,
+            };
+            if !seen_ids.insert(id.clone()) {
+                return None;
+            }
+            Some(EqPreset {
+                id,
+                name: {
+                    let t = p.name.trim();
+                    if t.is_empty() {
+                        "custom".to_string()
+                    } else {
+                        t.to_string()
+                    }
+                },
+                gains: normalize_eq_gains(&p.gains),
+                builtin: false,
+            })
         })
         .collect();
+    let active_preset_id = raw
+        .active_preset_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .filter(|id| find_preset_gains(id, &custom_presets).is_some())
+        .map(str::to_string);
     EqSettings {
         enabled: raw.enabled,
         gains: normalize_eq_gains(&raw.gains),
-        active_preset_id: raw
-            .active_preset_id
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
+        active_preset_id,
         custom_presets,
     }
 }

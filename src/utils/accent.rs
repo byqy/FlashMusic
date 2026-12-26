@@ -183,16 +183,18 @@ fn hsl_to_rgb(h: f64, s: f64, l: f64) -> Rgb {
     }
 }
 
-/// 派生界面强调色与品牌渐变两端
+/// 派生界面强调色与品牌渐变两端（同时支持 `#rrggbb` 与 `#rrggbbaa`）
 pub fn derive_accent_palette(value: &str, is_dark: bool) -> AccentPalette {
-    let is_custom = is_hex_color(value);
-    let raw = if is_custom {
-        parse_hex(value).unwrap()
-    } else if is_dark {
-        parse_hex(BUILTIN_ACCENT_DARK).unwrap()
-    } else {
-        parse_hex(BUILTIN_ACCENT_LIGHT).unwrap()
-    };
+    let parsed_custom = parse_hex_rgba(value).map(|(r, g, b, _)| Rgb { r, g, b });
+    let is_custom = parsed_custom.is_some();
+    let raw = parsed_custom.unwrap_or_else(|| {
+        parse_hex(if is_dark {
+            BUILTIN_ACCENT_DARK
+        } else {
+            BUILTIN_ACCENT_LIGHT
+        })
+        .unwrap()
+    });
 
     let accent = if is_custom && !is_dark {
         shade_rgb(raw, -0.12)
@@ -236,14 +238,16 @@ fn relative_luminance(c: Rgb) -> f64 {
 
 /// 任务栏缩略图按钮图标色：按任务栏深浅自适应提亮或压暗，保证足够对比度
 pub fn taskbar_accent_color(accent: &str, taskbar_dark: bool) -> (u8, u8, u8) {
-    let mut rgb = parse_hex(accent).unwrap_or_else(|| {
-        parse_hex(if taskbar_dark {
-            BUILTIN_ACCENT_DARK
-        } else {
-            BUILTIN_ACCENT_LIGHT
-        })
-        .unwrap()
-    });
+    let mut rgb = parse_hex_rgba(accent)
+        .map(|(r, g, b, _)| Rgb { r, g, b })
+        .unwrap_or_else(|| {
+            parse_hex(if taskbar_dark {
+                BUILTIN_ACCENT_DARK
+            } else {
+                BUILTIN_ACCENT_LIGHT
+            })
+            .unwrap()
+        });
     let mut lum = relative_luminance(rgb);
     if taskbar_dark {
         for _ in 0..24 {

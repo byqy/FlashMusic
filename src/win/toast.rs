@@ -375,7 +375,7 @@ mod imp {
 
         let pad_x = (18.0 * scale).round();
         let pad_y = (11.0 * scale).round();
-        let shadow_margin = (8.0 * scale).round();
+        let shadow_margin = (10.0 * scale).round();
 
         let text_w = metrics.widthIncludingTrailingWhitespace.ceil().max(24.0);
         let text_h = metrics.height.ceil().max(font_px);
@@ -545,6 +545,7 @@ mod imp {
                 .max(800);
             self.dib = Some(dib);
 
+            self.push_layered_alpha(1);
             let _ = SetWindowPos(
                 self.hwnd,
                 Some(HWND_TOPMOST),
@@ -555,7 +556,6 @@ mod imp {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             let _ = ShowWindow(self.hwnd, SW_SHOWNA);
-            self.push_layered_alpha(1);
             self.phase = FadePhase::FadingIn;
             self.phase_started = Instant::now();
             let _ = SetTimer(Some(self.hwnd), TIMER_FADE, 16, None);
@@ -668,9 +668,19 @@ mod imp {
         }
     }
 
+    struct ComGuard;
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+
     pub fn run_toast_thread(rx: std::sync::mpsc::Receiver<ToastCmd>, hwnd_out: Arc<AtomicIsize>) {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let _com = ComGuard;
             let hinst = GetModuleHandleW(None).unwrap_or_default();
             let class_name = w!("FlashMusicScreenToastClass");
             let wc = WNDCLASSW {
@@ -699,7 +709,6 @@ mod imp {
                 Some(hinst.into()),
                 None,
             ) else {
-                CoUninitialize();
                 return;
             };
 
@@ -707,7 +716,6 @@ mod imp {
                 D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
             else {
                 let _ = DestroyWindow(hwnd);
-                CoUninitialize();
                 return;
             };
             let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
@@ -722,13 +730,11 @@ mod imp {
             };
             let Ok(rt) = d2d_factory.CreateDCRenderTarget(&rt_props) else {
                 let _ = DestroyWindow(hwnd);
-                CoUninitialize();
                 return;
             };
             let Ok(dwrite) = DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED)
             else {
                 let _ = DestroyWindow(hwnd);
-                CoUninitialize();
                 return;
             };
 
@@ -758,7 +764,7 @@ mod imp {
             );
 
             let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -767,7 +773,6 @@ mod imp {
             TOAST_STATE.with(|cell| {
                 *cell.borrow_mut() = None;
             });
-            CoUninitialize();
         }
     }
 
@@ -775,6 +780,7 @@ mod imp {
     pub(super) fn test_render_dib_pixels(payload: &ToastPayload) -> Option<(i32, i32, Vec<u8>)> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let _com = ComGuard;
             let d2d_factory =
                 D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?;
             let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
@@ -792,10 +798,7 @@ mod imp {
             let dib = render_toast_to_dib(&rt, &dwrite, payload, 1.0, 1280)?;
             let len = (dib.width as usize) * (dib.height as usize) * 4;
             let bytes = std::slice::from_raw_parts(dib.bits, len).to_vec();
-            let res = (dib.width, dib.height, bytes);
-            drop(dib);
-            CoUninitialize();
-            Some(res)
+            Some((dib.width, dib.height, bytes))
         }
     }
 }

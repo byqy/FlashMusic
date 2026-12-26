@@ -79,8 +79,8 @@ pub fn prune_track_ids(ids: &[String], valid_ids: &HashSet<&str>) -> Vec<String>
         .collect()
 }
 
-/// 就地将旧歌曲 ID 替换为新 ID（磁盘改名迁移引用），保持原顺序
-pub fn replace_track_id(ids: &mut [String], from_id: &str, to_id: &str) -> usize {
+/// 就地将旧歌曲 ID 替换为新 ID（磁盘改名迁移引用），保持首次出现顺序并自动去重
+pub fn replace_track_id(ids: &mut Vec<String>, from_id: &str, to_id: &str) -> usize {
     if from_id == to_id {
         return 0;
     }
@@ -90,6 +90,10 @@ pub fn replace_track_id(ids: &mut [String], from_id: &str, to_id: &str) -> usize
             *slot = to_id.to_string();
             replaced += 1;
         }
+    }
+    if replaced > 0 {
+        let mut seen = HashSet::with_capacity(ids.len());
+        ids.retain(|id| seen.insert(id.clone()));
     }
     replaced
 }

@@ -25,15 +25,15 @@ pub struct RenameResult {
 /// 校验新文件名主体（不含扩展名）：
 /// 拦截空名、控制字符、\/:*?"<>|、末尾点或空格、以及 Windows 保留设备名 CON/PRN/AUX/NUL/COM1..9/LPT1..9
 pub fn validate_file_name(raw: &str) -> Result<&str, RenameError> {
-    let trimmed_start = raw.trim_start();
-    if trimmed_start.trim().is_empty() {
+    if raw.chars().any(|c| c.is_control()) {
+        return Err(RenameError::InvalidChars);
+    }
+    let name = raw.trim();
+    if name.is_empty() {
         return Err(RenameError::EmptyName);
     }
-    // 先检测去掉前后空白前是否以点或空格结尾（注意：如果用户输入 "  夜曲  " 允许两端空白，
-    // 但 "song." / "song. " 去掉两端空白后以点结尾必须拦截）
-    let name = raw.trim();
     const INVALID: [char; 9] = ['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
-    if name == "." || name == ".." || name.chars().any(|c| INVALID.contains(&c) || c.is_control()) {
+    if name == "." || name == ".." || name.chars().any(|c| INVALID.contains(&c)) {
         return Err(RenameError::InvalidChars);
     }
     if name.ends_with('.') || name.ends_with(' ') {
@@ -121,16 +121,17 @@ pub fn rename_track_file_on_disk(path: &str, new_name: &str) -> Result<RenameRes
         use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
 
         let to_long_wide = |p: &Path| -> Vec<u16> {
-            let s = p.to_string_lossy();
-            let full = if s.len() >= 248 && !s.starts_with(r"\\?\") {
-                if let Some(unc) = s.strip_prefix(r"\\") {
-                    format!(r"\\?\UNC\{unc}")
+            let s = p.to_string_lossy().replace('/', "\\");
+            let full =
+                if p.is_absolute() && s.encode_utf16().count() >= 248 && !s.starts_with(r"\\?\") {
+                    if let Some(unc) = s.strip_prefix(r"\\") {
+                        format!(r"\\?\UNC\{unc}")
+                    } else {
+                        format!(r"\\?\{s}")
+                    }
                 } else {
-                    format!(r"\\?\{s}")
-                }
-            } else {
-                s.into_owned()
-            };
+                    s
+                };
             std::ffi::OsStr::new(&full)
                 .encode_wide()
                 .chain(std::iter::once(0))
@@ -182,11 +183,11 @@ fn normalize_shell_path(path: &str) -> String {
         .or_else(|| normalized.strip_prefix(r"\\?\unc\"))
     {
         let unc = format!(r"\\{rest}");
-        if unc.len() <= 260 {
+        if unc.encode_utf16().count() < 260 {
             return unc;
         }
     } else if let Some(rest) = normalized.strip_prefix(r"\\?\") {
-        if rest.len() <= 260 {
+        if rest.encode_utf16().count() < 260 {
             return rest.to_string();
         }
     }

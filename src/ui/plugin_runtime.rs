@@ -1,7 +1,7 @@
 //! 插件宿主运行时：匿名槽位收集、前台流式弹窗、后台钩子与 HostEffect 调度
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use iced::Task;
 
@@ -380,6 +380,7 @@ impl App {
     /// 取消当前进行中的前台插件子进程并使其会话令牌失效
     pub(super) fn cancel_active_plugin_request(&mut self) {
         let had_active = self.active_plugin_request_id.take().is_some();
+        self.active_plugin_id = None;
         if let Some(handle) = self.active_plugin_abort.take() {
             handle.abort();
         }
@@ -392,6 +393,18 @@ impl App {
         self.pending_download_busy = None;
         if had_active {
             self.restore_pending_replace_resume();
+        }
+    }
+
+    /// 退出应用前中止所有进行中的前台插件调用与后台事件钩子
+    pub(super) fn abort_all_plugin_tasks(&mut self) {
+        self.active_plugin_request_id = None;
+        self.active_plugin_id = None;
+        if let Some(handle) = self.active_plugin_abort.take() {
+            handle.abort();
+        }
+        for (_, (_, abort)) in self.running_hooks.drain() {
+            abort.abort();
         }
     }
 
@@ -509,6 +522,7 @@ impl App {
         self.plugin_request_seq = self.plugin_request_seq.wrapping_add(1).max(1);
         let req_id = self.plugin_request_seq;
         self.active_plugin_request_id = Some(req_id);
+        self.active_plugin_id = Some(plugin_id.to_string());
 
         if let Some(ref mut modal) = self.plugin_modal {
             if modal.plugin_id == plugin_id {
@@ -793,6 +807,15 @@ impl App {
         effects: Vec<HostEffect>,
         action: Option<&SearchActionContext>,
     ) -> (Task<Message>, HostEffectsOutcome) {
+        if !self
+            .state
+            .plugins
+            .enabled_ids
+            .iter()
+            .any(|id| id == plugin_id)
+        {
+            return (Task::none(), HostEffectsOutcome::default());
+        }
         let Some(pack) = self
             .plugin_packs
             .iter()
@@ -848,7 +871,11 @@ impl App {
                             }
                             cur.schema = schema;
                             cur.form = next_form;
-                            if cur.active_input_key.is_none() {
+                            let active_still_valid = cur
+                                .active_input_key
+                                .as_deref()
+                                .is_some_and(|k| cur.form.contains_key(k));
+                            if !active_still_valid {
                                 cur.active_input_key = next_first;
                             }
                             cur.busy = false;
@@ -914,23 +941,33 @@ impl App {
                         continue;
                     };
                     let lrc_path = to_lrc_path(&audio_path);
-                    let mut saved_alt_path: Option<String> = None;
-                    let write_res = std::fs::write(&lrc_path, lrc.as_bytes()).or_else(|_| {
-                        if let Some(first_dir) = self.state.lyric_folders.first() {
-                            let fname = format!("{}.lrc", lyric_base_name(&audio_path));
-                            let alt = PathBuf::from(first_dir).join(fname);
-                            let res = std::fs::write(&alt, lrc.as_bytes());
-                            if res.is_ok() {
-                                saved_alt_path = Some(alt.to_string_lossy().to_string());
-                            }
-                            res
-                        } else {
-                            Err(std::io::Error::new(
-                                std::io::ErrorKind::PermissionDenied,
-                                "无法写入歌词文件",
-                            ))
+                    let atomic_write = |dst: &Path, bytes: &[u8]| -> std::io::Result<()> {
+                        let tmp = dst.with_extension("lrc.tmp");
+                        let res =
+                            std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, dst));
+                        if res.is_err() {
+                            let _ = std::fs::remove_file(&tmp);
                         }
-                    });
+                        res
+                    };
+                    let mut saved_alt_path: Option<String> = None;
+                    let write_res =
+                        atomic_write(Path::new(&lrc_path), lrc.as_bytes()).or_else(|_| {
+                            if let Some(first_dir) = self.state.lyric_folders.first() {
+                                let fname = format!("{}.lrc", lyric_base_name(&audio_path));
+                                let alt = PathBuf::from(first_dir).join(fname);
+                                let res = atomic_write(&alt, lrc.as_bytes());
+                                if res.is_ok() {
+                                    saved_alt_path = Some(alt.to_string_lossy().to_string());
+                                }
+                                res
+                            } else {
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::PermissionDenied,
+                                    "无法写入歌词文件",
+                                ))
+                            }
+                        });
                     match write_res {
                         Ok(()) => {
                             if let Some(alt_str) = saved_alt_path {
@@ -1165,13 +1202,38 @@ impl App {
                 let source_item = source_item_id
                     .clone()
                     .or_else(|| action.and_then(|a| a.item_id.clone()));
-                // 避免重复添加：同一 source item 的 pending 曲目或已存在同路径曲目直接复用
+                // 避免重复添加：同一 source item 的 pending 曲目或已存在同路径曲目直接复用（懒查找避免误改无关曲目）
                 let existing_by_item = if pending_download {
                     self.find_pending_track_by_item(plugin_id, source_item.as_deref())
                 } else {
                     None
                 };
-                let existing_by_path = self
+                let target_id = if let Some(id) = existing_by_item {
+                    // 若同一 pending 条目对应的缓存文件路径变化，同步迁移 Track.path/id 避免状态分裂
+                    let need_sync = self
+                        .state
+                        .tracks
+                        .iter()
+                        .find(|t| t.id == id)
+                        .is_some_and(|t| !t.path.eq_ignore_ascii_case(&safe_str));
+                    if need_sync {
+                        let title = safe_path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("未知歌曲")
+                            .to_string();
+                        let res = crate::services::file_ops::RenameResult {
+                            id: crate::services::scanner::path_id(&safe_str),
+                            path: safe_str.clone(),
+                            title,
+                        };
+                        let new_id = res.id.clone();
+                        self.state.apply_pending_cache_sync(&id, res);
+                        new_id
+                    } else {
+                        id
+                    }
+                } else if let Some(id) = self
                     .state
                     .tracks
                     .iter_mut()
@@ -1180,18 +1242,17 @@ impl App {
                         // 若此前为歌单独立/外部临时曲目，插件导入入库时原地晋升为「全部歌曲」
                         t.in_library = true;
                         t.id.clone()
-                    });
-                let target_id = match existing_by_item.or(existing_by_path) {
-                    Some(id) => id,
-                    None => {
-                        let track = scanner::track_from_path(&safe_path);
-                        let id = track.id.clone();
-                        crate::utils::playback::merge_scanned_tracks(
-                            &mut self.state.tracks,
-                            vec![track],
-                        );
-                        id
-                    }
+                    })
+                {
+                    id
+                } else {
+                    let track = scanner::track_from_path(&safe_path);
+                    let id = track.id.clone();
+                    crate::utils::playback::merge_scanned_tracks(
+                        &mut self.state.tracks,
+                        vec![track],
+                    );
+                    id
                 };
                 if pending_download {
                     let item_id = source_item.clone().unwrap_or_default();

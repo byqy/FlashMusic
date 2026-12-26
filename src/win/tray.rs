@@ -1,7 +1,6 @@
 //! Windows 系统托盘：鼠标悬浮显示迷你小窗、左键单击唤起主窗、右键工作区夹紧菜单（严格遵守 Shell WM_NULL 协议）
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
-use std::sync::OnceLock;
 use tokio::sync::mpsc;
 
 use crate::i18n::Texts;
@@ -48,7 +47,6 @@ pub enum TrayAppEvent {
     MenuQuit,
 }
 
-static TRAY_TX: OnceLock<mpsc::UnboundedSender<TrayAppEvent>> = OnceLock::new();
 static QUIT_CONFIRMED: AtomicBool = AtomicBool::new(false);
 
 /// 标记安全退出落盘已确认（供 10 秒看门狗检测）
@@ -221,12 +219,23 @@ pub fn apply_tool_window_style(hwnd_raw: isize) {
     unsafe {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
-            GetWindowLongW, SetWindowLongW, GWL_EXSTYLE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+            GetWindowLongW, SetWindowLongW, SetWindowPos, GWL_EXSTYLE, SWP_FRAMECHANGED,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_APPWINDOW,
+            WS_EX_TOOLWINDOW,
         };
         let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
         let cur = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
         let next = (cur | WS_EX_TOOLWINDOW.0) & !WS_EX_APPWINDOW.0;
         SetWindowLongW(hwnd, GWL_EXSTYLE, next as i32);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -289,7 +298,6 @@ impl SystemTray {
             .map_err(|e| e.to_string())?;
 
         let (tx, rx) = mpsc::unbounded_channel();
-        let _ = TRAY_TX.set(tx.clone());
 
         #[cfg(target_os = "windows")]
         let menu_hwnd_raw = tray.window_handle() as isize;

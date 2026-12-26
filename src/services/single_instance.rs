@@ -140,7 +140,10 @@ pub fn acquire_or_forward(args: &[String]) -> InstanceAcquireResult {
     }
 
     let (tx, rx) = mpsc::unbounded_channel();
-    spawn_pipe_server(tx);
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    spawn_pipe_server(tx, ready_tx);
+    // 同步等待命名管道就绪（最多 500ms），消除资源管理器同时双击多文件时的启动竞态
+    let _ = ready_rx.recv_timeout(std::time::Duration::from_millis(500));
     InstanceAcquireResult::Primary {
         guard: SingleInstanceGuard { handle },
         rx,
@@ -158,8 +161,8 @@ fn forward_to_primary(files: &[String]) {
 
     let payload = serde_json::to_string(files).unwrap_or_else(|_| "[]".to_string());
     let wide_pipe: Vec<u16> = PIPE_NAME.encode_utf16().chain(std::iter::once(0)).collect();
-    // 最多等待/重试约 1 秒，兼容资源管理器同时打开多个文件时的瞬间占线
-    for _ in 0..10 {
+    // 最多等待/重试约 4 秒，兼容资源管理器同时打开多个文件时的占线排队
+    for attempt in 0..40 {
         match OpenOptions::new().write(true).open(PIPE_NAME) {
             Ok(mut pipe) => {
                 let _ = pipe.write_all(payload.as_bytes());
@@ -170,7 +173,8 @@ fn forward_to_primary(files: &[String]) {
                 let _ = WaitNamedPipeW(PCWSTR(wide_pipe.as_ptr()), 150);
             },
             Err(_) => {
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                let backoff = 25 + ((attempt % 5) * 15) as u64;
+                std::thread::sleep(std::time::Duration::from_millis(backoff));
             }
         }
     }
@@ -180,7 +184,10 @@ fn forward_to_primary(files: &[String]) {
 /// 安全加固：限制当前用户 SID 的 DACL、`PIPE_REJECT_REMOTE_CLIENTS`、`FILE_FLAG_FIRST_PIPE_INSTANCE`、
 /// 复用单句柄消除竞态窗口、限制负载 <= 64 KiB 并通过 overlapped I/O 施加 2s 读取超时。
 #[cfg(target_os = "windows")]
-fn spawn_pipe_server(tx: mpsc::UnboundedSender<Vec<String>>) {
+fn spawn_pipe_server(
+    tx: mpsc::UnboundedSender<Vec<String>>,
+    ready_tx: std::sync::mpsc::SyncSender<()>,
+) {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, WAIT_OBJECT_0,
@@ -294,8 +301,10 @@ fn spawn_pipe_server(tx: mpsc::UnboundedSender<Vec<String>>) {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         if pipe.is_invalid() {
+            let _ = ready_tx.send(());
             return;
         }
+        let _ = ready_tx.send(());
         let Ok(event) = (unsafe { CreateEventW(None, true, false, PCWSTR::null()) }) else {
             unsafe {
                 let _ = CloseHandle(pipe);
@@ -348,11 +357,12 @@ fn spawn_pipe_server(tx: mpsc::UnboundedSender<Vec<String>>) {
                         timed_out = true;
                         break;
                     }
-                    let remain_ms = deadline
+                    let remain_ms = (deadline
                         .duration_since(now)
                         .as_millis()
                         .min(IPC_READ_TIMEOUT_MS as u128)
-                        as u32;
+                        as u32)
+                        .max(1);
                     let max_chunk = (MAX_IPC_BYTES + 1 - raw.len()).min(buf.len());
                     unsafe {
                         let _ = ResetEvent(event);

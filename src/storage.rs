@@ -51,7 +51,12 @@ pub fn appearance_backgrounds_dir() -> Result<PathBuf, String> {
 pub fn load_state_from(path: &Path) -> PersistedState {
     let content = match fs::read_to_string(path) {
         Ok(content) => content,
-        Err(_) => return PersistedState::default(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return PersistedState::default(),
+        Err(e) => {
+            eprintln!("状态文件读取失败（可能包含损坏的非 UTF-8 字节），保留原文件并返回默认状态: {path:?} | {e}");
+            preserve_corrupt_file(path);
+            return PersistedState::default();
+        }
     };
     let clean = content.trim_start_matches('\u{feff}');
     match serde_json::from_str::<PersistedState>(clean) {
@@ -134,14 +139,20 @@ fn save_state_to_locked(path: &Path, state: &PersistedState) -> Result<(), Strin
     }
 
     let tmp = sibling_path(path, ".tmp");
-    let file = fs::File::create(&tmp).map_err(|e| e.to_string())?;
-    let mut writer = std::io::BufWriter::new(file);
-    serde_json::to_writer(&mut writer, state).map_err(|e| e.to_string())?;
-    writer.flush().map_err(|e| e.to_string())?;
-    let file = writer.into_inner().map_err(|e| e.to_string())?;
-    file.sync_all().map_err(|e| e.to_string())?;
-    drop(file);
-    fs::rename(&tmp, path).map_err(|e| e.to_string())
+    let res = (|| -> Result<(), String> {
+        let file = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        let mut writer = std::io::BufWriter::new(file);
+        serde_json::to_writer(&mut writer, state).map_err(|e| e.to_string())?;
+        writer.flush().map_err(|e| e.to_string())?;
+        let file = writer.into_inner().map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        drop(file);
+        fs::rename(&tmp, path).map_err(|e| e.to_string())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
 }
 
 /// 原子写入状态文件：先写同目录 .tmp -> flush + sync_all -> rename 覆盖目标。
@@ -284,6 +295,32 @@ mod tests {
             .collect();
         assert_eq!(preserved.len(), 1);
         assert_eq!(fs::read(preserved[0].path()).unwrap(), broken);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_non_utf8_state_json_is_preserved() {
+        let dir = temp_test_dir("corrupt-utf8");
+        let path = dir.join("state.json");
+        let invalid_utf8 = b"\xff\xfe\x00\x01broken";
+        fs::write(&path, invalid_utf8).unwrap();
+
+        let loaded = load_state_from(&path);
+        assert_eq!(loaded.volume, PersistedState::default().volume);
+        assert!(!path.exists(), "非法 UTF-8 状态文件应从原位置移走");
+
+        let preserved: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("state.json.corrupt-")
+            })
+            .collect();
+        assert_eq!(preserved.len(), 1);
+        assert_eq!(fs::read(preserved[0].path()).unwrap(), invalid_utf8);
 
         let _ = fs::remove_dir_all(&dir);
     }

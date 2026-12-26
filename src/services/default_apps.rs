@@ -157,12 +157,13 @@ fn find_registered_app_name() -> Option<String> {
         return None;
     }
 
-    let mut found = None;
     let mut idx = 0u32;
     const MAX_REG_NAME_UNITS: usize = 4096;
     const MAX_REG_DATA_BYTES: usize = 16 * 1024;
     let mut name_buf = vec![0u16; 256];
     let mut data_buf = vec![0u8; 1024];
+    let mut exact_found = None;
+    let mut fallback_found = None;
     loop {
         let mut name_len = name_buf.len() as u32;
         let mut val_type = 0u32;
@@ -212,16 +213,22 @@ fn find_registered_app_name() -> Option<String> {
             let val_lower = val.to_ascii_lowercase();
             let name_lower = name.to_ascii_lowercase();
             if val_lower.contains("xyz.byqy.flashmusic")
-                || val_lower.contains("flashmusic")
                 || name_lower.contains("xyz.byqy.flashmusic")
-                || name_lower.contains("flashmusic")
             {
-                found = Some(name);
+                exact_found = Some(name);
                 break;
+            }
+            if fallback_found.is_none()
+                && !val_lower.contains("com.flashmusic.app")
+                && !name_lower.contains("com.flashmusic.app")
+                && (val_lower.contains("flashmusic") || name_lower.contains("flashmusic"))
+            {
+                fallback_found = Some(name);
             }
         }
         idx += 1;
     }
+    let found = exact_found.or(fallback_found);
     unsafe {
         let _ = RegCloseKey(hkey);
     }

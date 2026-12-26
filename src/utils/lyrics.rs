@@ -14,14 +14,17 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
     if raw.is_empty() {
         return lines;
     }
+    // 两遍扫描：先提取 [offset:±ms]（兼容置于文件末尾的偏移标签），再统一应用到所有时间戳
     let mut offset_ms: i64 = 0;
-
     for raw_line in raw.lines() {
         let line = raw_line.trim_end_matches('\r');
         if let Some(off) = parse_offset_tag(line) {
             offset_ms = off;
-            continue;
         }
+    }
+
+    for raw_line in raw.lines() {
+        let line = raw_line.trim_end_matches('\r');
         let (times, text) = extract_time_tags(line);
         if times.is_empty() {
             continue;
@@ -93,7 +96,7 @@ fn parse_single_time(inside: &str) -> Option<f64> {
     let mm: f64 = mm_str.parse().ok()?;
     let ss: f64 = ss_str.parse().ok()?;
     let frac = match frac_str {
-        Some(f) if !f.is_empty() && f.len() <= 3 && f.bytes().all(|b| b.is_ascii_digit()) => {
+        Some(f) if !f.is_empty() && f.len() <= 6 && f.bytes().all(|b| b.is_ascii_digit()) => {
             let val: f64 = f.parse().ok()?;
             val / 10.0_f64.powi(f.len() as i32)
         }

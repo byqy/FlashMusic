@@ -468,11 +468,20 @@ impl App {
                 },
             );
 
+            let div_opacity = self.handle_fade.opacity(HandleSlot::PlaylistsRight).max(
+                if self.state.main_is_lyrics {
+                    self.handle_fade.opacity(HandleSlot::LyricsLeft)
+                } else {
+                    0.0
+                },
+            );
             let divider = container(Space::with_width(1.0))
                 .width(1.0)
                 .height(Length::Fill)
                 .style(move |_theme: &Theme| container::Style {
-                    background: Some(Background::Color(p.accent_soft)),
+                    background: (div_opacity > 0.005).then(|| {
+                        Background::Color(crate::ui::theme::scale_alpha(p.accent_soft, div_opacity))
+                    }),
                     ..Default::default()
                 });
 
@@ -592,12 +601,21 @@ impl App {
 
             let mut inner = row![left_gutter, content, right_gutter].height(Length::Fill);
             if is_compact {
+                let div_opacity = self
+                    .handle_fade
+                    .opacity(HandleSlot::SongsRight)
+                    .max(self.handle_fade.opacity(HandleSlot::LyricsLeft));
                 inner = inner.push(
                     container(Space::with_width(1.0))
                         .width(1.0)
                         .height(Length::Fill)
                         .style(move |_theme: &Theme| container::Style {
-                            background: Some(Background::Color(p.accent_soft)),
+                            background: (div_opacity > 0.005).then(|| {
+                                Background::Color(crate::ui::theme::scale_alpha(
+                                    p.accent_soft,
+                                    div_opacity,
+                                ))
+                            }),
                             ..Default::default()
                         }),
                 );

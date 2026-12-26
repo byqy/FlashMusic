@@ -995,8 +995,22 @@ impl App {
         let folders = self.state.watched_folders.clone();
         let existing_paths: Vec<String> =
             self.state.tracks.iter().map(|t| t.path.clone()).collect();
+        let existing_durations: std::collections::HashMap<String, u64> = self
+            .state
+            .tracks
+            .iter()
+            .filter(|t| t.duration > 0)
+            .map(|t| (t.path.to_ascii_lowercase(), t.duration))
+            .collect();
         Task::perform(
-            async move { scanner::scan_folders_with_missing_check_async(folders, existing_paths).await },
+            async move {
+                scanner::scan_folders_with_missing_check_async(
+                    folders,
+                    existing_paths,
+                    existing_durations,
+                )
+                .await
+            },
             |(scan, exists)| Message::SettingsMusicScanFinished(scan, exists),
         )
     }
@@ -1080,7 +1094,7 @@ impl App {
                 || self.next_confirm_anim.is_some()
                 || self.compact_float_leave_at.is_some()
                 || self.hovered_needs_marquee()
-                || (self.state.is_playing && self.state.main_is_lyrics)
+                || (self.state.is_playing && self.state.main_is_lyrics && !self.show_settings)
             {
                 Duration::from_millis(50)
             } else {

@@ -179,7 +179,10 @@ impl Renderer {
                         continue;
                     };
 
-                    engine::adjust_clip_mask(clip_mask, new_clip_bounds);
+                    let clip_changed = new_clip_bounds != clip_bounds;
+                    if clip_changed {
+                        engine::adjust_clip_mask(clip_mask, new_clip_bounds);
+                    }
 
                     for primitive in group.as_slice() {
                         self.engine.draw_primitive(
@@ -188,11 +191,13 @@ impl Renderer {
                                 * group.transformation(),
                             pixels,
                             clip_mask,
-                            clip_bounds,
+                            new_clip_bounds,
                         );
                     }
 
-                    engine::adjust_clip_mask(clip_mask, clip_bounds);
+                    if clip_changed {
+                        engine::adjust_clip_mask(clip_mask, clip_bounds);
+                    }
                 }
 
                 for image in &layer.images {
@@ -213,7 +218,10 @@ impl Renderer {
                         continue;
                     };
 
-                    engine::adjust_clip_mask(clip_mask, new_clip_bounds);
+                    let clip_changed = new_clip_bounds != clip_bounds;
+                    if clip_changed {
+                        engine::adjust_clip_mask(clip_mask, new_clip_bounds);
+                    }
 
                     for text in group.as_slice() {
                         self.engine.draw_text(
@@ -226,7 +234,9 @@ impl Renderer {
                         );
                     }
 
-                    engine::adjust_clip_mask(clip_mask, clip_bounds);
+                    if clip_changed {
+                        engine::adjust_clip_mask(clip_mask, clip_bounds);
+                    }
                 }
             }
 

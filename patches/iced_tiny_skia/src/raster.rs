@@ -156,10 +156,10 @@ fn blit_clipped(
 
     let scale_x = src_w as f32 / physical_bounds.width;
     let scale_y = src_h as f32 / physical_bounds.height;
-    let is_1to1 = (physical_bounds.width - src_w as f32).abs() < 0.5
-        && (physical_bounds.height - src_h as f32).abs() < 0.5
-        && (physical_bounds.x - physical_bounds.x.round()).abs() < 0.5
-        && (physical_bounds.y - physical_bounds.y.round()).abs() < 0.5;
+    let is_1to1 = (physical_bounds.width - src_w as f32).abs() < 1e-3
+        && (physical_bounds.height - src_h as f32).abs() < 1e-3
+        && (physical_bounds.x - physical_bounds.x.round()).abs() < 1e-3
+        && (physical_bounds.y - physical_bounds.y.round()).abs() < 1e-3;
     let use_nearest =
         matches!(filter_method, raster::FilterMethod::Nearest) || is_1to1;
 

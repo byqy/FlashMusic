@@ -175,9 +175,9 @@ mod imp {
         SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
         SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA,
         SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ULW_ALPHA, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
-        WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCRBUTTONUP,
-        WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        WM_DPICHANGED, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_NCHITTEST, WM_NCLBUTTONDOWN,
+        WM_NCRBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     pub const WM_APP_CMD: u32 = WM_APP + 101;
@@ -260,6 +260,7 @@ mod imp {
         karaoke_layout: Option<CachedKaraokeLayout>,
         karaoke_grad_brush: Option<CachedKaraokeBrushes>,
         pending_brush: Option<CachedSolidBrush>,
+        plain_brush: Option<windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush>,
         mem_dc: HDC,
         dib: HBITMAP,
         old_obj: HGDIOBJ,
@@ -376,7 +377,8 @@ mod imp {
             let need = self.visible
                 && self.snapshot.has_lyrics
                 && self.snapshot.is_playing
-                && self.snapshot.line_duration_ms > 0;
+                && self.snapshot.line_duration_ms > 0
+                && self.effective_fill_progress() < 1.0;
             unsafe {
                 if need && !self.sweep_timer_active {
                     let _ = SetTimer(Some(self.hwnd), TIMER_SWEEP, 50, None);
@@ -597,11 +599,11 @@ mod imp {
 
                     // 绘制退场旧两行
                     if anim_p < 1.0 {
-                        if let Some((ref old_cur, ref old_next)) = self.leaving_lines {
+                        if let Some((old_cur, old_next)) = self.leaving_lines.clone() {
                             let dy = (-roll_dist * anim_p).round();
                             let alpha = (1.0 - anim_p).clamp(0.0, 1.0);
                             self.draw_plain_line(
-                                old_cur,
+                                &old_cur,
                                 font_px,
                                 true,
                                 cur_top_base + dy,
@@ -614,7 +616,7 @@ mod imp {
                             );
                             if !old_next.is_empty() {
                                 self.draw_plain_line(
-                                    old_next,
+                                    &old_next,
                                     next_px,
                                     false,
                                     next_top_base + dy,
@@ -638,6 +640,10 @@ mod imp {
                     let enter_alpha = anim_p.clamp(0.0, 1.0);
 
                     let fill_now = self.effective_fill_progress();
+                    if fill_now >= 1.0 && self.sweep_timer_active {
+                        let _ = KillTimer(Some(self.hwnd), TIMER_SWEEP);
+                        self.sweep_timer_active = false;
+                    }
                     self.draw_karaoke_line(
                         &self.snapshot.cur_text.clone(),
                         font_px,
@@ -704,7 +710,7 @@ mod imp {
 
         #[allow(clippy::too_many_arguments)]
         unsafe fn draw_plain_line(
-            &self,
+            &mut self,
             text: &str,
             _size_px: f32,
             semibold: bool,
@@ -716,17 +722,18 @@ mod imp {
             if text.is_empty() {
                 return;
             }
+            if self.plain_brush.is_none() {
+                self.plain_brush = self.rt.CreateSolidColorBrush(&color, None).ok();
+            }
             let fmt = if semibold {
                 self.fmt_cur.as_ref()
             } else {
                 self.fmt_next.as_ref()
             };
-            let Some(fmt) = fmt else {
+            let (Some(fmt), Some(brush)) = (fmt, self.plain_brush.as_ref()) else {
                 return;
             };
-            let Ok(brush) = self.rt.CreateSolidColorBrush(&color, None) else {
-                return;
-            };
+            brush.SetColor(&color);
             let wide = to_wide(text);
             self.rt.DrawText(
                 &wide[..wide.len().saturating_sub(1)],
@@ -737,7 +744,7 @@ mod imp {
                     right: width - 12.0,
                     bottom: top + height,
                 },
-                &brush,
+                brush,
                 windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
                 windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
             );
@@ -1182,6 +1189,63 @@ mod imp {
                 crate::win::mark_system_theme_changed();
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
+            WM_DPICHANGED => {
+                let new_dpi = (wparam.0 & 0xFFFF) as u32;
+                let suggested = if lparam.0 != 0 {
+                    Some(*(lparam.0 as *const RECT))
+                } else {
+                    None
+                };
+                CTX.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(ref mut ctx) = *guard {
+                            let new_scale = if new_dpi > 0 {
+                                new_dpi as f32 / 96.0
+                            } else {
+                                1.0
+                            };
+                            let new_w = (LOGICAL_W * new_scale).round().max(1.0) as i32;
+                            let new_h = (LOGICAL_H * new_scale).round().max(1.0) as i32;
+                            if let Some((new_dc, new_dib, new_old)) =
+                                create_dib_surface(new_w, new_h)
+                            {
+                                SelectObject(ctx.mem_dc, ctx.old_obj);
+                                let _ = DeleteObject(ctx.dib.into());
+                                let _ = DeleteDC(ctx.mem_dc);
+                                ctx.mem_dc = new_dc;
+                                ctx.dib = new_dib;
+                                ctx.old_obj = new_old;
+                                ctx.dpi_scale = new_scale;
+                                ctx.phys_w = new_w;
+                                ctx.phys_h = new_h;
+                                ctx.cached_font_size = 0;
+                                ctx.karaoke_layout = None;
+                                let (tx, ty) = if let Some(rc) = suggested {
+                                    (rc.left, rc.top)
+                                } else {
+                                    let mut cur = RECT::default();
+                                    if GetWindowRect(hwnd, &mut cur).is_ok() {
+                                        (cur.left, cur.top)
+                                    } else {
+                                        (0, 0)
+                                    }
+                                };
+                                let _ = SetWindowPos(
+                                    hwnd,
+                                    Some(HWND_TOPMOST),
+                                    tx,
+                                    ty,
+                                    new_w,
+                                    new_h,
+                                    SWP_NOACTIVATE,
+                                );
+                                ctx.render();
+                            }
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
             WM_CLOSE => {
                 // Alt+F4：仅隐藏窗口、停止动画定时器并重置锁定穿透态，绝不销毁窗口也不影响主程序
                 let _ = ShowWindow(hwnd, SW_HIDE);
@@ -1321,6 +1385,18 @@ mod imp {
                 return;
             };
 
+            // 先移至目标位置所在显示器，再查询该显示器的 DPI 以避免副屏首次创建尺寸错误
+            if let Some((px, py)) = initial_pos {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    px,
+                    py,
+                    init_w,
+                    init_h,
+                    SWP_NOACTIVATE | SWP_NOSIZE,
+                );
+            }
             let dpi = GetDpiForWindow(hwnd);
             let dpi_scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
             let phys_w = (LOGICAL_W * dpi_scale).round() as i32;
@@ -1425,6 +1501,7 @@ mod imp {
                 karaoke_layout: None,
                 karaoke_grad_brush: None,
                 pending_brush: None,
+                plain_brush: None,
                 mem_dc,
                 dib,
                 old_obj,

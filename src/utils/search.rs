@@ -1,4 +1,27 @@
-use ib_pinyin::{matcher::PinyinMatcher, pinyin::PinyinNotation};
+use ib_pinyin::{
+    matcher::PinyinMatcher,
+    pinyin::{PinyinData, PinyinNotation},
+};
+use std::sync::OnceLock;
+
+fn shared_pinyin_data() -> &'static PinyinData {
+    static DATA: OnceLock<PinyinData> = OnceLock::new();
+    DATA.get_or_init(|| PinyinData::new(PinyinNotation::Ascii | PinyinNotation::AsciiFirstLetter))
+}
+
+/// 零分配 ASCII 大小写不敏感子串检查
+#[inline]
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
 
 /// 提取英文单词首字母串：
 /// 仅匹配以 ASCII 字母开头的连续字母数字词（[A-Za-z][A-Za-z0-9]*），
@@ -56,6 +79,9 @@ impl<'a> TitleMatcher<'a> {
         let pinyin = Some(
             PinyinMatcher::builder(raw)
                 .pinyin_notations(PinyinNotation::Ascii | PinyinNotation::AsciiFirstLetter)
+                .pinyin_data(shared_pinyin_data())
+                .pinyin_case_insensitive(true)
+                .is_pattern_partial(true)
                 .build(),
         );
         Self {
@@ -74,7 +100,12 @@ impl<'a> TitleMatcher<'a> {
         if self.is_empty {
             return true;
         }
-        if title.to_lowercase().contains(&self.key_lower) {
+        let plain_hit = if self.key_lower.is_ascii() {
+            contains_ascii_case_insensitive(title, &self.key_lower)
+        } else {
+            title.to_lowercase().contains(&self.key_lower)
+        };
+        if plain_hit {
             return true;
         }
         if self.is_abbrev && ascii_initials(title).contains(&self.key_lower) {
@@ -104,6 +135,15 @@ mod tests {
         assert_eq!(ascii_initials("01. Imagine Dragons - Believer"), "idb");
         assert_eq!(ascii_initials("Guns N' Roses"), "gnr");
         assert_eq!(ascii_initials("BIGBANG - Fantastic Baby"), "bfb");
+    }
+
+    #[test]
+    fn pinyin_supports_uppercase_and_partial_full_pinyin() {
+        assert!(matches_title("夜曲", "YQ"));
+        assert!(matches_title("夜曲", "Yequ"));
+        assert!(matches_title("夜曲", "yeq"));
+        assert!(matches_title("青山", "qingsh"));
+        assert!(matches_title("青山", "QS"));
     }
 
     #[test]

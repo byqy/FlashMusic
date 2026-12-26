@@ -1,7 +1,7 @@
 use crate::models::{LyricFile, ScanResult, Track};
 use crate::services::single_instance::is_audio_file;
 use lofty::file::AudioFile;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -38,22 +38,34 @@ pub fn read_duration(path: &Path) -> u64 {
     }
 }
 
-/// 由单个本地路径生成 Track（标题恒为文件名去最后扩展名）
-pub fn track_from_path(path: &Path) -> Track {
+/// 由单个本地路径生成 Track（标题恒为文件名去最后扩展名；可复用已知时长跳过 lofty I/O）
+pub fn track_from_path_with_cache(
+    path: &Path,
+    known_durations: Option<&HashMap<String, u64>>,
+) -> Track {
     let path_str = path.to_string_lossy().to_string();
     let title = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("未知歌曲")
         .to_string();
+    let duration = known_durations
+        .and_then(|m| m.get(&path_str.to_ascii_lowercase()).copied())
+        .filter(|&d| d > 0)
+        .unwrap_or_else(|| read_duration(path));
     Track {
         id: path_id(&path_str),
         path: path_str,
         title,
-        duration: read_duration(path),
+        duration,
         added_at: now_millis(),
         in_library: true,
     }
+}
+
+/// 由单个本地路径生成 Track（标题恒为文件名去最后扩展名）
+pub fn track_from_path(path: &Path) -> Track {
+    track_from_path_with_cache(path, None)
 }
 
 /// 由单个本地路径生成独立 Track（不加入「全部歌曲」，仅供歌单独立引用或外部双击临时播放）
@@ -86,7 +98,13 @@ fn entry_kind(entry: &fs::DirEntry, path: &Path) -> Option<(bool, bool)> {
     }
 }
 
-fn scan_recursive(dir: &Path, depth: usize, visited: &mut HashSet<PathBuf>, out: &mut Vec<Track>) {
+fn scan_recursive(
+    dir: &Path,
+    depth: usize,
+    visited: &mut HashSet<PathBuf>,
+    known_durations: Option<&HashMap<String, u64>>,
+    out: &mut Vec<Track>,
+) {
     if depth > MAX_DEPTH {
         return;
     }
@@ -105,27 +123,35 @@ fn scan_recursive(dir: &Path, depth: usize, visited: &mut HashSet<PathBuf>, out:
             continue;
         };
         if is_dir {
-            scan_recursive(&path, depth + 1, visited, out);
+            scan_recursive(&path, depth + 1, visited, known_durations, out);
         } else if is_file && is_audio_file(&path) {
-            out.push(track_from_path(&path));
+            out.push(track_from_path_with_cache(&path, known_durations));
         }
     }
 }
 
-/// 同步扫描文件夹列表（兼容直接传入单曲路径，供 backfill_durations 复用）
-pub fn scan_folders_sync(folders: &[String]) -> ScanResult {
+/// 同步扫描文件夹列表（兼容传入已知时长缓存跳过重复 lofty I/O）
+pub fn scan_folders_sync_with_cache(
+    folders: &[String],
+    known_durations: Option<&HashMap<String, u64>>,
+) -> ScanResult {
     let mut tracks = Vec::new();
     let mut visited = HashSet::new();
     for folder in folders {
         let path = PathBuf::from(folder);
         if path.is_dir() {
-            scan_recursive(&path, 0, &mut visited, &mut tracks);
+            scan_recursive(&path, 0, &mut visited, known_durations, &mut tracks);
         } else if path.is_file() && is_audio_file(&path) {
-            tracks.push(track_from_path(&path));
+            tracks.push(track_from_path_with_cache(&path, known_durations));
         }
     }
     let scanned = tracks.len() as u32;
     ScanResult { tracks, scanned }
+}
+
+/// 同步扫描文件夹列表（兼容直接传入单曲路径，供 backfill_durations 复用）
+pub fn scan_folders_sync(folders: &[String]) -> ScanResult {
+    scan_folders_sync_with_cache(folders, None)
 }
 
 /// 异步扫描文件夹（在阻塞线程池执行，绝不阻塞 UI 主线程）
@@ -138,13 +164,14 @@ pub async fn scan_folders_async(folders: Vec<String>) -> ScanResult {
         })
 }
 
-/// 异步扫描文件夹并同时在后台线程池校验已有曲目磁盘存在性（返回路径-存在性配对，防并发修改错位）
+/// 异步扫描文件夹并同时在后台线程池校验已有曲目磁盘存在性（复用已知时长跳过重复 lofty 解析）
 pub async fn scan_folders_with_missing_check_async(
     folders: Vec<String>,
     existing_paths: Vec<String>,
+    existing_durations: HashMap<String, u64>,
 ) -> (ScanResult, Vec<(String, bool)>) {
     tokio::task::spawn_blocking(move || {
-        let scan = scan_folders_sync(&folders);
+        let scan = scan_folders_sync_with_cache(&folders, Some(&existing_durations));
         let exists = check_paths_exist(&existing_paths);
         let pairs = existing_paths.into_iter().zip(exists).collect();
         (scan, pairs)

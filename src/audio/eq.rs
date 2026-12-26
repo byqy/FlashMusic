@@ -2,14 +2,22 @@ use crate::utils::equalizer::{clamp_gain, BAND_FREQUENCIES};
 use rodio::source::SeekError;
 use rodio::Source;
 use std::f64::consts::{PI, SQRT_2};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
-/// UI 线程与音频渲染线程共享的均衡器参数
+fn gain_to_tenths_db(g: f64) -> i16 {
+    (clamp_gain(g) * 10.0).round().clamp(-120.0, 120.0) as i16
+}
+
+fn tenths_db_to_gain(v: i16) -> f64 {
+    clamp_gain(v as f64 / 10.0)
+}
+
+/// UI 线程与音频渲染线程共享的均衡器参数（全无锁原子操作，避免 WASAPI 回调线程优先级反转）
 pub struct EqShared {
     enabled: AtomicBool,
-    gains: RwLock<[f64; 10]>,
+    gains_tenths: [AtomicI16; 10],
     version: AtomicU64,
     /// 音频线程拉取帧计数（用于检测 WASAPI 输出线程无声卡死并触发自动重建）
     frames_pulled: AtomicU64,
@@ -25,20 +33,19 @@ impl EqShared {
     pub fn new(enabled: bool, gains: [f64; 10]) -> Self {
         Self {
             enabled: AtomicBool::new(enabled),
-            gains: RwLock::new(gains.map(clamp_gain)),
+            gains_tenths: std::array::from_fn(|i| AtomicI16::new(gain_to_tenths_db(gains[i]))),
             version: AtomicU64::new(1),
             frames_pulled: AtomicU64::new(0),
         }
     }
 
     pub fn update(&self, enabled: bool, gains: &[f64]) {
-        self.enabled.store(enabled, Ordering::Release);
-        if let Ok(mut guard) = self.gains.write() {
-            for (i, slot) in guard.iter_mut().enumerate() {
-                *slot = clamp_gain(gains.get(i).copied().unwrap_or(0.0));
-            }
+        for (i, slot) in self.gains_tenths.iter().enumerate() {
+            let v = gain_to_tenths_db(gains.get(i).copied().unwrap_or(0.0));
+            slot.store(v, Ordering::Relaxed);
         }
-        self.version.fetch_add(1, Ordering::AcqRel);
+        self.enabled.store(enabled, Ordering::Relaxed);
+        self.version.fetch_add(1, Ordering::Release);
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -50,7 +57,7 @@ impl EqShared {
     }
 
     pub fn gains_snapshot(&self) -> [f64; 10] {
-        self.gains.read().map(|g| *g).unwrap_or([0.0; 10])
+        std::array::from_fn(|i| tenths_db_to_gain(self.gains_tenths[i].load(Ordering::Relaxed)))
     }
 
     #[inline]
@@ -238,9 +245,14 @@ where
         let mut active_len = 0usize;
         for (i, &freq) in BAND_FREQUENCIES.iter().enumerate() {
             self.coeffs[i] = BiquadCoeffs::design(i, freq as f64, sr as f64, gains[i]);
-            if gains[i].abs() >= 1e-4 {
+            if gains[i].abs() >= 1e-4 && (freq as f64) < sr as f64 * 0.49 {
                 self.active_bands[active_len] = i;
                 active_len += 1;
+            } else {
+                // 频段回到 0 dB 或超出奈奎斯特频率时清空延迟状态，避免再次启用产生爆音
+                for ch_states in &mut self.states {
+                    ch_states[i].reset();
+                }
             }
         }
         self.active_len = active_len;
@@ -276,13 +288,22 @@ where
             return Some(sample);
         }
 
-        let mut acc = sample as f64;
+        let mut acc = if sample.is_finite() {
+            sample as f64
+        } else {
+            0.0
+        };
         if let Some(bands) = self.states.get_mut(ch_idx) {
             for &band_idx in &self.active_bands[..self.active_len] {
                 acc = bands[band_idx].process(acc, &self.coeffs[band_idx]);
             }
         }
-        Some((acc as f32).clamp(-1.0, 1.0))
+        let out = if acc.is_finite() {
+            (acc as f32).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        Some(out)
     }
 }
 

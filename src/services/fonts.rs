@@ -130,14 +130,8 @@ fn list_system_fonts_win() -> Vec<SystemFontItem> {
         }
     }
 
-    // 有中文名或含非 ASCII 字符的字体排在前面，其余按字母序排列
-    out.sort_by(|a, b| {
-        let a_cjk = !a.display.is_ascii();
-        let b_cjk = !b.display.is_ascii();
-        b_cjk
-            .cmp(&a_cjk)
-            .then_with(|| a.display.to_lowercase().cmp(&b.display.to_lowercase()))
-    });
+    // 有中文名或含非 ASCII 字符的字体排在前面，其余按字母序排列（缓存键避免 O(N log N) 重复分配）
+    out.sort_by_cached_key(|f| (!f.display.is_ascii(), f.display.to_lowercase()));
     out
 }
 

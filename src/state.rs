@@ -142,13 +142,18 @@ impl PlayerState {
             })
             .collect();
         let favorite_track_ids = prune_track_ids(&p.favorite_track_ids, &valid_ids);
-        // 启动加载时同步 pending 映射：仅保留仍存在的曲目；路径变化时以曲目实际路径为准
+        // 启动加载时同步 pending 映射：先建 O(1) ID -> path 索引，仅保留仍存在的曲目
+        let path_by_id: HashMap<&str, &str> = p
+            .tracks
+            .iter()
+            .map(|t| (t.id.as_str(), t.path.as_str()))
+            .collect();
         let mut pending_downloads = p.pending_downloads;
         pending_downloads.retain(|id, pending| {
-            let Some(track) = p.tracks.iter().find(|t| &t.id == id) else {
+            let Some(&actual_path) = path_by_id.get(id.as_str()) else {
                 return false;
             };
-            pending.cache_path = track.path.clone();
+            pending.cache_path = actual_path.to_string();
             true
         });
 
@@ -602,6 +607,10 @@ impl PlayerState {
 
     /// 清理既不在「全部歌曲」主曲库、也未被歌单/收藏/撤销快照/下一曲/当前曲引用的孤儿独立曲目
     pub fn prune_orphan_standalone_tracks(&mut self) {
+        // 全库均为常规曲库条目时直接 O(N) 快路径返回，零 HashSet 分配
+        if self.tracks.iter().all(|t| t.in_library) {
+            return;
+        }
         let mut referenced: HashSet<String> = HashSet::new();
         for pl in &self.playlists {
             for id in &pl.track_ids {
@@ -649,16 +658,22 @@ impl PlayerState {
         playlist_id: &str,
         incoming: Vec<Track>,
     ) -> usize {
-        if !self.playlists.iter().any(|p| p.id == playlist_id) {
+        let Some(pl_idx) = self.playlists.iter().position(|p| p.id == playlist_id) else {
             return 0;
-        }
+        };
+        let mut index_by_path: HashMap<String, usize> = self
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.path.to_ascii_lowercase(), i))
+            .collect();
+        let mut in_playlist: HashSet<String> =
+            self.playlists[pl_idx].track_ids.iter().cloned().collect();
         let mut added = 0usize;
         for mut item in incoming {
-            let target_id = if let Some(existing) = self
-                .tracks
-                .iter_mut()
-                .find(|t| t.path.eq_ignore_ascii_case(&item.path))
-            {
+            let key = item.path.to_ascii_lowercase();
+            let target_id = if let Some(&idx) = index_by_path.get(&key) {
+                let existing = &mut self.tracks[idx];
                 if existing.duration == 0 && item.duration > 0 {
                     existing.duration = item.duration;
                 }
@@ -666,13 +681,14 @@ impl PlayerState {
             } else {
                 item.in_library = false;
                 let id = item.id.clone();
+                let new_idx = self.tracks.len();
                 self.tracks.push(item);
+                index_by_path.insert(key, new_idx);
                 id
             };
-            if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == playlist_id) {
-                if add_track_id(&mut pl.track_ids, &target_id) {
-                    added += 1;
-                }
+            if in_playlist.insert(target_id.clone()) {
+                self.playlists[pl_idx].track_ids.push(target_id);
+                added += 1;
             }
         }
         added

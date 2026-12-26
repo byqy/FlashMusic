@@ -1092,6 +1092,7 @@ impl App {
                         },
                     );
                 }
+                self.rebuild_list_cache();
             }
         }
 
@@ -1624,12 +1625,16 @@ impl App {
 
     /// 统一音频起播方法（更新状态机、调用原生音频引擎、加载歌词并落盘）
     pub fn play_track_at(&mut self, index: usize, record_history: bool, keep_source: bool) {
+        let len_before = self.state.tracks.len();
         let Some(path) = self
             .state
             .prepare_play_at(index, record_history, keep_source)
         else {
             return;
         };
+        if self.state.tracks.len() != len_before {
+            self.rebuild_list_cache();
+        }
         // 任何主播放器起播都先停止应用内试听，避免两路音频叠加
         self.stop_preview_audio();
         self.load_lyrics_for_path(&path);
@@ -1986,74 +1991,46 @@ impl App {
         self.scroll_to_track_id_task(&cur_id)
     }
 
-    /// Iced 更新函数（高频交互/动画消息跳过列表缓存重建，确保万首曲库 O(1) 零卡顿）
+    /// Iced 更新函数（白名单按需重建列表缓存，避免高频/无关消息触发全库遍历，确保万首曲库 O(1) 零卡顿）
     pub fn update(&mut self, message: Message) -> Task<Message> {
-        let skip_cache_refresh = matches!(
+        let needs_cache_refresh = matches!(
             message,
-            Message::AnimationTick(_)
-                | Message::BackgroundEventsTick(_)
-                | Message::SongListScrolled(_, _)
-                | Message::SongRowEntered(_, _)
-                | Message::SongRowExited(_)
-                | Message::OnlineRowEntered(_)
-                | Message::OnlineRowExited(_)
-                | Message::OnlineRowClicked(_)
-                | Message::OnlineRowIconClicked(_)
-                | Message::PendingDownloadClicked(_)
-                | Message::CompactFloatHovered(_)
-                | Message::SidebarPlaylistEntered(_)
-                | Message::SidebarPlaylistExited(_)
-                | Message::SidebarScrolled(_)
-                | Message::PanelEntered(_)
-                | Message::PanelExited(_)
-                | Message::HandleEntered(_)
-                | Message::HandleExited(_)
-                | Message::CloseButtonHovered(_)
-                | Message::SearchBoxHovered(_)
-                | Message::LocateBtnHovered(_)
-                | Message::VolumeHovered(_)
-                | Message::GlobalCursorMoved(_)
-                | Message::GlobalMousePressed(_)
-                | Message::GlobalTouchPressed(_, _, _)
-                | Message::GlobalTouchMoved(_, _)
-                | Message::GlobalTouchEnded(_, _)
-                | Message::SeekStart(_)
-                | Message::SeekMove(_)
-                | Message::SeekCommit(_)
-                | Message::VolumeChanged(..)
-                | Message::SettingsEqBandChanged(_, _, _)
-                | Message::SettingsUiFontScaleChanged(_)
-                | Message::SettingsDesktopLyricsFontChanged(_)
-                | Message::AppearanceBgReady(..)
-                | Message::AppearanceBgBlurChanged(_)
-                | Message::AppearanceBgScrimChanged(_)
-                | Message::AppearancePanelOpacityChanged(_)
-                | Message::AppearanceColorSvChanged(..)
-                | Message::AppearanceColorHueChanged(..)
-                | Message::AppearanceCloseColorPicker
-                | Message::AppearanceMatchControlsToPrimary
-                | Message::AppearanceScrolled
-                | Message::LyricsWheelScrolled(_)
-                | Message::TogglePlay
-                | Message::ToggleMainSidebar
-                | Message::CollapseSidebar
-                | Message::EnterLyrics
-                | Message::ToggleSettings
-                | Message::FocusSearch
-                | Message::BodyBackgroundPressed
-                | Message::KeyPressed(_, _)
-                | Message::SettingsFontSearchInput(_)
-                | Message::SettingsOpenFontPicker
-                | Message::SystemFontsLoaded(_)
-                | Message::LyricIndexBuilt(_)
-                | Message::SettingsScrolled
-                | Message::WindowMoved(_)
-                | Message::WindowResized(_, _)
-                | Message::Noop
+            Message::SearchInputChanged(_)
+                | Message::ClearSearch
+                | Message::LocateCurrent
+                | Message::ImeCommit(_)
+                | Message::SidebarViewPressed(_)
+                | Message::SidebarConfirmRename
+                | Message::SidebarDeletePlaylist(_)
+                | Message::SidebarUndoDelete
+                | Message::SidebarConfirmCreate
+                | Message::PlaylistFilesScanned(_, _)
+                | Message::SongToggleFavorite(_)
+                | Message::MiniToggleFavorite
+                | Message::PlaylistMenuToggle(_, _)
+                | Message::PlaylistMenuCreateConfirm
+                | Message::SongRenameConfirm
+                | Message::SongRemove(_)
+                | Message::GlobalMouseReleased
+                | Message::NextUpRemoveAt(_)
+                | Message::NextUpClear
+                | Message::SettingsMusicScanFinished(_, _)
+                | Message::SettingsRemoveMusicFolder(_)
+                | Message::SettingsClearListClick
+                | Message::StartupMissingFilesChecked(_)
+                | Message::SettingsTogglePlugin(_)
+                | Message::SettingsUninstallPlugin(_)
+                | Message::SettingsPluginImportFinished(_)
+                | Message::SettingsPresetPluginArchiveInstalled { .. }
+                | Message::ExternalPluginsInstallFinished(_)
+                | Message::SettingsRefreshPlugins
+                | Message::SettingsPluginConfigChanged(_, _, _)
+                | Message::SettingsPluginDirPicked(_, _, _)
         );
+        let tracks_len_before = self.state.tracks.len();
         let task = self.handle_message(message);
         win::set_window_ime_active(self.should_enable_ime());
-        if !skip_cache_refresh {
+        if needs_cache_refresh || self.state.tracks.len() != tracks_len_before {
             self.rebuild_list_cache();
         }
         task

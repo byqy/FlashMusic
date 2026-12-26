@@ -268,17 +268,20 @@ impl Engine {
             } else {
                 // Draw corners that have too small border radii as having no border radius,
                 // but mask them with the rounded rectangle with the correct border radius.
-                let mut temp_pixmap = tiny_skia::Pixmap::new(
-                    quad.bounds.width as u32,
-                    quad.bounds.height as u32,
-                )
-                .unwrap();
+                let px_w = quad.bounds.width as u32;
+                let px_h = quad.bounds.height as u32;
+                if px_w == 0 || px_h == 0 {
+                    return;
+                }
+                let Some(mut temp_pixmap) = tiny_skia::Pixmap::new(px_w, px_h)
+                else {
+                    return;
+                };
 
-                let mut quad_mask = tiny_skia::Mask::new(
-                    quad.bounds.width as u32,
-                    quad.bounds.height as u32,
-                )
-                .unwrap();
+                let Some(mut quad_mask) = tiny_skia::Mask::new(px_w, px_h)
+                else {
+                    return;
+                };
 
                 let zero_bounds = Rectangle {
                     x: 0.0,
@@ -530,12 +533,13 @@ impl Engine {
             } => {
                 let physical_bounds = {
                     let bounds = path.bounds();
+                    let pad = stroke.width * 0.5;
 
                     Rectangle {
-                        x: bounds.x(),
-                        y: bounds.y(),
-                        width: bounds.width(),
-                        height: bounds.height(),
+                        x: bounds.x() - pad,
+                        y: bounds.y() - pad,
+                        width: bounds.width() + stroke.width,
+                        height: bounds.height() + stroke.width,
                     } * transformation
                 };
 

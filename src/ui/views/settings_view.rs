@@ -145,6 +145,8 @@ pub struct SettingsViewProps<'a> {
     pub expanded_plugin_ids: &'a HashSet<String>,
     pub uninstall_confirm_plugin_id: Option<&'a str>,
     pub appearance_active_profile_id: Option<&'a str>,
+    pub appearance_dark_profile_id: Option<&'a str>,
+    pub appearance_light_profile_id: Option<&'a str>,
     pub appearance_profiles: &'a [AppearanceProfile],
     pub preset_plugin_statuses: &'a std::collections::HashMap<String, PresetPluginUiStatus>,
     pub auto_check_updates: bool,
@@ -1017,21 +1019,39 @@ fn view_general<'a, M: Clone + 'a>(
             ..Default::default()
         });
 
-    // 2. 主题三选一（横排）
+    // 2. 主题三选一（横排；深/浅卡片内显示当前绑定的配色方案名称）
+    let dark_profile_name = resolve_profile_name(
+        props.appearance_profiles,
+        props.appearance_dark_profile_id,
+        t.appearance_default_profile,
+    );
+    let light_profile_name = resolve_profile_name(
+        props.appearance_profiles,
+        props.appearance_light_profile_id,
+        t.appearance_default_profile,
+    );
     let theme_cards = container(
         row![
-            radio_card(
+            theme_radio_card(
                 p,
                 t.follow_system,
+                None,
                 props.theme == "system",
-                (cb.on_set_theme)("system")
+                (cb.on_set_theme)("system"),
             ),
-            radio_card(p, t.dark, props.theme == "dark", (cb.on_set_theme)("dark")),
-            radio_card(
+            theme_radio_card(
+                p,
+                t.dark,
+                Some(dark_profile_name),
+                props.theme == "dark",
+                (cb.on_set_theme)("dark"),
+            ),
+            theme_radio_card(
                 p,
                 t.light,
+                Some(light_profile_name),
                 props.theme == "light",
-                (cb.on_set_theme)("light")
+                (cb.on_set_theme)("light"),
             ),
         ]
         .spacing(8)
@@ -1918,6 +1938,104 @@ fn font_option_row<'a, M: Clone + 'a>(
         })
         .on_press(on_press)
         .into()
+}
+
+fn resolve_profile_name<'a>(
+    profiles: &'a [AppearanceProfile],
+    id: Option<&str>,
+    fallback: &'a str,
+) -> &'a str {
+    id.and_then(|target| profiles.iter().find(|prof| prof.id == target))
+        .map(|prof| prof.name.as_str())
+        .unwrap_or(fallback)
+}
+
+/// 主题三选一卡片（深/浅按钮内附带当前绑定方案名，三张卡片保持等高对齐）
+fn theme_radio_card<'a, M: Clone + 'a>(
+    p: UiPalette,
+    label: &'a str,
+    subtitle: Option<&'a str>,
+    selected: bool,
+    on_press: M,
+) -> Element<'a, M> {
+    let label_fs = crate::ui::theme::fs(12.0);
+    let sub_fs = crate::ui::theme::fs(10.0);
+    let card_h = (label_fs * 1.35 + sub_fs * 1.35 + 24.0).ceil();
+
+    let card_label: Element<'a, M> = if selected {
+        container(gradient_text(
+            label,
+            12.0,
+            p.brand_from,
+            p.brand_to,
+            font_regular(),
+        ))
+        .width(Length::Fill)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        text(label)
+            .size(label_fs)
+            .color(p.text_primary)
+            .wrapping(Wrapping::None)
+            .width(Length::Fill)
+            .into()
+    };
+    let mut top_row = row![card_label].align_y(Alignment::Center);
+    if selected {
+        top_row = top_row.push(icon_svg(IconKind::Check, 14.0, p.accent));
+    }
+
+    let content: Element<'a, M> = if let Some(sub) = subtitle {
+        let sub_display = truncate_text_to_width(sub, sub_fs, 124.0);
+        column![
+            top_row,
+            text(sub_display)
+                .size(sub_fs)
+                .color(if selected {
+                    with_alpha(p.accent, 0.85)
+                } else {
+                    p.text_tertiary
+                })
+                .wrapping(Wrapping::None),
+        ]
+        .spacing(2)
+        .width(Length::Fill)
+        .into()
+    } else {
+        top_row.into()
+    };
+
+    button(
+        container(content)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .height(Length::Fixed(card_h))
+    .padding([8, 12])
+    .style(move |_theme: &Theme, status: button::Status| {
+        let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: Some(Background::Color(if selected {
+                p.accent_soft
+            } else if h {
+                p.hover
+            } else {
+                p.bg_secondary
+            })),
+            text_color: if selected { p.accent } else { p.text_primary },
+            border: Border {
+                color: if selected { p.accent } else { p.border },
+                width: 1.0,
+                radius: 7.0.into(),
+            },
+            shadow: Shadow::default(),
+        }
+    })
+    .on_press(on_press)
+    .into()
 }
 
 fn radio_card<'a, M: Clone + 'a>(

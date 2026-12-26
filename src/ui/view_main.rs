@@ -792,6 +792,12 @@ impl App {
                     .state
                     .appearance
                     .active_profile_id(self.effective_is_dark()),
+                appearance_dark_profile_id: self.state.appearance.active_dark_profile_id.as_deref(),
+                appearance_light_profile_id: self
+                    .state
+                    .appearance
+                    .active_light_profile_id
+                    .as_deref(),
                 appearance_profiles: &self.state.appearance.profiles,
                 preset_plugin_statuses: &self.preset_plugin_statuses,
                 auto_check_updates: self.state.auto_check_updates,

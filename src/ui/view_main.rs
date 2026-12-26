@@ -113,9 +113,10 @@ impl App {
             win::set_ime_caret_pos(caret_x, caret_y);
         }
 
-        let show_bg_img = self
-            .active_appearance_variant()
-            .is_some_and(|v| v.background.mode != BackgroundMode::Solid);
+        let active_variant = self.active_appearance_variant();
+        let show_bg_img =
+            active_variant.is_some_and(|v| v.background.mode != BackgroundMode::Solid);
+        let custom_input_bg = active_variant.is_some_and(|v| v.colors.bg_input.is_some());
 
         let titlebar = title_bar::view(
             title_bar::TitleBarProps {
@@ -127,6 +128,7 @@ impl App {
                 search_focused: self.search_focused,
                 search_hovered: self.search_box_hovered,
                 transparent_search: show_bg_img,
+                custom_input_bg,
                 has_current_track: self.state.current_track().is_some(),
                 locate_following: self.song_follow_playback && self.state.current_track().is_some(),
                 show_settings: self.show_settings,

@@ -617,12 +617,12 @@ fn user_playlist_row<'a, M: Clone + 'a>(
             .height(Length::Fill),
     )
     .width(Length::Fill)
-    .height(p.tokens.sidebar_item_height)
+    .height(30.0)
     .padding([0, 7])
     .style(move |_theme: &Theme| container::Style {
         background: bg,
         border: Border {
-            radius: p.tokens.sidebar_item_radius.into(),
+            radius: 6.0.into(),
             ..Default::default()
         },
         ..Default::default()

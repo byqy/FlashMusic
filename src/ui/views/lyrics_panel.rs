@@ -13,14 +13,11 @@ use iced::{
 };
 
 use crate::i18n::Texts;
-use crate::ui::theme::{
-    font_regular, font_semibold, scale_alpha, ui_text as text, LyricAlign, LyricHighlightMode,
-    UiPalette,
-};
+use crate::ui::theme::{font_regular, font_semibold, scale_alpha, ui_text as text, UiPalette};
 use crate::ui::views::plugin_modal::MountedSlotItem;
 use crate::utils::lyrics::{lyric_fill_progress, LyricLine};
 
-/// 歌词行固定槽高（像素，原生基线默认值；实际行高由 `UiPalette.tokens.lyric_line_height` 动态提供）
+/// 歌词行固定槽高（像素）
 pub const LYRIC_LINE_HEIGHT: f32 = 50.0;
 
 /// 应用内歌词面板视图参数
@@ -229,20 +226,12 @@ impl<M: Clone> canvas::Program<M> for LyricsCanvas<'_, M> {
         let p = self.palette;
         let ease = 1.0 - (1.0 - self.anim_progress.clamp(0.0, 1.0)).powi(3);
 
-        let fade_h = (h * p.tokens.lyric_fade_mask_ratio).max(1.0);
+        let fade_h = (h * 0.15).max(1.0);
         let line_h = self.line_height;
-        let played_from = p.lyric_played_from.unwrap_or(p.brand_from);
-        let played_to = p.lyric_played_to.unwrap_or(p.brand_to);
-        let inactive_col = p.lyric_inactive_color.unwrap_or(p.text_tertiary);
-        let active_col = p.lyric_active_color.unwrap_or(played_to);
-        let inactive_op_scale = p.tokens.lyric_inactive_opacity / 0.42;
-        let left_align = p.tokens.lyric_align == LyricAlign::Left;
-        let solid_highlight = p.tokens.lyric_highlight_mode == LyricHighlightMode::SolidHighlight;
-        let h_align = if left_align {
-            iced::alignment::Horizontal::Left
-        } else {
-            iced::alignment::Horizontal::Center
-        };
+        let played_from = p.brand_from;
+        let played_to = p.brand_to;
+        let inactive_col = p.text_tertiary;
+        let h_align = iced::alignment::Horizontal::Center;
         let edge_fade = |cy: f32| -> f32 {
             let d = cy.min(h - cy);
             if d <= 0.0 {
@@ -279,9 +268,9 @@ impl<M: Clone> canvas::Program<M> for LyricsCanvas<'_, M> {
                 cursor.position().is_some() && state.hovered_line == Some(i) && !is_active;
 
             let base_font_size = if is_active {
-                15.0 * (1.0 + (p.tokens.lyric_active_scale - 1.0) * ease)
+                15.0 + 6.0 * ease
             } else if is_prev {
-                15.0 * (1.0 + (p.tokens.lyric_active_scale - 1.0) * (1.0 - ease))
+                15.0 + 6.0 * (1.0 - ease)
             } else {
                 15.0
             };
@@ -292,34 +281,15 @@ impl<M: Clone> canvas::Program<M> for LyricsCanvas<'_, M> {
                 font_regular()
             };
 
-            let anchor_x = if left_align { 16.0 } else { w * 0.5 };
+            let anchor_x = w * 0.5;
             if is_active {
                 let next_time = self.lyrics.get(i + 1).map(|l| l.time);
                 let fill = lyric_fill_progress(self.position, line.time, next_time);
                 let max_text_w = (w - 32.0).max(0.0);
                 let text_w = estimate_text_width(&line.text, font_size).min(max_text_w);
-                let x0 = if left_align {
-                    16.0
-                } else {
-                    ((w - text_w) * 0.5).max(0.0)
-                };
+                let x0 = ((w - text_w) * 0.5).max(0.0);
                 let split_w = (text_w * fill).clamp(0.0, text_w);
                 let line_top = cy - line_h * 0.5;
-
-                if solid_highlight {
-                    // 整句高亮模式：不做双色硬边界扫描
-                    frame.fill_text(CanvasText {
-                        content: line.text.clone(),
-                        position: Point::new(anchor_x, cy),
-                        color: scale_alpha(active_col, fade),
-                        size: font_size.into(),
-                        font,
-                        horizontal_alignment: h_align,
-                        vertical_alignment: iced::alignment::Vertical::Center,
-                        ..Default::default()
-                    });
-                    continue;
-                }
 
                 // 左半已唱部分（played_from -> played_to 水平多段裁剪渐变，右边界严格对齐 x0 + split_w）
                 if split_w > 0.5 && text_w > 0.5 {
@@ -399,9 +369,9 @@ impl<M: Clone> canvas::Program<M> for LyricsCanvas<'_, M> {
                 let alpha = if is_hovered {
                     fade
                 } else if dist == 1 {
-                    (0.55 * fade * inactive_op_scale).min(1.0)
+                    0.55 * fade
                 } else {
-                    (0.32 * fade * inactive_op_scale).min(1.0)
+                    0.32 * fade
                 };
                 frame.fill_text(CanvasText {
                     content: line.text.clone(),
@@ -534,7 +504,7 @@ pub fn view<'a, M: Clone + 'a>(
             on_wheel,
             has_context_menu_slots: props.has_context_menu_slots,
             on_context_menu,
-            line_height: p.tokens.lyric_line_height,
+            line_height: LYRIC_LINE_HEIGHT,
         })
         .width(Length::Fill)
         .height(Length::Fill)

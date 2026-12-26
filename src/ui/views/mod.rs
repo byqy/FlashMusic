@@ -1,5 +1,6 @@
 //! 应用各主要视图模块
 
+pub mod appearance_studio;
 pub mod lyrics_panel;
 pub mod mini_player;
 pub mod player_controls;

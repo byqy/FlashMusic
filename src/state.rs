@@ -1,6 +1,6 @@
 use crate::models::{
-    EqPreset, EqSettings, LyricPosition, PendingDownload, PersistedState, Playlist, PluginsState,
-    Track, WindowState,
+    AppearanceSettings, EqPreset, EqSettings, LyricPosition, PendingDownload, PersistedState,
+    Playlist, PluginsState, Track, WindowState,
 };
 use crate::services::file_ops::RenameResult;
 use crate::services::scanner::path_id;
@@ -98,6 +98,7 @@ pub struct PlayerState {
     pub auto_check_updates: bool,
     pub shortcuts: crate::utils::shortcuts::ShortcutSettings,
     pub window_size: WindowState,
+    pub appearance: AppearanceSettings,
     pub plugins: PluginsState,
     /// 联网缓存曲目待正式下载映射：曲目 ID -> pending 元信息
     pub pending_downloads: HashMap<String, PendingDownload>,
@@ -192,6 +193,8 @@ impl PlayerState {
         let mut shortcuts = p.shortcuts;
         shortcuts.normalize();
 
+        let mut appearance = p.appearance;
+        appearance.normalize();
         let mut state = Self {
             tracks: p.tracks,
             watched_folders: p.watched_folders,
@@ -234,6 +237,7 @@ impl PlayerState {
             shortcuts,
             desktop_lyrics_position: p.desktop_lyrics_position,
             window_size: p.window.sanitized(),
+            appearance,
             plugins: p.plugins,
             pending_downloads,
 
@@ -321,6 +325,7 @@ impl PlayerState {
             shortcuts: self.shortcuts.clone(),
             desktop_lyrics_position: self.desktop_lyrics_position,
             window: self.window_size,
+            appearance: self.appearance.clone(),
             plugins: self.plugins.clone(),
             pending_downloads: self.pending_downloads.clone(),
         }

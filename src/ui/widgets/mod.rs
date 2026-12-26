@@ -5,6 +5,7 @@ use iced::Element;
 
 use crate::ui::theme::UiPalette;
 
+pub mod color_picker;
 pub mod cursor_tooltip;
 pub mod inline_confirm;
 pub mod list_ui;

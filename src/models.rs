@@ -205,17 +205,492 @@ fn default_auto_check_updates() -> bool {
     true
 }
 
-/// 全局唯一激活的静态插件主题引用（一次只激活某一个插件的某一套主题）
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ActiveThemeRef {
-    #[serde(default)]
-    pub plugin_id: String,
-    #[serde(default)]
-    pub theme_id: String,
+use crate::utils::accent::normalize_hex_rgba;
+
+/// 最大可保存的自定义外观方案数量
+pub const MAX_APPEARANCE_PROFILES: usize = 64;
+/// 外观方案导出文件格式标识
+pub const APPEARANCE_EXPORT_FORMAT: &str = "flashmusic-appearance";
+pub const APPEARANCE_EXPORT_VERSION: u32 = 1;
+
+/// 外观基底（深色轨 / 浅色轨）
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum AppearanceBase {
+    #[default]
+    Dark,
+    Light,
 }
 
-/// 插件通用持久化状态（业务无关：仅记录启用顺序、当前激活主题与各插件通用 KV 配置）
+impl AppearanceBase {
+    pub fn is_dark(self) -> bool {
+        matches!(self, Self::Dark)
+    }
+
+    pub fn from_is_dark(is_dark: bool) -> Self {
+        if is_dark {
+            Self::Dark
+        } else {
+            Self::Light
+        }
+    }
+}
+
+/// 窗口背景类型
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum BackgroundMode {
+    #[default]
+    Solid,
+    Image,
+    Wallpaper,
+}
+
+fn default_bg_blur() -> f32 {
+    16.0
+}
+fn default_bg_scrim() -> f32 {
+    0.35
+}
+fn default_panel_opacity() -> f32 {
+    0.78
+}
+
+/// 外观背景配置
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppearanceBackgroundConfig {
+    #[serde(default)]
+    pub mode: BackgroundMode,
+    #[serde(default)]
+    pub image_path: Option<String>,
+    /// 模糊度（0.0..=40.0）
+    #[serde(default = "default_bg_blur")]
+    pub blur: f32,
+    /// 护眼遮罩强度（深色压暗 / 浅色提亮，0.0..=0.85）
+    #[serde(default = "default_bg_scrim")]
+    pub scrim: f32,
+    /// 面板通透度（0.25..=1.0）
+    #[serde(default = "default_panel_opacity")]
+    pub panel_opacity: f32,
+}
+
+impl Default for AppearanceBackgroundConfig {
+    fn default() -> Self {
+        Self {
+            mode: BackgroundMode::Solid,
+            image_path: None,
+            blur: default_bg_blur(),
+            scrim: default_bg_scrim(),
+            panel_opacity: default_panel_opacity(),
+        }
+    }
+}
+
+impl AppearanceBackgroundConfig {
+    pub fn normalize(&mut self) {
+        self.blur = if self.blur.is_finite() {
+            self.blur.clamp(0.0, 40.0)
+        } else {
+            default_bg_blur()
+        };
+        self.scrim = if self.scrim.is_finite() {
+            self.scrim.clamp(0.0, 0.85)
+        } else {
+            default_bg_scrim()
+        };
+        self.panel_opacity = if self.panel_opacity.is_finite() {
+            self.panel_opacity.clamp(0.25, 1.0)
+        } else {
+            default_panel_opacity()
+        };
+        self.image_path = self
+            .image_path
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+}
+
+/// 可自定义的颜色槽位（核心 5 色 + 高级 16 色）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ColorSlot {
+    // 核心 5 色
+    Accent,
+    BgPrimary,
+    BgPanel,
+    TextPrimary,
+    TextSecondary,
+    // 高级：面板区域 6 项
+    BgTitlebar,
+    BgSidebar,
+    BgControls,
+    BgLyrics,
+    BgElevated,
+    BgInput,
+    // 高级：文字与交互 4 项
+    TextTertiary,
+    Border,
+    Hover,
+    TrackBg,
+    // 高级：选中与品牌 6 项
+    ActiveRowBg,
+    ActiveRowText,
+    BrandFrom,
+    BrandTo,
+    Danger,
+    Success,
+}
+
+pub const CORE_COLOR_SLOTS: [ColorSlot; 5] = [
+    ColorSlot::Accent,
+    ColorSlot::BgPrimary,
+    ColorSlot::BgPanel,
+    ColorSlot::TextPrimary,
+    ColorSlot::TextSecondary,
+];
+
+pub const ADVANCED_PANEL_SLOTS: [ColorSlot; 6] = [
+    ColorSlot::BgTitlebar,
+    ColorSlot::BgSidebar,
+    ColorSlot::BgControls,
+    ColorSlot::BgLyrics,
+    ColorSlot::BgElevated,
+    ColorSlot::BgInput,
+];
+
+pub const ADVANCED_TEXT_SLOTS: [ColorSlot; 4] = [
+    ColorSlot::TextTertiary,
+    ColorSlot::Border,
+    ColorSlot::Hover,
+    ColorSlot::TrackBg,
+];
+
+pub const ADVANCED_ACCENT_SLOTS: [ColorSlot; 6] = [
+    ColorSlot::ActiveRowBg,
+    ColorSlot::ActiveRowText,
+    ColorSlot::BrandFrom,
+    ColorSlot::BrandTo,
+    ColorSlot::Danger,
+    ColorSlot::Success,
+];
+
+/// 21 个色槽的可选十六进制覆写值
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppearanceColorOverrides {
+    // 核心 5 色
+    #[serde(default)]
+    pub accent: Option<String>,
+    #[serde(default)]
+    pub bg_primary: Option<String>,
+    #[serde(default)]
+    pub bg_panel: Option<String>,
+    #[serde(default)]
+    pub text_primary: Option<String>,
+    #[serde(default)]
+    pub text_secondary: Option<String>,
+    // 高级 16 色
+    #[serde(default)]
+    pub bg_titlebar: Option<String>,
+    #[serde(default)]
+    pub bg_sidebar: Option<String>,
+    #[serde(default)]
+    pub bg_controls: Option<String>,
+    #[serde(default)]
+    pub bg_lyrics: Option<String>,
+    #[serde(default)]
+    pub bg_elevated: Option<String>,
+    #[serde(default)]
+    pub bg_input: Option<String>,
+    #[serde(default)]
+    pub text_tertiary: Option<String>,
+    #[serde(default)]
+    pub border: Option<String>,
+    #[serde(default)]
+    pub hover: Option<String>,
+    #[serde(default)]
+    pub track_bg: Option<String>,
+    #[serde(default)]
+    pub active_row_bg: Option<String>,
+    #[serde(default)]
+    pub active_row_text: Option<String>,
+    #[serde(default)]
+    pub brand_from: Option<String>,
+    #[serde(default)]
+    pub brand_to: Option<String>,
+    #[serde(default)]
+    pub danger: Option<String>,
+    #[serde(default)]
+    pub success: Option<String>,
+}
+
+impl AppearanceColorOverrides {
+    pub fn get(&self, slot: ColorSlot) -> Option<&str> {
+        match slot {
+            ColorSlot::Accent => self.accent.as_deref(),
+            ColorSlot::BgPrimary => self.bg_primary.as_deref(),
+            ColorSlot::BgPanel => self.bg_panel.as_deref(),
+            ColorSlot::TextPrimary => self.text_primary.as_deref(),
+            ColorSlot::TextSecondary => self.text_secondary.as_deref(),
+            ColorSlot::BgTitlebar => self.bg_titlebar.as_deref(),
+            ColorSlot::BgSidebar => self.bg_sidebar.as_deref(),
+            ColorSlot::BgControls => self.bg_controls.as_deref(),
+            ColorSlot::BgLyrics => self.bg_lyrics.as_deref(),
+            ColorSlot::BgElevated => self.bg_elevated.as_deref(),
+            ColorSlot::BgInput => self.bg_input.as_deref(),
+            ColorSlot::TextTertiary => self.text_tertiary.as_deref(),
+            ColorSlot::Border => self.border.as_deref(),
+            ColorSlot::Hover => self.hover.as_deref(),
+            ColorSlot::TrackBg => self.track_bg.as_deref(),
+            ColorSlot::ActiveRowBg => self.active_row_bg.as_deref(),
+            ColorSlot::ActiveRowText => self.active_row_text.as_deref(),
+            ColorSlot::BrandFrom => self.brand_from.as_deref(),
+            ColorSlot::BrandTo => self.brand_to.as_deref(),
+            ColorSlot::Danger => self.danger.as_deref(),
+            ColorSlot::Success => self.success.as_deref(),
+        }
+    }
+
+    pub fn set(&mut self, slot: ColorSlot, value: Option<String>) {
+        let norm = value.and_then(|s| normalize_hex_rgba(&s));
+        match slot {
+            ColorSlot::Accent => self.accent = norm,
+            ColorSlot::BgPrimary => self.bg_primary = norm,
+            ColorSlot::BgPanel => self.bg_panel = norm,
+            ColorSlot::TextPrimary => self.text_primary = norm,
+            ColorSlot::TextSecondary => self.text_secondary = norm,
+            ColorSlot::BgTitlebar => self.bg_titlebar = norm,
+            ColorSlot::BgSidebar => self.bg_sidebar = norm,
+            ColorSlot::BgControls => self.bg_controls = norm,
+            ColorSlot::BgLyrics => self.bg_lyrics = norm,
+            ColorSlot::BgElevated => self.bg_elevated = norm,
+            ColorSlot::BgInput => self.bg_input = norm,
+            ColorSlot::TextTertiary => self.text_tertiary = norm,
+            ColorSlot::Border => self.border = norm,
+            ColorSlot::Hover => self.hover = norm,
+            ColorSlot::TrackBg => self.track_bg = norm,
+            ColorSlot::ActiveRowBg => self.active_row_bg = norm,
+            ColorSlot::ActiveRowText => self.active_row_text = norm,
+            ColorSlot::BrandFrom => self.brand_from = norm,
+            ColorSlot::BrandTo => self.brand_to = norm,
+            ColorSlot::Danger => self.danger = norm,
+            ColorSlot::Success => self.success = norm,
+        }
+    }
+
+    pub fn clear_all(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn advanced_override_count(&self) -> usize {
+        ADVANCED_PANEL_SLOTS
+            .iter()
+            .chain(ADVANCED_TEXT_SLOTS.iter())
+            .chain(ADVANCED_ACCENT_SLOTS.iter())
+            .filter(|&&s| self.get(s).is_some())
+            .count()
+    }
+
+    pub fn normalize(&mut self) {
+        for &slot in CORE_COLOR_SLOTS
+            .iter()
+            .chain(ADVANCED_PANEL_SLOTS.iter())
+            .chain(ADVANCED_TEXT_SLOTS.iter())
+            .chain(ADVANCED_ACCENT_SLOTS.iter())
+        {
+            let cleaned = self.get(slot).and_then(normalize_hex_rgba);
+            self.set(slot, cleaned);
+        }
+    }
+}
+
+/// 单个自定义外观方案
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppearanceProfile {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub base: AppearanceBase,
+    #[serde(default)]
+    pub background: AppearanceBackgroundConfig,
+    #[serde(default)]
+    pub colors: AppearanceColorOverrides,
+}
+
+impl AppearanceProfile {
+    pub fn new_default(id: String, name: String, base: AppearanceBase) -> Self {
+        Self {
+            id,
+            name,
+            base,
+            background: AppearanceBackgroundConfig::default(),
+            colors: AppearanceColorOverrides::default(),
+        }
+    }
+
+    pub fn normalize(&mut self) {
+        self.id = self.id.trim().to_string();
+        self.name = self.name.trim().chars().take(48).collect();
+        self.background.normalize();
+        self.colors.normalize();
+    }
+}
+
+/// 单文件 JSON 导出/导入包装格式
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppearanceExportFile {
+    pub format: String,
+    pub version: u32,
+    pub profile: AppearanceProfile,
+}
+
+impl AppearanceExportFile {
+    pub fn from_profile(profile: AppearanceProfile) -> Self {
+        Self {
+            format: APPEARANCE_EXPORT_FORMAT.to_string(),
+            version: APPEARANCE_EXPORT_VERSION,
+            profile,
+        }
+    }
+
+    pub fn validate(&mut self) -> Result<(), &'static str> {
+        if self.format != APPEARANCE_EXPORT_FORMAT || self.version != APPEARANCE_EXPORT_VERSION {
+            return Err("invalid_format");
+        }
+        self.profile.normalize();
+        if self.profile.name.is_empty() {
+            return Err("empty_name");
+        }
+        Ok(())
+    }
+}
+
+/// 持久化外观设置（深浅分轨独立绑定 + 多套自定义方案）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppearanceSettings {
+    #[serde(default)]
+    pub active_dark_profile_id: Option<String>,
+    #[serde(default)]
+    pub active_light_profile_id: Option<String>,
+    #[serde(default)]
+    pub profiles: Vec<AppearanceProfile>,
+}
+
+impl AppearanceSettings {
+    pub fn normalize(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        self.profiles.retain_mut(|p| {
+            p.normalize();
+            if p.id.is_empty() || p.name.is_empty() || !seen.insert(p.id.clone()) {
+                return false;
+            }
+            true
+        });
+        if self.profiles.len() > MAX_APPEARANCE_PROFILES {
+            self.profiles.truncate(MAX_APPEARANCE_PROFILES);
+        }
+        if let Some(ref id) = self.active_dark_profile_id {
+            let valid = self
+                .profiles
+                .iter()
+                .any(|p| p.id == *id && p.base == AppearanceBase::Dark);
+            if !valid {
+                self.active_dark_profile_id = None;
+            }
+        }
+        if let Some(ref id) = self.active_light_profile_id {
+            let valid = self
+                .profiles
+                .iter()
+                .any(|p| p.id == *id && p.base == AppearanceBase::Light);
+            if !valid {
+                self.active_light_profile_id = None;
+            }
+        }
+    }
+
+    pub fn active_profile_id(&self, is_dark: bool) -> Option<&str> {
+        if is_dark {
+            self.active_dark_profile_id.as_deref()
+        } else {
+            self.active_light_profile_id.as_deref()
+        }
+    }
+
+    pub fn active_profile(&self, is_dark: bool) -> Option<&AppearanceProfile> {
+        let id = self.active_profile_id(is_dark)?;
+        self.profiles
+            .iter()
+            .find(|p| p.id == id && p.base.is_dark() == is_dark)
+    }
+
+    pub fn set_active_profile_id(&mut self, base: AppearanceBase, id: Option<String>) {
+        let valid_id = id.filter(|target| {
+            self.profiles
+                .iter()
+                .any(|p| p.id == *target && p.base == base)
+        });
+        match base {
+            AppearanceBase::Dark => self.active_dark_profile_id = valid_id,
+            AppearanceBase::Light => self.active_light_profile_id = valid_id,
+        }
+    }
+
+    pub fn find_profile(&self, id: &str) -> Option<&AppearanceProfile> {
+        self.profiles.iter().find(|p| p.id == id)
+    }
+
+    pub fn find_profile_mut(&mut self, id: &str) -> Option<&mut AppearanceProfile> {
+        self.profiles.iter_mut().find(|p| p.id == id)
+    }
+
+    pub fn profiles_for_base(&self, base: AppearanceBase) -> Vec<AppearanceProfile> {
+        self.profiles
+            .iter()
+            .filter(|p| p.base == base)
+            .cloned()
+            .collect()
+    }
+
+    pub fn is_name_taken(&self, name: &str, exclude_id: Option<&str>) -> bool {
+        let norm = name.trim().to_lowercase();
+        self.profiles
+            .iter()
+            .any(|p| exclude_id.is_none_or(|ex| p.id != ex) && p.name.trim().to_lowercase() == norm)
+    }
+
+    pub fn unique_profile_name(&self, base_prefix: &str) -> String {
+        let prefix = base_prefix.trim();
+        for n in 1..=999 {
+            let candidate = format!("{prefix} {n}");
+            if !self.is_name_taken(&candidate, None) {
+                return candidate;
+            }
+        }
+        format!("{prefix} {}", create_profile_id())
+    }
+}
+
+/// 生成唯一的自定义外观方案 ID
+pub fn create_profile_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("ap_{ms:x}_{seq:x}")
+}
+
+/// 插件通用持久化状态（业务无关：仅记录启用顺序与各插件通用 KV 配置）
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginsState {
@@ -225,9 +700,6 @@ pub struct PluginsState {
     /// 各插件的通用配置键值：plugin_id -> (key -> value)
     #[serde(default)]
     pub configs: HashMap<String, HashMap<String, String>>,
-    /// 当前激活的静态插件主题（None 表示使用原生默认主题）
-    #[serde(default)]
-    pub active_theme: Option<ActiveThemeRef>,
 }
 
 /// 联网缓存但尚未正式下载的曲目元信息（用于后续正式下载时回传 `search_action` 并迁移曲目路径）
@@ -304,6 +776,8 @@ pub struct PersistedState {
     #[serde(default)]
     pub window: WindowState,
     #[serde(default)]
+    pub appearance: AppearanceSettings,
+    #[serde(default)]
     pub plugins: PluginsState,
     /// 联网缓存曲目待正式下载映射：曲目 ID -> pending 元信息（旧 state 缺省为空）
     #[serde(default)]
@@ -342,6 +816,7 @@ impl Default for PersistedState {
             desktop_lyrics_font_size: DEFAULT_DESKTOP_LYRICS_FONT_SIZE,
             desktop_lyrics_position: None,
             window: WindowState::default(),
+            appearance: AppearanceSettings::default(),
             plugins: PluginsState::default(),
             pending_downloads: HashMap::new(),
             auto_check_updates: default_auto_check_updates(),
@@ -595,22 +1070,85 @@ mod tests {
     }
 
     #[test]
-    fn plugins_state_active_theme_defaults_to_none_for_legacy_json() {
-        let legacy: PluginsState =
-            serde_json::from_str(r#"{"enabledIds":["aurora-night"],"configs":{}}"#).unwrap();
-        assert_eq!(legacy.active_theme, None);
-        assert_eq!(legacy.enabled_ids, vec!["aurora-night".to_string()]);
-
-        let current: PluginsState = serde_json::from_str(
-            r#"{"enabledIds":["prism"],"activeTheme":{"pluginId":"prism","themeId":"aurora-glass"}}"#,
+    fn plugins_state_ignores_legacy_active_theme_field() {
+        let legacy: PluginsState = serde_json::from_str(
+            r#"{"enabledIds":["fmp-lrc"],"configs":{},"activeTheme":{"pluginId":"old","themeId":"x"}}"#,
         )
         .unwrap();
-        assert_eq!(
-            current.active_theme,
-            Some(ActiveThemeRef {
-                plugin_id: "prism".to_string(),
-                theme_id: "aurora-glass".to_string(),
-            })
+        assert_eq!(legacy.enabled_ids, vec!["fmp-lrc".to_string()]);
+    }
+
+    #[test]
+    fn appearance_settings_normalize_cleans_mismatched_and_invalid_entries() {
+        let mut s = AppearanceSettings {
+            active_dark_profile_id: Some("light_one".to_string()),
+            active_light_profile_id: Some("missing".to_string()),
+            profiles: vec![
+                AppearanceProfile {
+                    id: "light_one".to_string(),
+                    name: "  晨光  ".to_string(),
+                    base: AppearanceBase::Light,
+                    background: AppearanceBackgroundConfig {
+                        mode: BackgroundMode::Wallpaper,
+                        image_path: Some("   ".to_string()),
+                        blur: 999.0,
+                        scrim: -1.0,
+                        panel_opacity: f32::NAN,
+                    },
+                    colors: AppearanceColorOverrides {
+                        accent: Some("#AABBCC".to_string()),
+                        bg_primary: Some("not-a-color".to_string()),
+                        ..Default::default()
+                    },
+                },
+                AppearanceProfile {
+                    id: "light_one".to_string(),
+                    name: "重复ID".to_string(),
+                    base: AppearanceBase::Light,
+                    background: AppearanceBackgroundConfig::default(),
+                    colors: AppearanceColorOverrides::default(),
+                },
+                AppearanceProfile::new_default(
+                    "".to_string(),
+                    "空ID".to_string(),
+                    AppearanceBase::Dark,
+                ),
+            ],
+        };
+        s.normalize();
+        assert_eq!(s.profiles.len(), 1);
+        assert_eq!(s.active_dark_profile_id, None);
+        assert_eq!(s.active_light_profile_id, None);
+        let p = &s.profiles[0];
+        assert_eq!(p.name, "晨光");
+        assert_eq!(p.background.image_path, None);
+        assert_eq!(p.background.blur, 40.0);
+        assert_eq!(p.background.scrim, 0.0);
+        assert_eq!(p.background.panel_opacity, 0.78);
+        assert_eq!(p.colors.accent.as_deref(), Some("#aabbcc"));
+        assert_eq!(p.colors.bg_primary, None);
+    }
+
+    #[test]
+    fn appearance_export_file_roundtrip_and_validation() {
+        let mut profile = AppearanceProfile::new_default(
+            "p1".to_string(),
+            "夜雾".to_string(),
+            AppearanceBase::Dark,
         );
+        profile.background.mode = BackgroundMode::Wallpaper;
+        profile.colors.accent = Some("#38bdf8".to_string());
+        let file = AppearanceExportFile::from_profile(profile.clone());
+        let json = serde_json::to_string(&file).unwrap();
+        let mut decoded: AppearanceExportFile = serde_json::from_str(&json).unwrap();
+        assert!(decoded.validate().is_ok());
+        assert_eq!(decoded.profile, profile);
+
+        let mut bad = AppearanceExportFile {
+            format: "other".to_string(),
+            version: 1,
+            profile,
+        };
+        assert_eq!(bad.validate(), Err("invalid_format"));
     }
 }

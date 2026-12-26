@@ -1,25 +1,22 @@
-//! 插件宿主运行时：外观覆写层、匿名槽位收集、前台流式弹窗、后台钩子与 HostEffect 调度
+//! 插件宿主运行时：匿名槽位收集、前台流式弹窗、后台钩子与 HostEffect 调度
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use iced::widget::{container, image as iced_image, stack, Space};
-use iced::{Background, Color, ContentFit, Element, Length, Radians, Task, Theme};
+use iced::Task;
 
 use crate::i18n::{resolve_language, texts};
+use crate::models::AppearanceProfile;
 use crate::services::plugins::{
-    self, parse_hex_rgba, read_font_family_name, resolve_plugin_config, resolve_safe_plugin_font,
-    resolve_safe_plugin_image, validate_import_audio_path, validate_lyric_content,
-    validate_pending_download_path, AppearanceBackground, AppearancePatch, GradientStop,
-    HostEffect, MeshBlob, PluginHook, PluginHostContext, PluginModalSchema, PluginPack,
-    PluginRequest, PluginTrackContext, SlotMount, UiNode, PLUGIN_API_VERSION,
+    self, resolve_plugin_config, validate_import_audio_path, validate_lyric_content,
+    validate_pending_download_path, HostEffect, PluginHook, PluginHostContext, PluginModalSchema,
+    PluginPack, PluginRequest, PluginTrackContext, SlotMount, UiNode, PLUGIN_API_VERSION,
 };
 use crate::services::scanner;
 use crate::storage;
 use crate::ui::theme::UiPalette;
 use crate::ui::views::plugin_modal::MountedSlotItem;
-use crate::ui::views::settings_view::ThemeGalleryFilter;
 use crate::ui::{App, Message};
 use crate::utils::lyrics::{lyric_base_name, to_lrc_path};
 
@@ -238,334 +235,57 @@ pub struct PluginToast {
     pub expires_at: Instant,
 }
 
-/// 插件外观覆写层（全局唯一静态主题 + 全局唯一动态临时覆写）
-#[derive(Debug, Clone)]
-pub struct AppearanceLayer {
-    pub plugin_id: String,
-    pub theme_id: String,
-    pub plugin_dir: PathBuf,
-    pub patch: AppearancePatch,
-    pub is_dynamic: bool,
-}
-
-/// 在后台线程异步缩略解码主题效果图（长边 <= 360px，零常驻原图内存）
-pub(super) fn load_theme_gallery_thumbs(
-    pack: PluginPack,
-    system_dark: bool,
-    gen: u64,
-) -> Task<Message> {
-    Task::perform(
-        async move {
-            tokio::task::spawn_blocking(move || {
-                let mut thumbs = HashMap::new();
-                for theme in &pack.resolved_themes {
-                    let Some(path) = theme.preview_image_for(system_dark) else {
-                        continue;
-                    };
-                    let Ok(img) = image::open(path) else {
-                        continue;
-                    };
-                    let resized = img.thumbnail(360, 360);
-                    let rgba = resized.to_rgba8();
-                    let (w, h) = rgba.dimensions();
-                    thumbs.insert(
-                        theme.id.clone(),
-                        iced_image::Handle::from_rgba(w, h, rgba.into_raw()),
-                    );
-                }
-                (gen, thumbs)
-            })
-            .await
-            .unwrap_or((gen, HashMap::new()))
-        },
-        |(gen, thumbs)| Message::ThemeGalleryThumbsLoaded(gen, thumbs),
-    )
-}
-
-/// 多色标排序与非法 offset 钳位（最多 6 个，少于 2 个返回空）
-pub(super) fn clamp_gradient_stops(
-    stops: &[GradientStop],
-    fallback: impl Fn(&str) -> Color,
-) -> Vec<(f32, Color)> {
-    let mut out: Vec<(f32, Color)> = stops
-        .iter()
-        .take(6)
-        .filter(|s| s.offset.is_finite())
-        .map(|s| (s.offset.clamp(0.0, 1.0), fallback(&s.color)))
-        .collect();
-    out.sort_by(|a, b| a.0.total_cmp(&b.0));
-    if out.len() < 2 {
-        Vec::new()
-    } else {
-        out
-    }
-}
-
-/// 图片滤镜参数钳位（非法值回退默认，防 NaN/Infinity 污染渲染）
-pub(super) fn clamp_image_fx(
-    blur: f32,
-    brightness: Option<f32>,
-    saturation: Option<f32>,
-) -> (f32, f32, f32) {
-    let clamp = |val: Option<f32>, def: f32, lo: f32, hi: f32| {
-        val.filter(|x| x.is_finite()).unwrap_or(def).clamp(lo, hi)
-    };
-    (
-        clamp(Some(blur), 0.0, 0.0, 40.0),
-        clamp(brightness, 1.0, 0.4, 1.6),
-        clamp(saturation, 1.0, 0.0, 2.0),
-    )
-}
-
-/// 生成稳定的图片背景纹理缓存键（量化滤镜参数，避免浮点抖动导致重复解码）
-pub(super) fn bg_cache_key(
-    path: &Path,
-    blur: f32,
-    brightness: f32,
-    saturation: f32,
-    tint: Option<&str>,
-) -> String {
-    format!(
-        "{}|{}|{}|{}|{}",
-        path.display(),
-        (blur * 10.0).round() as u32,
-        (brightness * 100.0).round() as u32,
-        (saturation * 100.0).round() as u32,
-        tint.unwrap_or("").trim()
-    )
-}
-
-/// 按当前窗口尺寸推导离屏背景纹理分辨率（长边封顶 640）：低频光斑无需高分辨率，兼顾生成开销与清晰度
-fn bg_texture_size(window: iced::Size) -> (u32, u32) {
-    let w = window.width.max(320.0);
-    let h = window.height.max(180.0);
-    let scale = (640.0 / w.max(h)).clamp(0.35, 1.0);
-    ((w * scale).round() as u32, (h * scale).round() as u32)
-}
-
-/// 按指定分辨率合成 Mesh 多光斑 RGBA 纹理（高斯衰减）
-fn render_mesh_texture_sized(
-    base: Color,
-    blobs: &[MeshBlob],
-    w: u32,
-    h: u32,
-) -> iced_image::Handle {
-    let (width, height) = (w.max(16), h.max(16));
-    let mut pixels = vec![0u8; (width as usize) * (height as usize) * 4];
-    let base_rgb = [base.r, base.g, base.b];
-    let parsed: Vec<(f32, f32, f32, [f32; 3], f32)> = blobs
-        .iter()
-        .take(5)
-        .filter_map(|b| {
-            let (r, g, b_ch, a) = parse_hex_rgba(&b.color)?;
-            let x = if b.x.is_finite() {
-                b.x.clamp(0.0, 1.0)
-            } else {
-                0.5
-            };
-            let y = if b.y.is_finite() {
-                b.y.clamp(0.0, 1.0)
-            } else {
-                0.5
-            };
-            let radius = if b.radius.is_finite() {
-                b.radius.clamp(0.1, 1.5)
-            } else {
-                0.5
-            };
-            Some((
-                x,
-                y,
-                radius,
-                [r as f32 / 255.0, g as f32 / 255.0, b_ch as f32 / 255.0],
-                a,
-            ))
-        })
-        .collect();
-
-    for py in 0..height {
-        let ny = (py as f32 + 0.5) / height as f32;
-        for px in 0..width {
-            let nx = (px as f32 + 0.5) / width as f32;
-            let mut rgb = base_rgb;
-            for &(bx, by, radius, col, alpha) in &parsed {
-                let dx = (nx - bx) / radius;
-                let dy = (ny - by) / radius;
-                let weight = (-2.2 * (dx * dx + dy * dy)).exp() * alpha;
-                for c in 0..3 {
-                    rgb[c] = rgb[c] * (1.0 - weight) + col[c] * weight;
-                }
-            }
-            let idx = ((py as usize * width as usize) + px as usize) * 4;
-            pixels[idx] = (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8;
-            pixels[idx + 1] = (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8;
-            pixels[idx + 2] = (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8;
-            pixels[idx + 3] = 255;
-        }
-    }
-    iced_image::Handle::from_rgba(width, height, pixels)
-}
-
-/// 后台解码并预处理背景图片（长边下采样 <= 1280px + 高斯模糊 + 亮度/饱和度 + 叠色）
-pub(super) fn process_bg_image(
-    path: &Path,
-    blur: f32,
-    brightness: f32,
-    saturation: f32,
-    tint: Option<&str>,
-) -> Option<iced_image::Handle> {
-    let img = image::open(path).ok()?;
-    let mut rgba = img.to_rgba8();
-    if rgba.width().max(rgba.height()) > 1280 {
-        rgba = image::imageops::thumbnail(&rgba, 1280, 1280);
-    }
-    let tint_rgba = tint.and_then(parse_hex_rgba);
-    for p in rgba.pixels_mut() {
-        let mut r = p[0] as f32 / 255.0;
-        let mut g = p[1] as f32 / 255.0;
-        let mut b = p[2] as f32 / 255.0;
-        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        r = (luma + (r - luma) * saturation) * brightness;
-        g = (luma + (g - luma) * saturation) * brightness;
-        b = (luma + (b - luma) * saturation) * brightness;
-        if let Some((tr, tg, tb, ta)) = tint_rgba {
-            let tr = tr as f32 / 255.0;
-            let tg = tg as f32 / 255.0;
-            let tb = tb as f32 / 255.0;
-            r = r * (1.0 - ta) + tr * ta;
-            g = g * (1.0 - ta) + tg * ta;
-            b = b * (1.0 - ta) + tb * ta;
-        }
-        p[0] = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
-        p[1] = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
-        p[2] = (b.clamp(0.0, 1.0) * 255.0).round() as u8;
-    }
-    if blur > 0.01 {
-        rgba = image::imageops::blur(&rgba, blur * 0.4);
-    }
-    Some(iced_image::Handle::from_rgba(
-        rgba.width(),
-        rgba.height(),
-        rgba.into_raw(),
-    ))
-}
-
-/// Mesh 纹理缓存键（含全部光斑参数与纹理尺寸，确保不同主题/窗口不复用同一纹理）
-fn mesh_cache_key(base_color: Option<&str>, blobs: &[MeshBlob], (w, h): (u32, u32)) -> String {
-    let mut key = format!("mesh|{w}x{h}|{}", base_color.unwrap_or(""));
-    for b in blobs.iter().take(5) {
-        key.push_str(&format!(
-            "|{:.3},{:.3},{:.3},{}",
-            b.x, b.y, b.radius, b.color
-        ));
-    }
-    key
-}
-
-/// 径向渐变纹理缓存键
-fn radial_cache_key(stops: &[(f32, Color)], cx: f32, cy: f32, (w, h): (u32, u32)) -> String {
-    let mut key = format!("radial|{w}x{h}|{cx:.3}|{cy:.3}");
-    for (offset, color) in stops {
-        key.push_str(&format!("|{offset:.3}:{color:?}"));
-    }
-    key
-}
-
-/// 按指定分辨率合成径向多色标渐变纹理（iced canvas 无 Radial 原语）
-fn render_radial_texture_sized(
-    stops: &[(f32, Color)],
-    cx: f32,
-    cy: f32,
-    w: u32,
-    h: u32,
-) -> iced_image::Handle {
-    let (width, height) = (w.max(16), h.max(16));
-    let mut pixels = vec![0u8; (width as usize) * (height as usize) * 4];
-    let sample = |t: f32| -> Color {
-        if stops.is_empty() {
-            return Color::TRANSPARENT;
-        }
-        if t <= stops[0].0 {
-            return stops[0].1;
-        }
-        for pair in stops.windows(2) {
-            let (o0, c0) = pair[0];
-            let (o1, c1) = pair[1];
-            if t <= o1 {
-                let k = if (o1 - o0).abs() > f32::EPSILON {
-                    ((t - o0) / (o1 - o0)).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                return Color {
-                    r: c0.r + (c1.r - c0.r) * k,
-                    g: c0.g + (c1.g - c0.g) * k,
-                    b: c0.b + (c1.b - c0.b) * k,
-                    a: c0.a + (c1.a - c0.a) * k,
-                };
-            }
-        }
-        stops[stops.len() - 1].1
-    };
-    for py in 0..height {
-        let ny = (py as f32 + 0.5) / height as f32;
-        for px in 0..width {
-            let nx = (px as f32 + 0.5) / width as f32;
-            let dx = nx - cx;
-            let dy = ny - cy;
-            let d = (dx * dx + dy * dy).sqrt() / 2.0_f32.sqrt();
-            let c = sample(d.clamp(0.0, 1.0));
-            let idx = ((py as usize * width as usize) + px as usize) * 4;
-            pixels[idx] = (c.r.clamp(0.0, 1.0) * 255.0).round() as u8;
-            pixels[idx + 1] = (c.g.clamp(0.0, 1.0) * 255.0).round() as u8;
-            pixels[idx + 2] = (c.b.clamp(0.0, 1.0) * 255.0).round() as u8;
-            pixels[idx + 3] = (c.a.clamp(0.0, 1.0) * 255.0).round() as u8;
-        }
-    }
-    iced_image::Handle::from_rgba(width, height, pixels)
-}
-
 impl App {
-    /// 当前生效的外观覆写层（动态临时覆写优先于全局静态主题）
-    pub(super) fn active_appearance(&self) -> Option<&AppearanceLayer> {
-        self.dynamic_appearance_override
-            .as_ref()
-            .or(self.active_static_theme.as_ref())
+    /// 当前生效的深浅态（浮窗打开时优先使用预览轨，关闭后自动恢复主设置）
+    pub(super) fn effective_is_dark(&self) -> bool {
+        if self.appearance_window.is_some() {
+            if let Some(base) = self.appearance_preview_base {
+                return base.is_dark();
+            }
+        }
+        match self.state.theme.as_str() {
+            "dark" => true,
+            "light" => false,
+            _ => self.system_dark,
+        }
     }
 
-    /// 清空主题画廊状态与全部异步缩略图缓存（离开画廊任一路径均须调用）
-    pub(super) fn clear_theme_gallery(&mut self) {
-        self.theme_gallery_plugin_id = None;
-        self.theme_gallery_thumbs.clear();
-        self.theme_gallery_filter = ThemeGalleryFilter::All;
+    /// 当前生效深/浅轨绑定的自定义外观方案（None 表示使用内置默认）
+    pub(super) fn active_appearance_profile(&self) -> Option<&AppearanceProfile> {
+        self.state
+            .appearance
+            .active_profile(self.effective_is_dark())
     }
 
-    /// 按当前配置与栈顶外观覆写解析色板
+    /// 按当前外观模式与活跃方案解析最终色板
     pub(super) fn resolve_current_palette(&self) -> UiPalette {
-        UiPalette::resolve_with_appearance(
+        let preview_dark = if self.appearance_window.is_some() {
+            self.appearance_preview_base.map(|b| b.is_dark())
+        } else {
+            None
+        };
+        UiPalette::resolve_with_profile(
             &self.state.theme,
             self.system_dark,
             &self.state.accent_color,
-            self.active_appearance().map(|l| &l.patch),
+            self.active_appearance_profile(),
+            preview_dark,
         )
     }
 
-    /// 当前实际生效的强调色十六进制值；主题声明 `accent_policy: prefer_theme` 时优先取主题色，
-    /// 供设置页主题色选中态、取色器初值与任务栏缩略图按钮共用，避免残留宿主的旧主题色。
+    /// 当前实际生效的强调色十六进制值（自定义方案优先于全局 `accent_color`）
     pub(super) fn effective_accent_hex(&self) -> String {
-        if let Some(patch) = self.active_appearance().map(|l| &l.patch) {
-            if patch.accent_policy.as_deref() == Some("prefer_theme") {
-                if let Some(hex) = patch.accent.as_deref() {
-                    if crate::services::plugins::parse_hex_rgba(hex).is_some() {
-                        return hex.to_string();
-                    }
-                }
-            }
+        if let Some(hex) = self
+            .active_appearance_profile()
+            .and_then(|p| p.colors.accent.as_deref())
+            .filter(|h| crate::utils::accent::parse_hex_rgba(h).is_some())
+        {
+            return hex.to_string();
         }
         self.state.accent_color.clone()
     }
 
-    /// 刷新 4 个匿名挂载点的缓存列表（仅在启动、启停、刷新插件时调用，渲染零分配）
+    /// 刷新 5 个匿名挂载点的缓存列表（仅在启动、启停、刷新插件时调用，渲染零分配）
     pub(super) fn refresh_mounted_slots(&mut self) {
         self.cached_titlebar_slots = self.mounted_slots(SlotMount::TitlebarAction);
         self.cached_sidebar_slots = self.mounted_slots(SlotMount::SidebarFooter);
@@ -574,409 +294,9 @@ impl App {
         self.cached_lyrics_ctx_slots = self.mounted_slots(SlotMount::LyricsContextMenu);
     }
 
-    /// 按全局唯一 `active_theme` 同步静态外观层，并清理失效的动态临时覆写
-    ///
-    /// 需要后台预处理的富背景任务暂存于 `pending_bg_task`，由 `App::update` 合并返回，
-    /// 避免异步滤镜解码任务因调用点丢弃返回值而永不执行。
-    pub(super) fn sync_appearance_layers(&mut self) {
-        self.refresh_mounted_slots();
-        let enabled = &self.state.plugins.enabled_ids;
-        if let Some(dyn_layer) = &self.dynamic_appearance_override {
-            let valid = enabled.iter().any(|id| id == &dyn_layer.plugin_id)
-                && self
-                    .plugin_packs
-                    .iter()
-                    .any(|p| p.id == dyn_layer.plugin_id);
-            if !valid {
-                self.dynamic_appearance_override = None;
-            }
-        }
-
-        let active_ref = self.state.plugins.active_theme.clone();
-        let resolved = active_ref.and_then(|aref| {
-            if !enabled.iter().any(|id| id == &aref.plugin_id) {
-                return None;
-            }
-            let pack = self.plugin_packs.iter().find(|p| p.id == aref.plugin_id)?;
-            let vars = resolve_plugin_config(pack, self.state.plugins.configs.get(&aref.plugin_id));
-            let patch =
-                pack.resolve_theme_patch_with_vars(&aref.theme_id, self.system_dark, &vars)?;
-            Some(AppearanceLayer {
-                plugin_id: pack.id.clone(),
-                theme_id: aref.theme_id,
-                plugin_dir: pack.dir.clone(),
-                patch,
-                is_dynamic: false,
-            })
-        });
-        // 引用已失效（插件禁用/卸载/主题被移除）时自动清空，便于调用方落盘
-        if resolved.is_none() && self.state.plugins.active_theme.is_some() {
-            self.state.plugins.active_theme = None;
-        }
-        self.active_static_theme = resolved;
-        let bg_task = self.sync_active_bg_image();
-        let font_task = self.sync_theme_font();
-        self.apply_effective_font_scale();
-        self.pending_bg_task = Some(Task::batch([bg_task, font_task]));
-    }
-
-    /// 按用户缩放 + 主题 `font_scale_offset` 应用最终界面字号倍率
-    pub(super) fn apply_effective_font_scale(&self) {
-        let offset = self
-            .active_appearance()
-            .map(|l| {
-                l.patch
-                    .typography
-                    .font_scale_offset
-                    .unwrap_or(0)
-                    .clamp(-5, 5)
-            })
-            .unwrap_or(0);
-        let percent = (self.state.ui_font_scale as i32 + offset * 5).max(80) as u32;
-        crate::ui::theme::set_active_font_scale(percent);
-    }
-
-    /// 同步主题字体：仅当未选用户字体或 `font_policy == "prefer_theme"` 时采纳；
-    /// 捆绑字体后台读取并通过 `iced::font::load` 注册，缓存路径避免重复加载。
-    pub(super) fn sync_theme_font(&mut self) -> Task<Message> {
-        self.theme_font_gen = self.theme_font_gen.wrapping_add(1);
-        let gen = self.theme_font_gen;
-        let Some(layer) = self.active_appearance().cloned() else {
-            crate::ui::theme::set_active_font(self.state.font_family.as_deref());
-            return Task::none();
-        };
-        let ty = &layer.patch.typography;
-        let prefer_theme = ty.font_policy.as_deref() == Some("prefer_theme");
-        if self.state.font_family.is_some() && !prefer_theme {
-            crate::ui::theme::set_active_font(self.state.font_family.as_deref());
-            return Task::none();
-        }
-        if let Some(ref rel) = ty.font_file {
-            if let Some(path) = resolve_safe_plugin_font(&layer.plugin_dir, rel) {
-                if self.loaded_theme_fonts.contains(&path) {
-                    // 已注册过的字体，直接按文件名族名恢复（若解析不到族名则退化为系统字体族）
-                    if let Ok(bytes) = std::fs::read(&path) {
-                        if let Some(family) = read_font_family_name(&bytes) {
-                            crate::ui::theme::set_active_font(Some(&family));
-                            return Task::none();
-                        }
-                    }
-                } else {
-                    let path_for_task = path.clone();
-                    let path_for_msg = path.clone();
-                    return Task::perform(
-                        async move {
-                            tokio::task::spawn_blocking(move || {
-                                std::fs::read(&path_for_task).ok().and_then(|bytes| {
-                                    read_font_family_name(&bytes).map(|family| (bytes, family))
-                                })
-                            })
-                            .await
-                            .ok()
-                            .flatten()
-                        },
-                        move |res| {
-                            if let Some((bytes, family)) = res {
-                                let _ = iced::font::load(bytes);
-                                Message::ThemeFontLoaded(gen, path_for_msg.clone(), family)
-                            } else {
-                                Message::Noop
-                            }
-                        },
-                    );
-                }
-            }
-        }
-        crate::ui::theme::set_active_font(
-            ty.font_family
-                .as_deref()
-                .or(self.state.font_family.as_deref()),
-        );
-        Task::none()
-    }
-
-    /// 同步当前外观的背景纹理（Mesh / 径向渐变离屏合成，图片滤镜后台预处理）
-    pub(super) fn sync_active_bg_image(&mut self) -> Task<Message> {
-        self.bg_load_gen = self.bg_load_gen.wrapping_add(1);
-        let gen = self.bg_load_gen;
-        self.active_bg_image = None;
-        self.active_bg_textures.clear();
-        let Some(layer) = self.active_appearance().cloned() else {
-            return Task::none();
-        };
-        let fallback = self.palette.bg_primary;
-        let to_color = |hex: &str| {
-            parse_hex_rgba(hex)
-                .map(|(r, g, b, a)| Color::from_rgba8(r, g, b, a))
-                .unwrap_or(fallback)
-        };
-        let tex_size = bg_texture_size(self.window_size);
-        let mut tasks = Vec::new();
-        for bg in layer.patch.effective_background_layers().iter().take(3) {
-            match bg {
-                AppearanceBackground::Solid { .. } => {}
-                AppearanceBackground::Gradient {
-                    stops,
-                    from,
-                    to,
-                    via,
-                    cx,
-                    cy,
-                    kind,
-                    ..
-                } if kind
-                    .as_deref()
-                    .is_some_and(|k| k.eq_ignore_ascii_case("radial")) =>
-                {
-                    let mut resolved = clamp_gradient_stops(stops, to_color);
-                    if resolved.is_empty() {
-                        let a = from.as_deref().or(via.as_deref()).map(to_color);
-                        let b = to.as_deref().map(to_color);
-                        if let (Some(a), Some(b)) = (a, b) {
-                            resolved = vec![(0.0, a), (1.0, b)];
-                        }
-                    }
-                    if !resolved.is_empty() {
-                        let x = cx.filter(|v| v.is_finite()).unwrap_or(0.5).clamp(0.0, 1.0);
-                        let y = cy.filter(|v| v.is_finite()).unwrap_or(0.5).clamp(0.0, 1.0);
-                        self.active_bg_textures.insert(
-                            radial_cache_key(&resolved, x, y, tex_size),
-                            render_radial_texture_sized(&resolved, x, y, tex_size.0, tex_size.1),
-                        );
-                    }
-                }
-                AppearanceBackground::Gradient { .. } => {}
-                AppearanceBackground::Mesh { base_color, blobs } => {
-                    let base = base_color.as_deref().map(to_color).unwrap_or(fallback);
-                    self.active_bg_textures.insert(
-                        mesh_cache_key(base_color.as_deref(), blobs, tex_size),
-                        render_mesh_texture_sized(base, blobs, tex_size.0, tex_size.1),
-                    );
-                }
-                AppearanceBackground::Image {
-                    image,
-                    blur,
-                    brightness,
-                    saturation,
-                    tint,
-                    ..
-                } => {
-                    let Some(path) = resolve_safe_plugin_image(&layer.plugin_dir, image) else {
-                        continue;
-                    };
-                    let (blur, brightness, saturation) =
-                        clamp_image_fx(*blur, *brightness, *saturation);
-                    let needs_fx = blur > 0.01
-                        || (brightness - 1.0).abs() > 0.001
-                        || (saturation - 1.0).abs() > 0.001
-                        || tint.is_some();
-                    if needs_fx {
-                        let key =
-                            bg_cache_key(&path, blur, brightness, saturation, tint.as_deref());
-                        if !self.active_bg_textures.contains_key(&key) {
-                            let key_for_task = key.clone();
-                            let tint_owned = tint.clone();
-                            tasks.push(Task::perform(
-                                async move {
-                                    tokio::task::spawn_blocking(move || {
-                                        process_bg_image(
-                                            &path,
-                                            blur,
-                                            brightness,
-                                            saturation,
-                                            tint_owned.as_deref(),
-                                        )
-                                    })
-                                    .await
-                                    .ok()
-                                    .flatten()
-                                },
-                                move |handle| {
-                                    Message::AppearanceBgReady(gen, key_for_task.clone(), handle)
-                                },
-                            ));
-                        }
-                    } else {
-                        self.active_bg_image =
-                            Some((path.clone(), iced_image::Handle::from_path(path)));
-                    }
-                }
-            }
-        }
-        Task::batch(tasks)
-    }
-
-    /// 渲染当前外观覆写的底层整窗背景（最多 3 层叠加；无外观覆写时返回 None，零额外层级）
-    pub(super) fn render_appearance_background(&self) -> Option<Element<'_, Message>> {
-        let layer = self.active_appearance()?;
-        let fallback = self.palette.bg_primary;
-        let to_color = |hex: &str| {
-            parse_hex_rgba(hex)
-                .map(|(r, g, b, a)| Color::from_rgba8(r, g, b, a))
-                .unwrap_or(fallback)
-        };
-        let tex_size = bg_texture_size(self.window_size);
-        let mut elements: Vec<Element<'_, Message>> = Vec::new();
-        for bg in layer.patch.effective_background_layers().iter().take(3) {
-            let el: Option<Element<'_, Message>> = match bg {
-                AppearanceBackground::Solid { color } => {
-                    let c = to_color(color);
-                    Some(
-                        container(Space::new(Length::Fill, Length::Fill))
-                            .width(Length::Fill)
-                            .height(Length::Fill)
-                            .style(move |_theme: &Theme| container::Style {
-                                background: Some(Background::Color(c)),
-                                ..Default::default()
-                            })
-                            .into(),
-                    )
-                }
-                AppearanceBackground::Gradient {
-                    stops,
-                    from,
-                    to,
-                    via,
-                    angle,
-                    kind,
-                    cx,
-                    cy,
-                } => {
-                    let mut resolved = clamp_gradient_stops(stops, to_color);
-                    if resolved.is_empty() {
-                        let a = from.as_deref().or(via.as_deref()).map(to_color);
-                        let b = to.as_deref().map(to_color);
-                        if let (Some(a), Some(b)) = (a, b) {
-                            resolved = vec![(0.0, a), (1.0, b)];
-                        }
-                    }
-                    if resolved.is_empty() {
-                        None
-                    } else if kind
-                        .as_deref()
-                        .is_some_and(|k| k.eq_ignore_ascii_case("radial"))
-                    {
-                        let x = cx.filter(|v| v.is_finite()).unwrap_or(0.5).clamp(0.0, 1.0);
-                        let y = cy.filter(|v| v.is_finite()).unwrap_or(0.5).clamp(0.0, 1.0);
-                        self.active_bg_textures
-                            .get(&radial_cache_key(&resolved, x, y, tex_size))
-                            .map(|h| {
-                                iced_image::Image::new(h.clone())
-                                    .width(Length::Fill)
-                                    .height(Length::Fill)
-                                    .content_fit(ContentFit::Fill)
-                                    .into()
-                            })
-                    } else {
-                        // 使用原生 Quad 线性渐变替代未缓存 Canvas，避免 Layer::damage 判定为脏导致每帧全屏重绘
-                        let deg = if angle.is_finite() { *angle } else { 135.0 };
-                        let mut linear = iced::gradient::Linear::new(Radians(deg.to_radians()));
-                        for &(offset, color) in resolved.iter().take(8) {
-                            linear = linear.add_stop(offset, color);
-                        }
-                        let grad = iced::Gradient::Linear(linear);
-                        Some(
-                            container(Space::new(Length::Fill, Length::Fill))
-                                .width(Length::Fill)
-                                .height(Length::Fill)
-                                .style(move |_theme: &Theme| container::Style {
-                                    background: Some(Background::Gradient(grad)),
-                                    ..Default::default()
-                                })
-                                .into(),
-                        )
-                    }
-                }
-                AppearanceBackground::Mesh { base_color, blobs } => self
-                    .active_bg_textures
-                    .get(&mesh_cache_key(base_color.as_deref(), blobs, tex_size))
-                    .map(|h| {
-                        iced_image::Image::new(h.clone())
-                            .width(Length::Fill)
-                            .height(Length::Fill)
-                            .content_fit(ContentFit::Fill)
-                            .into()
-                    }),
-                AppearanceBackground::Image {
-                    image,
-                    fit,
-                    opacity,
-                    scrim,
-                    blur,
-                    brightness,
-                    saturation,
-                    tint,
-                } => {
-                    let handle = {
-                        let (blur, brightness, saturation) =
-                            clamp_image_fx(*blur, *brightness, *saturation);
-                        let needs_fx = blur > 0.01
-                            || (brightness - 1.0).abs() > 0.001
-                            || (saturation - 1.0).abs() > 0.001
-                            || tint.is_some();
-                        if needs_fx {
-                            let path = resolve_safe_plugin_image(&layer.plugin_dir, image)?;
-                            let key =
-                                bg_cache_key(&path, blur, brightness, saturation, tint.as_deref());
-                            self.active_bg_textures
-                                .get(&key)
-                                .or_else(|| self.active_bg_image.as_ref().map(|(_, h)| h))?
-                        } else {
-                            &self.active_bg_image.as_ref()?.1
-                        }
-                    };
-                    let content_fit = match fit.as_str() {
-                        "contain" => ContentFit::Contain,
-                        "fill" => ContentFit::Fill,
-                        _ => ContentFit::Cover,
-                    };
-                    let img = iced_image::Image::new(handle.clone())
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .content_fit(content_fit)
-                        .opacity(if opacity.is_finite() {
-                            opacity.clamp(0.05, 1.0)
-                        } else {
-                            1.0
-                        });
-                    if let Some(scrim_hex) = scrim.as_deref() {
-                        let scrim_col = to_color(scrim_hex);
-                        let overlay = container(Space::new(Length::Fill, Length::Fill))
-                            .width(Length::Fill)
-                            .height(Length::Fill)
-                            .style(move |_theme: &Theme| container::Style {
-                                background: Some(Background::Color(scrim_col)),
-                                ..Default::default()
-                            });
-                        Some(stack![img, overlay].into())
-                    } else {
-                        Some(img.into())
-                    }
-                }
-            };
-            if let Some(el) = el {
-                elements.push(el);
-            }
-        }
-        match elements.len() {
-            0 => None,
-            1 => elements.pop(),
-            _ => {
-                let mut iter = elements.into_iter();
-                let first = iter.next()?;
-                let second = iter.next()?;
-                let mut s = stack![first, second];
-                for el in iter {
-                    s = s.push(el);
-                }
-                Some(s.width(Length::Fill).height(Length::Fill).into())
-            }
-        }
-    }
-
     /// 刷新缓存色板、三语文案、插件槽位文案、托盘菜单与任务栏缩略图按钮
     pub fn refresh_visuals(&mut self) {
-        self.apply_effective_font_scale();
+        crate::ui::theme::set_active_font_scale(self.state.ui_font_scale);
         self.palette = self.resolve_current_palette();
         self.cached_iced_theme = self.palette.to_iced_theme();
         self.texts = texts(resolve_language(&self.state.language));
@@ -1528,54 +848,6 @@ impl App {
                 HostEffect::UiToast { message, level } => {
                     self.show_toast(message, level.as_deref().unwrap_or("info"));
                     outcome.toast_shown = true;
-                }
-                HostEffect::AppearanceApply { patch } => {
-                    self.dynamic_appearance_override = Some(AppearanceLayer {
-                        plugin_id: plugin_id.to_string(),
-                        theme_id: String::new(),
-                        plugin_dir: pack.dir.clone(),
-                        patch: *patch,
-                        is_dynamic: true,
-                    });
-                    let bg_task = self.sync_active_bg_image();
-                    tasks.push(bg_task);
-                    self.refresh_visuals();
-                    self.push_desktop_lyrics_snapshot();
-                }
-                HostEffect::AppearanceReset => {
-                    if self
-                        .dynamic_appearance_override
-                        .as_ref()
-                        .is_some_and(|l| l.plugin_id == plugin_id)
-                    {
-                        self.dynamic_appearance_override = None;
-                    }
-                    let bg_task = self.sync_active_bg_image();
-                    tasks.push(bg_task);
-                    self.refresh_visuals();
-                    self.push_desktop_lyrics_snapshot();
-                }
-                HostEffect::AppearanceSelectTheme { theme_id } => {
-                    // 严格校验 theme_id 属于发送方插件自有主题，禁止跨插件切换
-                    if pack.find_theme(&theme_id).is_none() {
-                        self.show_toast(
-                            format!("主题不存在或不属于插件「{}」：{theme_id}", pack.id),
-                            "error",
-                        );
-                        continue;
-                    }
-                    self.dynamic_appearance_override = None;
-                    self.state.plugins.active_theme = Some(crate::models::ActiveThemeRef {
-                        plugin_id: plugin_id.to_string(),
-                        theme_id,
-                    });
-                    self.sync_appearance_layers();
-                    if let Some(bg_task) = self.pending_bg_task.take() {
-                        tasks.push(bg_task);
-                    }
-                    self.refresh_visuals();
-                    self.push_desktop_lyrics_snapshot();
-                    storage::save_state_async(self.state.to_persisted());
                 }
                 HostEffect::LibraryImportFile {
                     file_path,
@@ -2355,120 +1627,5 @@ mod tests {
             vec!["song-2"]
         );
         assert!(!panel.remove_item("song-1"));
-    }
-
-    #[test]
-    fn clamp_gradient_stops_sorts_and_clamps_offsets() {
-        let stops = vec![
-            GradientStop {
-                offset: 1.8,
-                color: "#ff0000".into(),
-            },
-            GradientStop {
-                offset: f32::NAN,
-                color: "#00ff00".into(),
-            },
-            GradientStop {
-                offset: -0.5,
-                color: "#0000ff".into(),
-            },
-            GradientStop {
-                offset: 0.4,
-                color: "#ffffff".into(),
-            },
-        ];
-        let resolved = clamp_gradient_stops(&stops, |hex| {
-            parse_hex_rgba(hex)
-                .map(|(r, g, b, a)| Color::from_rgba8(r, g, b, a))
-                .unwrap_or(Color::TRANSPARENT)
-        });
-        assert_eq!(resolved.len(), 3);
-        assert!((resolved[0].0 - 0.0).abs() < 1e-6);
-        assert!((resolved[1].0 - 0.4).abs() < 1e-6);
-        assert!((resolved[2].0 - 1.0).abs() < 1e-6);
-        assert_eq!(resolved[0].1, Color::from_rgba8(0, 0, 255, 1.0));
-        assert_eq!(resolved[2].1, Color::from_rgba8(255, 0, 0, 1.0));
-        // 少于 2 个有效色标或超过 6 个时按协议返回空 / 截断
-        let single = vec![GradientStop {
-            offset: 0.5,
-            color: "#ffffff".into(),
-        }];
-        assert!(clamp_gradient_stops(&single, |_| Color::WHITE).is_empty());
-        let many: Vec<GradientStop> = (0..9)
-            .map(|i| GradientStop {
-                offset: i as f32 / 8.0,
-                color: "#ffffff".into(),
-            })
-            .collect();
-        assert_eq!(clamp_gradient_stops(&many, |_| Color::WHITE).len(), 6);
-    }
-
-    #[test]
-    fn bg_texture_size_scales_with_window_and_caps_long_edge() {
-        assert_eq!(bg_texture_size(iced::Size::new(800.0, 600.0)), (640, 480));
-        assert_eq!(bg_texture_size(iced::Size::new(1280.0, 800.0)), (640, 400));
-        assert_eq!(bg_texture_size(iced::Size::new(1920.0, 1080.0)), (672, 378));
-        assert_eq!(bg_texture_size(iced::Size::new(100.0, 100.0)), (320, 180));
-    }
-
-    #[test]
-    fn render_mesh_texture_outputs_320x180_opaque_pixels_and_handles_invalid_blobs() {
-        let blobs = vec![
-            MeshBlob {
-                x: -2.0,
-                y: 3.0,
-                radius: f32::NAN,
-                color: "#ff8800".into(),
-            },
-            MeshBlob {
-                x: 0.25,
-                y: 0.5,
-                radius: 0.6,
-                color: "#22d3ee80".into(),
-            },
-        ];
-        let handle =
-            render_mesh_texture_sized(Color::from_rgba8(16, 16, 24, 1.0), &blobs, 320, 180);
-        let iced_image::Handle::Rgba {
-            width,
-            height,
-            pixels,
-            ..
-        } = handle
-        else {
-            panic!("Mesh 纹理必须为离屏 RGBA");
-        };
-        assert_eq!((width, height), (320, 180));
-        assert_eq!(pixels.len(), 320 * 180 * 4);
-        assert!(pixels.chunks_exact(4).all(|px| px[3] == 255));
-        // 光斑区域的像素与纯底色不同，说明确实合成了非零衰减
-        assert!(pixels
-            .chunks_exact(4)
-            .any(|px| { px[0] != 16 || px[1] != 16 || px[2] != 24 }));
-        // 极端非法输入亦不得 panic 或越界
-        let empty = render_mesh_texture_sized(Color::BLACK, &[], 320, 180);
-        assert!(matches!(empty, iced_image::Handle::Rgba { .. }));
-    }
-
-    #[test]
-    fn clamp_image_fx_handles_nan_infinity_and_out_of_range() {
-        assert_eq!(
-            clamp_image_fx(f32::NAN, Some(f32::INFINITY), Some(f32::NEG_INFINITY)),
-            (0.0, 1.0, 1.0)
-        );
-        let (blur, brightness, saturation) = clamp_image_fx(999.0, Some(-5.0), Some(99.0));
-        assert!((blur - 40.0).abs() < 1e-6);
-        assert!((brightness - 0.4).abs() < 1e-6);
-        assert!((saturation - 2.0).abs() < 1e-6);
-        // 缓存键对量化后相等的浮点参数保持稳定
-        let p = Path::new("C:/theme/aurora/bg.png");
-        assert_eq!(
-            bg_cache_key(p, 12.001, 0.8001, 1.1999, Some("#1e1b4b33")),
-            bg_cache_key(p, 12.004, 0.7996, 1.2004, Some("#1e1b4b33"))
-        );
-        assert_ne!(
-            bg_cache_key(p, 12.0, 0.8, 1.2, None),
-            bg_cache_key(p, 12.0, 0.8, 1.2, Some("#1e1b4b33"))
-        );
     }
 }

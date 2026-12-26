@@ -70,7 +70,6 @@ pub fn sidebar_nav_item_button<'a, M: Clone + 'a>(
     active: bool,
     on_press: M,
 ) -> button::Button<'a, M> {
-    let t = palette.tokens;
     let inner = container(content)
         .width(Length::Fill)
         .height(Length::Fill)
@@ -78,7 +77,7 @@ pub fn sidebar_nav_item_button<'a, M: Clone + 'a>(
 
     button(inner)
         .width(Length::Fill)
-        .height(t.sidebar_item_height)
+        .height(30.0)
         .padding(Padding {
             top: 0.0,
             right: 7.0,
@@ -101,7 +100,7 @@ pub fn sidebar_nav_item_button<'a, M: Clone + 'a>(
                     palette.text_secondary
                 },
                 border: Border {
-                    radius: t.sidebar_item_radius.into(),
+                    radius: 6.0.into(),
                     ..Default::default()
                 },
                 shadow: Shadow::default(),

@@ -17,14 +17,14 @@ use crate::models::{Playlist, Track};
 use crate::services::plugins::ListItemSchema;
 use crate::ui::icons::{icon_svg, IconKind};
 use crate::ui::plugin_runtime::{OnlineSearchPhase, OnlineSearchRuntime};
-use crate::ui::theme::{hex_to_color, scale_alpha, with_alpha, SongActiveStyle, UiPalette};
+use crate::ui::theme::{hex_to_color, scale_alpha, with_alpha, UiPalette};
 use crate::ui::widgets::{
     app_tooltip, auto_hide_scroll, inline_confirm, marquee_text, marquee_text_styled,
     nav_item_button, playing_bars, touch_scroll,
 };
 use crate::utils::playback::{format_time, is_playback_source_view};
 
-/// 歌曲列表标准行高（像素，原生基线默认值；实际行高由 `UiPalette.tokens.song_row_height` 动态提供）
+/// 歌曲列表标准行高（像素）
 pub const ROW_HEIGHT: f32 = 34.0;
 
 pub fn song_list_scroll_id() -> scrollable::Id {
@@ -247,7 +247,7 @@ pub fn view<'a, 'b, M: Clone + 'a>(
         props.filtered_tracks.len(),
         props.scroll_y,
         props.viewport_h,
-        props.palette.tokens.song_row_height,
+        ROW_HEIGHT,
     );
 
     let mut rows = column![].spacing(0).width(Length::Fill);
@@ -555,45 +555,22 @@ fn song_row<'a, 'b, M: Clone + 'a>(
         }
     }
 
-    let active_style = p.tokens.song_active_style;
     let row_bg = if is_current_here {
-        let bg = match active_style {
-            SongActiveStyle::Tint | SongActiveStyle::LeftBar => p.active_row_bg,
-            SongActiveStyle::Pill | SongActiveStyle::Border => p.active_row_bg,
-        };
-        Some(Background::Color(scale_alpha(bg, alpha)))
+        Some(Background::Color(scale_alpha(p.active_row_bg, alpha)))
     } else if is_hovered {
         Some(Background::Color(scale_alpha(p.hover, alpha)))
-    } else if let Some(zebra) = p.tokens.zebra_stripe {
-        if row_idx % 2 == 1 {
-            Some(Background::Color(zebra))
-        } else {
-            None
-        }
     } else {
         None
     };
-    let row_radius = match active_style {
-        SongActiveStyle::Pill if is_current_here => 999.0,
-        _ => p.tokens.radius_md,
-    };
-    let row_border = if is_current_here && active_style == SongActiveStyle::Border {
-        Border {
-            radius: row_radius.into(),
-            width: p.tokens.border_width,
-            color: p.accent,
-        }
-    } else {
-        Border {
-            radius: row_radius.into(),
-            ..Default::default()
-        }
+    let row_border = Border {
+        radius: 6.0.into(),
+        ..Default::default()
     };
 
     let h_pad = if props.compact { 8.0 } else { 16.0 };
     let row_box = container(content_row)
         .width(Length::Fill)
-        .height(p.tokens.song_row_height)
+        .height(ROW_HEIGHT)
         .padding([0.0, h_pad])
         .style(move |_theme: &Theme| container::Style {
             background: row_bg,
@@ -632,27 +609,6 @@ fn song_row<'a, 'b, M: Clone + 'a>(
         .on_enter((cb.on_row_enter)(track.id.clone(), row_idx))
         .on_exit((cb.on_row_exit)(track.id.clone()))
         .into();
-    if is_current_here && active_style == SongActiveStyle::LeftBar {
-        let bar = container(Space::new(3.0, p.tokens.song_row_height))
-            .width(3.0)
-            .height(p.tokens.song_row_height)
-            .style(move |_theme: &Theme| container::Style {
-                background: Some(Background::Color(p.active_row_text)),
-                border: Border {
-                    radius: 1.5.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            });
-        return stack![
-            el,
-            container(bar)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .align_x(Alignment::Start)
-        ]
-        .into();
-    }
     el
 }
 
@@ -1242,7 +1198,7 @@ fn online_status_row<'a, M: Clone + 'a>(
     }
     container(content)
         .width(Length::Fill)
-        .height(p.tokens.song_row_height)
+        .height(ROW_HEIGHT)
         .padding([0.0, 16.0])
         .align_y(Alignment::Center)
         .into()
@@ -1343,7 +1299,7 @@ fn online_row<'a, 'b, M: Clone + 'a>(
     let h_pad = if compact { 8.0 } else { 16.0 };
     let row_box = container(content)
         .width(Length::Fill)
-        .height(p.tokens.song_row_height)
+        .height(ROW_HEIGHT)
         .padding([0.0, h_pad])
         .style(move |_theme: &Theme| container::Style {
             background: if is_hovered {
@@ -1470,7 +1426,7 @@ fn renaming_track_row<'a, M: Clone + 'a>(
         col = col.push(text(err).size(crate::ui::theme::fs(10.0)).color(p.danger));
         52.0
     } else {
-        p.tokens.song_row_height
+        ROW_HEIGHT
     };
 
     let h_pad = if compact { 8.0 } else { 16.0 };

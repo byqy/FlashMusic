@@ -888,6 +888,66 @@ pub fn begin_window_resize(hwnd_raw: isize, dir: ResizeDirection) {
     }
 }
 
+/// 读取当前 Windows 桌面壁纸文件路径（优先 `SPI_GETDESKWALLPAPER`，兜底 `TranscodedWallpaper`）
+pub fn get_desktop_wallpaper_path() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        use std::path::PathBuf;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SystemParametersInfoW, SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        };
+
+        let mut buf = [0u16; 520];
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETDESKWALLPAPER,
+                buf.len() as u32,
+                Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+            .is_ok()
+        };
+        if ok {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let s = OsString::from_wide(&buf[..len]);
+            let pb = PathBuf::from(s);
+            if !pb.as_os_str().is_empty() && pb.is_file() {
+                return Some(pb);
+            }
+        }
+        // 幻灯片/Windows 聚焦等模式可能返回空串或已清理路径，回退检查系统转码壁纸
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let transcoded = PathBuf::from(appdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Themes")
+                .join("TranscodedWallpaper");
+            if transcoded.is_file() {
+                return Some(transcoded);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// 读取壁纸文件签名（字节大小 + 修改时间毫秒），用于判断是否需要重新解码模糊
+pub fn wallpaper_file_signature(path: &std::path::Path) -> Option<(std::path::PathBuf, u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    Some((path.to_path_buf(), meta.len(), mtime))
+}
+
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
     use super::*;

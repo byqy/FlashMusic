@@ -7,12 +7,14 @@ use iced::keyboard;
 use iced::mouse;
 use iced::touch;
 use iced::widget::{column, container, mouse_area, row, stack, Space};
-use iced::{window, Alignment, Background, Border, Element, Length, Subscription, Task, Theme};
+use iced::{window, Alignment, Background, Element, Length, Subscription, Task, Theme};
 
+use crate::models::{AppearanceBase, BackgroundMode};
 use crate::services::scanner;
 use crate::state::SideContent;
 use crate::ui::anim::{HandleSlot, PanelKind};
-use crate::ui::theme::ChromeStyle;
+use crate::ui::appearance;
+use crate::ui::views::appearance_studio;
 use crate::ui::views::lyrics_panel;
 use crate::ui::views::mini_player;
 use crate::ui::views::player_controls;
@@ -30,6 +32,10 @@ impl App {
     pub fn view(&self, window_id: window::Id) -> Element<'_, Message> {
         let p = self.palette;
         let t = self.texts;
+
+        if Some(window_id) == self.appearance_window {
+            return self.view_appearance_studio();
+        }
 
         if Some(window_id) == self.mini_window {
             let cur = self.state.current_track();
@@ -183,9 +189,6 @@ impl App {
             },
         );
 
-        let is_floating = p.tokens.chrome_style == ChromeStyle::Floating;
-        let panel_radius = p.tokens.radius_panel;
-        let glass_highlight = p.glass_highlight;
         let main_layout = column![
             titlebar,
             container(body_clickable)
@@ -193,15 +196,6 @@ impl App {
                 .height(Length::Fill)
                 .style(move |_theme: &Theme| container::Style {
                     background: Some(Background::Color(p.bg_primary)),
-                    border: if is_floating {
-                        Border {
-                            radius: panel_radius.into(),
-                            width: 1.0,
-                            color: glass_highlight,
-                        }
-                    } else {
-                        Border::default()
-                    },
                     ..Default::default()
                 }),
             controls,
@@ -211,36 +205,18 @@ impl App {
 
         let modal_blocking = self.has_blocking_overlay();
         let mut root_layers: Vec<Element<'_, Message>> = Vec::new();
-        if let Some(bg_layer) = self.render_appearance_background() {
-            root_layers.push(bg_layer);
+        let show_bg_img = self
+            .active_appearance_profile()
+            .is_some_and(|prof| prof.background.mode != BackgroundMode::Solid);
+        if show_bg_img {
+            if let Some(ref bg) = self.active_bg_handle {
+                root_layers.push(appearance::render_background_layer(&bg.handle));
+            }
         }
         root_layers.push(crate::ui::widgets::pointer_blocker(
             main_layout,
             modal_blocking,
         ));
-
-        // 悬浮卡片形态：6px 轻量留白高光描边覆盖层（纯视觉，不改变三面板轨道与命中坐标）
-        if is_floating {
-            root_layers.push(
-                container(
-                    container(Space::new(Length::Fill, Length::Fill))
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .style(move |_theme: &Theme| container::Style {
-                            border: Border {
-                                radius: panel_radius.into(),
-                                width: 1.0,
-                                color: glass_highlight,
-                            },
-                            ..Default::default()
-                        }),
-                )
-                .padding(6.0)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into(),
-            );
-        }
 
         // 紧凑模式行外纵向悬浮操作条（严格右缘对齐所悬停行右缘，拖拽或弹窗打开期间隐藏）
         if !self.show_settings
@@ -265,8 +241,8 @@ impl App {
                     };
                     // 250px 侧栏扣除右侧 16px 把手槽与 1px 分隔线
                     let x = (250.0 - 16.0 - 1.0 - bar_w).max(8.0);
-                    let row_top = 36.0 + 6.0 + (row_idx as f32 * p.tokens.song_row_height)
-                        - self.song_scroll_y;
+                    let row_top =
+                        36.0 + 6.0 + (row_idx as f32 * song_list::ROW_HEIGHT) - self.song_scroll_y;
                     let y = row_top.clamp(8.0, (self.window_size.height - bar_h - 8.0).max(8.0));
                     let cb = self.song_list_callbacks();
                     root_layers.push(song_list::view_compact_float_actions(
@@ -760,6 +736,11 @@ impl App {
             .as_ref()
             .filter(|(_, deadline)| Instant::now() < *deadline)
             .map(|(id, _)| id.as_str());
+        let effective_is_dark = self.effective_is_dark();
+        let active_base = AppearanceBase::from_is_dark(effective_is_dark);
+        let appearance_profiles = self.state.appearance.profiles_for_base(active_base);
+        let appearance_active_profile_id =
+            self.state.appearance.active_profile_id(effective_is_dark);
         let effective_accent = self.effective_accent_hex();
         settings_view::view(
             settings_view::SettingsViewProps {
@@ -803,11 +784,9 @@ impl App {
                 plugins_state: &self.state.plugins,
                 expanded_plugin_ids: &self.expanded_plugin_ids,
                 uninstall_confirm_plugin_id,
-                active_theme: self.state.plugins.active_theme.as_ref(),
-                content_width: (self.window_size.width - 178.0).max(320.0),
-                theme_gallery_plugin_id: self.theme_gallery_plugin_id.as_deref(),
-                theme_gallery_filter: self.theme_gallery_filter,
-                theme_gallery_thumbs: &self.theme_gallery_thumbs,
+                appearance_active_profile_id,
+                appearance_profiles,
+                effective_is_dark,
                 preset_plugin_statuses: &self.preset_plugin_statuses,
                 auto_check_updates: self.state.auto_check_updates,
                 update_status: &self.update_status,
@@ -865,13 +844,8 @@ impl App {
                 on_pick_plugin_dir: Message::SettingsPickPluginDir,
                 on_import_plugin_zip: Message::SettingsImportPluginZip,
                 on_uninstall_plugin: Message::SettingsUninstallPlugin,
-                on_open_theme_gallery: Message::SettingsOpenThemeGallery,
-                on_close_theme_gallery: Message::SettingsCloseThemeGallery,
-                on_theme_gallery_filter_changed: Message::SettingsThemeGalleryFilterChanged,
-                on_select_plugin_theme: Message::SettingsSelectPluginTheme,
-                on_pick_plugin_accent: Message::SettingsPickPluginAccent,
-                on_reset_plugin_accent: Message::SettingsResetPluginAccent,
-                on_reset_plugin_theme: Message::SettingsResetPluginTheme,
+                on_select_appearance_profile: Message::AppearanceSelectProfile,
+                on_open_appearance_studio: Message::OpenAppearanceStudio,
                 on_install_preset_plugin: Message::SettingsInstallPresetPlugin,
                 on_check_preset_plugin_update: Message::SettingsCheckPresetPluginUpdate,
                 on_open_plugins_dir: Message::SettingsOpenPluginsDir,
@@ -881,6 +855,87 @@ impl App {
                 on_start_update_download: Message::SettingsStartUpdateDownload,
                 on_open_release_notes: Message::SettingsOpenReleaseNotes,
                 on_scroll: Message::SettingsScrolled,
+            },
+        )
+    }
+
+    /// 独立「自定义外观」调色浮窗视图
+    pub(super) fn view_appearance_studio(&self) -> Element<'_, Message> {
+        let preview_base = self
+            .appearance_preview_base
+            .unwrap_or_else(|| AppearanceBase::from_is_dark(self.effective_is_dark()));
+        let active_profile_id = self
+            .state
+            .appearance
+            .active_profile_id(preview_base.is_dark());
+        let active_profile = self.state.appearance.active_profile(preview_base.is_dark());
+        let profiles_for_base = self.state.appearance.profiles_for_base(preview_base);
+        let wallpaper_missing = active_profile.is_some_and(|p| {
+            p.background.mode == BackgroundMode::Wallpaper && self.active_bg_handle.is_none()
+        });
+        let bg_source_name = self
+            .active_bg_handle
+            .as_ref()
+            .and_then(|bg| bg.source_path.file_name())
+            .and_then(|n| n.to_str());
+        let scroll_vis = self
+            .appearance_scroll_last
+            .map(|ts| ts.elapsed() < Duration::from_millis(2000))
+            .unwrap_or(false);
+        appearance_studio::view(
+            appearance_studio::AppearanceStudioProps {
+                palette: self.palette,
+                texts: self.texts,
+                theme_mode: &self.state.theme,
+                preview_base,
+                active_profile_id,
+                active_profile,
+                profiles_for_base,
+                background_source_name: bg_source_name,
+                wallpaper_missing,
+                selected_slot: self.appearance_selected_slot,
+                picker_hsv: self.appearance_picker_hsv,
+                picker_hex: &self.appearance_picker_hex,
+                picker_dragging_sv: self.appearance_picker_dragging_sv,
+                picker_dragging_hue: self.appearance_picker_dragging_hue,
+                advanced_open: self.appearance_advanced_open,
+                naming_mode: self.appearance_naming_mode.as_ref(),
+                name_input: &self.appearance_name_input,
+                name_error: self.appearance_name_error,
+                scrollbar_visible: scroll_vis,
+            },
+            appearance_studio::AppearanceStudioCallbacks {
+                on_drag: Message::AppearanceDragWindow,
+                on_close: Message::CloseAppearanceStudio,
+                on_switch_base: Message::AppearanceSwitchPreviewBase,
+                on_select_profile: Message::AppearanceSelectProfile,
+                on_start_create: Message::AppearanceStartCreate,
+                on_start_save_as: Message::AppearanceStartSaveAs,
+                on_start_rename: Message::AppearanceStartRename,
+                on_name_input: Message::AppearanceNameInput,
+                on_name_confirm: Message::AppearanceNameConfirm,
+                on_name_cancel: Message::AppearanceNameCancel,
+                on_delete_profile: Message::AppearanceDeleteProfile,
+                on_reset_profile: Message::AppearanceResetCurrentProfile,
+                on_export_json: Message::AppearanceExportJson,
+                on_import_json: Message::AppearanceImportJson,
+                on_set_bg_mode: Message::AppearanceSetBgMode,
+                on_pick_bg_image: Message::AppearancePickBgImage,
+                on_refresh_wallpaper: Message::AppearanceRefreshWallpaper,
+                on_blur_change: Message::AppearanceBgBlurChanged,
+                on_blur_release: Message::AppearanceBgBlurReleased,
+                on_scrim_change: Message::AppearanceBgScrimChanged,
+                on_scrim_release: Message::AppearanceBgScrimReleased,
+                on_opacity_change: Message::AppearancePanelOpacityChanged,
+                on_opacity_release: Message::AppearancePanelOpacityReleased,
+                on_select_slot: Message::AppearanceSelectColorSlot,
+                on_reset_slot: Message::AppearanceResetColorSlot,
+                on_toggle_advanced: Message::AppearanceToggleAdvanced,
+                on_color_sv_change: Message::AppearanceColorSvChanged,
+                on_color_hue_change: Message::AppearanceColorHueChanged,
+                on_color_hex_input: Message::AppearanceColorHexInput,
+                on_preset_accent: Message::AppearanceColorPresetAccent,
+                on_scroll: Message::AppearanceScrolled,
             },
         )
     }

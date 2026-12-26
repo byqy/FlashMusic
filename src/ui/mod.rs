@@ -1,6 +1,7 @@
 //! Iced 0.13.1 多窗口守护进程应用框架、5 态平滑面板轨道与主窗口视图
 
 mod anim;
+mod appearance;
 pub mod icons;
 mod plugin_runtime;
 pub mod theme;
@@ -12,8 +13,8 @@ pub use anim::{compute_panel_targets, HandleFadeAnim, HandleSlot, PanelKind};
 use anim::{drag_autoscroll_delta, PanelWidthAnim, SearchWidthAnim};
 use plugin_runtime::online_search_query_changed;
 pub use plugin_runtime::{
-    AppearanceLayer, OnlineSearchPhase, OnlineSearchRuntime, PendingReplaceResume,
-    PluginModalRuntime, PluginToast, SearchActionContext, SearchActionKind,
+    OnlineSearchPhase, OnlineSearchRuntime, PendingReplaceResume, PluginModalRuntime, PluginToast,
+    SearchActionContext, SearchActionKind,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -27,7 +28,7 @@ use iced::{window, Size, Task};
 
 use crate::audio::AudioEngine;
 use crate::i18n::{resolve_language, texts, Texts};
-use crate::models::ActiveThemeRef;
+use crate::models::{AppearanceBase, AppearanceExportFile, BackgroundMode, ColorSlot};
 use crate::services::default_apps::{self, DefaultAppStatus};
 use crate::services::file_ops::{self, RenameError};
 use crate::services::fonts::{self, SystemFontItem};
@@ -38,11 +39,11 @@ use crate::services::updater::{self, DownloadEvent, UpdateCheckOutcome};
 use crate::state::{PlayerState, SideContent};
 use crate::storage;
 use crate::ui::theme::UiPalette;
+use crate::ui::views::appearance_studio::{studio_profile_name_input_id, AppearanceNamingMode};
 use crate::ui::views::playlist_sidebar::{create_playlist_input_id, rename_playlist_input_id};
 use crate::ui::views::plugin_modal::{plugin_modal_input_id, MountedSlotItem};
 use crate::ui::views::settings_view::{
     self, eq_preset_input_id, font_search_input_id, PresetPluginUiStatus, SettingsTab,
-    ThemeGalleryFilter,
 };
 use crate::ui::views::song_list::{
     menu_create_playlist_input_id, rename_track_input_id, song_list_scroll_id,
@@ -281,10 +282,6 @@ pub enum Message {
     SettingsFontSearchInput(String),
     /// 设置页：展开/收起应用内现代 HSV 取色板
     SettingsPickCustomAccent,
-    /// 设置页主题卡片：打开该主题强调色变量的取色板（plugin_id, setting_key）
-    SettingsPickPluginAccent(String, String),
-    /// 设置页主题卡片：恢复该主题强调色变量为清单默认值（plugin_id, setting_key）
-    SettingsResetPluginAccent(String, String),
     /// 设置页：HSV 取色板饱和度/明度变化（s, v, dragging）
     SettingsColorSvChanged(f32, f32, bool),
     /// 设置页：HSV 取色板色相条变化（h, dragging）
@@ -375,22 +372,57 @@ pub enum Message {
     SettingsPluginImportFinished(Option<Result<plugins::PluginInstallResult, String>>),
     /// 设置页：卸载指定插件
     SettingsUninstallPlugin(String),
-    /// 设置页插件卡片：打开指定插件的独立主题选择页
-    SettingsOpenThemeGallery(String),
-    /// 主题选择页：返回插件列表并立即释放缩略图缓存
-    SettingsCloseThemeGallery,
-    /// 主题选择页：切换深浅/自适应筛选
-    SettingsThemeGalleryFilterChanged(ThemeGalleryFilter),
-    /// 主题选择页：异步缩略图批量解码完成（代际号防乱序）
-    ThemeGalleryThumbsLoaded(u64, HashMap<String, iced_image::Handle>),
-    /// 富背景图片预处理完成（代际号 + 缓存键，过期结果直接丢弃）
-    AppearanceBgReady(u64, String, Option<iced_image::Handle>),
-    /// 主题捆绑字体异步加载完成（代际号 + 字体路径 + 字体族名，过期结果直接丢弃）
-    ThemeFontLoaded(u64, PathBuf, String),
-    /// 主题选择页：选中并激活指定插件的指定主题
-    SettingsSelectPluginTheme(String, String),
-    /// 插件卡片或主题选择页：恢复原生默认主题
-    SettingsResetPluginTheme,
+    /// 打开独立「自定义外观」调色浮窗
+    OpenAppearanceStudio,
+    /// 调色浮窗打开完成
+    AppearanceWindowOpened(window::Id),
+    /// 调色浮窗 HWND 就绪
+    AppearanceWindowHwndReady(Option<isize>),
+    /// 拖动调色浮窗标题栏
+    AppearanceDragWindow,
+    /// 关闭调色浮窗（恢复跟随系统等主设置）
+    CloseAppearanceStudio,
+    /// 切换当前深/浅轨激活的外观方案（None 为内置默认）
+    AppearanceSelectProfile(Option<String>),
+    /// 浮窗内切换预览深/浅轨（不改写主设置 state.theme）
+    AppearanceSwitchPreviewBase(AppearanceBase),
+    /// 浮窗方案管理：新建 / 另存为 / 重命名 / 命名输入 / 确认 / 取消 / 删除 / 重置
+    AppearanceStartCreate,
+    AppearanceStartSaveAs,
+    AppearanceStartRename,
+    AppearanceNameInput(String),
+    AppearanceNameConfirm,
+    AppearanceNameCancel,
+    AppearanceDeleteProfile,
+    AppearanceResetCurrentProfile,
+    /// 浮窗背景管理
+    AppearanceSetBgMode(BackgroundMode),
+    AppearancePickBgImage,
+    AppearanceBgImagePicked(Option<String>),
+    AppearanceRefreshWallpaper,
+    AppearanceBgBlurChanged(f32),
+    AppearanceBgBlurReleased,
+    AppearanceBgScrimChanged(f32),
+    AppearanceBgScrimReleased,
+    AppearancePanelOpacityChanged(f32),
+    AppearancePanelOpacityReleased,
+    /// 外观背景图片预处理完成（代际号 + 缓存键 + 源路径，过期结果直接丢弃）
+    AppearanceBgReady(u64, String, PathBuf, Option<iced_image::Handle>),
+    /// 浮窗调色控制
+    AppearanceSelectColorSlot(ColorSlot),
+    AppearanceResetColorSlot(ColorSlot),
+    AppearanceToggleAdvanced,
+    AppearanceColorSvChanged(f32, f32, bool),
+    AppearanceColorHueChanged(f32, bool),
+    AppearanceColorHexInput(String),
+    AppearanceColorPresetAccent(String),
+    /// 外观方案单文件 JSON 导出 / 导入
+    AppearanceExportJson,
+    AppearanceExportDone(Option<Result<(), String>>),
+    AppearanceImportJson,
+    AppearanceImportLoaded(Option<Result<String, String>>),
+    /// 浮窗内容滚动
+    AppearanceScrolled,
     /// 设置页：下载并安装（或更新）指定官方预制插件
     SettingsInstallPresetPlugin(String),
     /// 设置页：检查指定官方预制插件的新版本
@@ -536,8 +568,6 @@ pub struct App {
     /// 设置页字体搜索关键词
     pub font_search: String,
     pub color_picker_open: bool,
-    /// 取色板目标：None 为全局主题色，Some((plugin_id, setting_key)) 为主题卡片强调色变量
-    pub color_picker_target: Option<(String, String)>,
     pub color_picker_original_accent: Option<String>,
     pub color_picker_hsv: (f32, f32, f32),
     pub color_picker_hex: String,
@@ -623,21 +653,26 @@ pub struct App {
     pub anim_elapsed_secs: f32,
     // 通用低耦合插件状态（不含任何具体业务字段）
     pub plugin_packs: Vec<PluginPack>,
-    /// 全局唯一激活的静态插件主题（严格由 state.plugins.active_theme 驱动）
-    pub active_static_theme: Option<AppearanceLayer>,
-    /// 全局唯一运行时临时外观覆写（优先级高于静态主题）
-    pub dynamic_appearance_override: Option<AppearanceLayer>,
-    pub active_bg_image: Option<(PathBuf, iced_image::Handle)>,
-    /// Mesh / 径向渐变 / 滤镜背景纹理缓存（按 cache_key 索引，无背景时立即清空）
-    pub active_bg_textures: HashMap<String, iced_image::Handle>,
-    /// 背景图预处理代际号（防并发切主题乱序覆写）
+    // 内置「自定义外观」浮窗与背景纹理状态
+    pub appearance_window: Option<window::Id>,
+    pub appearance_hwnd: Option<isize>,
+    pub appearance_preview_base: Option<AppearanceBase>,
+    pub appearance_selected_slot: Option<ColorSlot>,
+    pub appearance_picker_hsv: (f32, f32, f32),
+    pub appearance_picker_hex: String,
+    pub appearance_picker_dragging_sv: bool,
+    pub appearance_picker_dragging_hue: bool,
+    pub appearance_advanced_open: bool,
+    pub appearance_naming_mode: Option<AppearanceNamingMode>,
+    pub appearance_name_input: String,
+    pub appearance_name_error: Option<&'static str>,
+    pub appearance_bg_debounce: Option<Instant>,
+    pub appearance_scroll_last: Option<Instant>,
+    pub active_bg_handle: Option<appearance::LoadedBackground>,
+    /// 背景图预处理代际号（防并发切换乱序覆写）
     pub bg_load_gen: u64,
-    /// 待合并到 `App::update` 返回值的富背景异步预处理任务
-    pub pending_bg_task: Option<Task<Message>>,
-    /// 主题字体加载代际号（防并发切主题乱序覆写）
-    pub theme_font_gen: u64,
-    /// 已成功加载过的主题捆绑字体路径（避免重复解码注册）
-    pub loaded_theme_fonts: HashSet<PathBuf>,
+    /// 上次同步的桌面壁纸文件签名
+    pub cached_wallpaper_sig: Option<(PathBuf, u64, u128)>,
     pub cached_titlebar_slots: Vec<MountedSlotItem>,
     pub cached_sidebar_slots: Vec<MountedSlotItem>,
     pub cached_track_slots: Vec<MountedSlotItem>,
@@ -673,14 +708,6 @@ pub struct App {
     pub ipc_rx: Option<tokio::sync::mpsc::UnboundedReceiver<Vec<String>>>,
     /// 设置页当前已展开的插件 ID 集合（默认全部折叠，只显示标题行）
     pub expanded_plugin_ids: HashSet<String>,
-    /// 独立主题选择页当前浏览的插件 ID（None 表示未打开画廊）
-    pub theme_gallery_plugin_id: Option<String>,
-    /// 主题选择页深浅筛选条件
-    pub theme_gallery_filter: ThemeGalleryFilter,
-    /// 主题选择页异步缩略图缓存（仅打开画廊时存在，离开立即清空）
-    pub theme_gallery_thumbs: HashMap<String, iced_image::Handle>,
-    /// 主题缩略图异步加载代际号（防切页乱序覆写）
-    pub theme_gallery_gen: u64,
     /// 插件卸载二次确认倒计时（plugin_id, 截止时间，4 秒内二次点击才执行卸载）
     pub uninstall_confirm: Option<(String, Instant)>,
     /// 官方预制插件检查更新 / 下载安装状态（key 为 plugin_id）
@@ -707,7 +734,7 @@ impl App {
         let init_h = init_window.height as f32;
         let init_size = Size::new(init_w, init_h);
 
-        let mut state = PlayerState::from_persisted(persisted);
+        let state = PlayerState::from_persisted(persisted);
         let audio = AudioEngine::new(state.eq.enabled, &state.eq.gains);
         let preview_audio = AudioEngine::new(state.eq.enabled, &state.eq.gains);
 
@@ -716,62 +743,17 @@ impl App {
         crate::ui::theme::set_active_font(state.font_family.as_deref());
         crate::ui::theme::set_active_font_scale(state.ui_font_scale);
         let plugin_packs = plugins::scan_plugins();
-        // 旧配置未指定 active_theme 时自动迁移到最后一个启用的旧式静态外观插件
-        if state.plugins.active_theme.is_none() {
-            let mut last_legacy: Option<String> = None;
-            for eid in &state.plugins.enabled_ids {
-                if let Some(pack) = plugin_packs.iter().find(|p| p.id == eid.as_str()) {
-                    if pack.has_themes() {
-                        last_legacy = Some(pack.id.clone());
-                    }
-                }
-            }
-            if let Some(pid) = last_legacy {
-                if let Some(pack) = plugin_packs.iter().find(|p| p.id == pid) {
-                    if let Some(first) = pack.resolved_themes.first() {
-                        state.plugins.active_theme = Some(ActiveThemeRef {
-                            plugin_id: pid,
-                            theme_id: first.id.clone(),
-                        });
-                    }
-                }
-            }
-        }
-        let active_static_theme = state.plugins.active_theme.as_ref().and_then(|aref| {
-            if !state
-                .plugins
-                .enabled_ids
-                .iter()
-                .any(|id| id == &aref.plugin_id)
-            {
-                return None;
-            }
-            let pack = plugin_packs.iter().find(|p| p.id == aref.plugin_id)?;
-            let vars = crate::services::plugins::resolve_plugin_config(
-                pack,
-                state.plugins.configs.get(&aref.plugin_id),
-            );
-            let patch = pack.resolve_theme_patch_with_vars(&aref.theme_id, system_dark, &vars)?;
-            Some(AppearanceLayer {
-                plugin_id: pack.id.clone(),
-                theme_id: aref.theme_id.clone(),
-                plugin_dir: pack.dir.clone(),
-                patch,
-                is_dynamic: false,
-            })
-        });
-        let active_bg_image = active_static_theme
-            .as_ref()
-            .and_then(|layer| layer.patch.resolved_bg_image(&layer.plugin_dir))
-            .map(|path| {
-                let handle = iced_image::Handle::from_path(&path);
-                (path, handle)
-            });
-        let palette = UiPalette::resolve_with_appearance(
+        let init_is_dark = match state.theme.as_str() {
+            "dark" => true,
+            "light" => false,
+            _ => system_dark,
+        };
+        let palette = UiPalette::resolve_with_profile(
             &state.theme,
             system_dark,
             &state.accent_color,
-            active_static_theme.as_ref().map(|l| &l.patch),
+            state.appearance.active_profile(init_is_dark),
+            None,
         );
         let cached_iced_theme = palette.to_iced_theme();
         let app_texts = texts(resolve_language(&state.language));
@@ -857,7 +839,6 @@ impl App {
             font_picker_open: false,
             font_search: String::new(),
             color_picker_open: false,
-            color_picker_target: None,
             color_picker_original_accent: None,
             color_picker_hsv: (258.0, 0.62, 0.96),
             color_picker_hex: "#8b5cf6".to_string(),
@@ -936,14 +917,23 @@ impl App {
             anim_started_at: Instant::now(),
             anim_elapsed_secs: 0.0,
             plugin_packs,
-            active_static_theme,
-            dynamic_appearance_override: None,
-            active_bg_image,
-            active_bg_textures: HashMap::new(),
+            appearance_window: None,
+            appearance_hwnd: None,
+            appearance_preview_base: None,
+            appearance_selected_slot: None,
+            appearance_picker_hsv: (258.0, 0.62, 0.96),
+            appearance_picker_hex: "#8b5cf6".to_string(),
+            appearance_picker_dragging_sv: false,
+            appearance_picker_dragging_hue: false,
+            appearance_advanced_open: false,
+            appearance_naming_mode: None,
+            appearance_name_input: String::new(),
+            appearance_name_error: None,
+            appearance_bg_debounce: None,
+            appearance_scroll_last: None,
+            active_bg_handle: None,
             bg_load_gen: 0,
-            pending_bg_task: None,
-            theme_font_gen: 0,
-            loaded_theme_fonts: HashSet::new(),
+            cached_wallpaper_sig: None,
             cached_titlebar_slots: Vec::new(),
             cached_sidebar_slots: Vec::new(),
             cached_track_slots: Vec::new(),
@@ -971,10 +961,6 @@ impl App {
             update_download_rx: None,
             ipc_rx: None,
             expanded_plugin_ids: HashSet::new(),
-            theme_gallery_plugin_id: None,
-            theme_gallery_filter: ThemeGalleryFilter::All,
-            theme_gallery_thumbs: HashMap::new(),
-            theme_gallery_gen: 0,
             uninstall_confirm: None,
             preset_plugin_statuses: HashMap::new(),
             preset_download_rxs: HashMap::new(),
@@ -992,8 +978,8 @@ impl App {
         app.refresh_mounted_slots();
         app.rebuild_list_cache();
         let mut init_tasks = vec![open_task.map(Message::MainWindowOpened)];
-        // 启动即同步当前主题的富背景（Mesh / 径向渐变 / 图片滤镜预处理）
-        init_tasks.push(app.sync_active_bg_image());
+        // 启动即异步同步当前外观方案背景（本地图片 / 桌面壁纸模糊）
+        init_tasks.push(app.sync_appearance_background());
         // 异步检查曲库磁盘存在性，避免启动首帧同步遍历数千个路径阻塞 UI
         if !app.state.tracks.is_empty() {
             let paths: Vec<String> = app.state.tracks.iter().map(|t| t.path.clone()).collect();
@@ -1335,32 +1321,9 @@ impl App {
             (0, "", "", 0.0, 5000)
         };
 
-        let follow_theme = self.active_appearance().is_some_and(|l| {
-            l.patch
-                .components
-                .desktop_lyrics
-                .follow_theme
-                .unwrap_or(false)
-        });
-        let cf = if follow_theme {
-            self.palette
-                .lyric_played_from
-                .unwrap_or(self.palette.brand_from)
-        } else {
-            self.palette.brand_from
-        };
-        let c = if follow_theme {
-            self.palette
-                .lyric_played_to
-                .unwrap_or(self.palette.brand_to)
-        } else {
-            self.palette.brand_to
-        };
-        let unplayed_rgb = if follow_theme {
-            self.palette.desktop_unplayed_rgb
-        } else {
-            None
-        };
+        let cf = self.palette.brand_from;
+        let c = self.palette.brand_to;
+        let unplayed_rgb = None;
         let is_playing_now = self.state.is_playing && !self.seeking;
         let font_family = crate::ui::theme::active_font_name();
         let font_size = self.state.desktop_lyrics_font_size;
@@ -1707,9 +1670,9 @@ impl App {
         }
     }
 
-    /// 当前生效的歌曲行高（由主题令牌动态提供，默认 34px）
+    /// 当前生效的歌曲行高（34px）
     fn song_row_height(&self) -> f32 {
-        self.palette.tokens.song_row_height
+        crate::ui::views::song_list::ROW_HEIGHT
     }
 
     /// 计算歌曲列表中指定行的居中滚动偏移（定位当前曲与插件导入定位共用）
@@ -1808,7 +1771,10 @@ impl App {
             self.recording_shortcut.is_some(),
             self.has_active_text_input(),
             self.font_picker_open,
-            self.color_picker_open,
+            self.color_picker_open
+                || (self.appearance_window.is_some()
+                    && (self.appearance_naming_mode.is_some()
+                        || self.appearance_selected_slot.is_some())),
             self.show_settings && self.settings_tab == SettingsTab::Plugins,
         )
     }
@@ -1883,6 +1849,7 @@ impl App {
             || (self.main_window.is_none() && self.state.is_playing)
             || self.mini_window.is_some()
             || self.window_state_save_deadline.is_some()
+            || self.appearance_bg_debounce.is_some()
             || self.uninstall_confirm.is_some()
             || self.clear_confirm_until.is_some()
             || self.state.deleted_playlist_undo.is_some()
@@ -1975,7 +1942,12 @@ impl App {
                 | Message::SettingsUiFontScaleChanged(_)
                 | Message::SettingsDesktopLyricsFontChanged(_)
                 | Message::AppearanceBgReady(..)
-                | Message::ThemeFontLoaded(..)
+                | Message::AppearanceBgBlurChanged(_)
+                | Message::AppearanceBgScrimChanged(_)
+                | Message::AppearancePanelOpacityChanged(_)
+                | Message::AppearanceColorSvChanged(..)
+                | Message::AppearanceColorHueChanged(..)
+                | Message::AppearanceScrolled
                 | Message::LyricsWheelScrolled(_)
                 | Message::TogglePlay
                 | Message::ToggleMainSidebar
@@ -1994,10 +1966,6 @@ impl App {
                 | Message::Noop
         );
         let task = self.handle_message(message);
-        let task = match self.pending_bg_task.take() {
-            Some(bg_task) => Task::batch([task, bg_task]),
-            None => task,
-        };
         win::set_window_ime_active(self.should_enable_ime());
         if !skip_cache_refresh {
             self.rebuild_list_cache();
@@ -2005,25 +1973,33 @@ impl App {
         task
     }
 
-    /// 将取色板当前颜色写入主题卡片的插件强调色变量（persist=false 时仅实时预览，不落盘）
-    fn apply_plugin_accent_color(&mut self, hex: &str, persist: bool) -> Task<Message> {
-        let Some((plugin_id, key)) = self.color_picker_target.clone() else {
-            return Task::none();
-        };
+    /// 常规页快捷主题色设置：若当前轨激活了自定义方案则同步写入其 `colors.accent`，否则改全局 `accent_color`
+    fn set_quick_accent(&mut self, hex: &str, persist: bool) {
         let norm = crate::utils::accent::normalize_accent(hex);
-        self.state
-            .plugins
-            .configs
-            .entry(plugin_id)
-            .or_default()
-            .insert(key, norm);
-        self.sync_appearance_layers();
-        self.refresh_visuals();
-        self.push_desktop_lyrics_snapshot();
-        if persist {
-            storage::save_state_async(self.state.to_persisted());
+        let is_dark = self.effective_is_dark();
+        if let Some(id) = self
+            .state
+            .appearance
+            .active_profile_id(is_dark)
+            .map(str::to_string)
+        {
+            if let Some(prof) = self.state.appearance.find_profile_mut(&id) {
+                if norm == "default" {
+                    prof.colors.accent = None;
+                } else {
+                    prof.colors.accent = Some(norm);
+                }
+            }
+        } else {
+            self.state.accent_color = norm;
         }
-        self.pending_bg_task.take().unwrap_or(Task::none())
+        if persist {
+            self.refresh_visuals();
+            storage::save_state_async(self.state.to_persisted());
+        } else {
+            self.palette = self.resolve_current_palette();
+            self.push_desktop_lyrics_snapshot();
+        }
     }
 
     fn handle_message(&mut self, message: Message) -> Task<Message> {
@@ -2067,10 +2043,13 @@ impl App {
                 }
                 if self.pending_restore_maximize {
                     if let Some(id) = self.main_window {
-                        return window::maximize(id, true);
+                        return Task::batch([
+                            window::maximize(id, true),
+                            self.sync_appearance_background(),
+                        ]);
                     }
                 }
-                Task::none()
+                self.sync_appearance_background()
             }
             Message::MiniWindowOpened(id) => {
                 self.mini_window = Some(id);
@@ -2233,8 +2212,19 @@ impl App {
                     self.mini_unfocus_deadline = None;
                     return window::close(id);
                 }
+                if Some(id) == self.appearance_window {
+                    self.appearance_window = None;
+                    self.appearance_hwnd = None;
+                    self.appearance_preview_base = None;
+                    self.appearance_selected_slot = None;
+                    self.appearance_picker_dragging_sv = false;
+                    self.appearance_picker_dragging_hue = false;
+                    self.clear_studio_naming();
+                    self.refresh_visuals();
+                    let bg_task = self.sync_appearance_background();
+                    return Task::batch([window::close(id), bg_task]);
+                }
                 if Some(id) == self.main_window {
-                    self.clear_theme_gallery();
                     if self.flush_persist().is_err() {
                         let title = "FlashMusic".to_string();
                         let msg = self.texts.save_failed.to_string();
@@ -2250,17 +2240,28 @@ impl App {
                             |_| Message::Noop,
                         );
                     }
+                    let mut close_tasks = Vec::new();
+                    if let Some(ap_id) = self.appearance_window.take() {
+                        self.appearance_hwnd = None;
+                        self.appearance_preview_base = None;
+                        self.appearance_selected_slot = None;
+                        self.clear_studio_naming();
+                        close_tasks.push(window::close(ap_id));
+                    }
                     if self.state.close_behavior != "exit" {
-                        // 最小化到托盘：关闭主窗但守护进程常驻，内存瞬间回落至 ~12MB
+                        // 最小化到托盘：关闭主窗与调色浮窗并释放背景图，内存瞬间回落至 ~12MB
                         self.close_btn_hovered = false;
                         self.pending_restore_maximize = false;
                         self.main_window = None;
                         self.main_hwnd = None;
+                        self.active_bg_handle = None;
+                        self.bg_load_gen = self.bg_load_gen.wrapping_add(1);
                         #[cfg(target_os = "windows")]
                         {
                             self.taskbar = None;
                         }
-                        return window::close(id);
+                        close_tasks.push(window::close(id));
+                        return Task::batch(close_tasks);
                     }
                     // 退出应用前停止应用内试听并释放独立音频输出
                     self.close_online_search();
@@ -2276,7 +2277,6 @@ impl App {
                 // 进入/退出设置页时保留当前联网搜索结果与状态，返回歌曲列表后继续显示；
                 // 只有插件本身被禁用/卸载/重载或搜索词变化时才清理。
                 self.show_settings = !self.show_settings;
-                self.clear_theme_gallery();
                 self.font_picker_open = false;
                 self.cancel_shortcut_recording();
                 if !self.show_settings {
@@ -3371,7 +3371,7 @@ impl App {
             }
             Message::LyricsWheelScrolled(dy) => {
                 let max_y = ((self.state.current_lyrics.len().saturating_sub(1)) as f32)
-                    * self.palette.tokens.lyric_line_height;
+                    * crate::ui::views::lyrics_panel::LYRIC_LINE_HEIGHT;
                 self.lyric_scroll_y = (self.lyric_scroll_y + dy).clamp(0.0, max_y);
                 self.lyric_anim_started = None;
                 self.lyric_manual_scroll_until = Some(Instant::now() + Duration::from_secs(3));
@@ -3379,7 +3379,6 @@ impl App {
             }
             Message::SettingsSelectTab(tab) => {
                 self.settings_tab = tab;
-                self.clear_theme_gallery();
                 self.font_picker_open = false;
                 if tab != SettingsTab::Shortcuts {
                     self.cancel_shortcut_recording();
@@ -3396,7 +3395,6 @@ impl App {
             }
             Message::SettingsBack => {
                 self.show_settings = false;
-                self.clear_theme_gallery();
                 self.font_picker_open = false;
                 self.eq_saving_preset = false;
                 self.eq_preset_error = None;
@@ -3410,22 +3408,22 @@ impl App {
                 self.state.theme = mode.to_string();
                 self.refresh_visuals();
                 storage::save_state_async(self.state.to_persisted());
-                Task::none()
+                self.sync_appearance_background()
             }
             Message::SettingsSelectFont(family) => {
                 let normalized = family.map(|s| s.trim().to_string()).filter(|s| {
                     !s.is_empty() && !s.eq_ignore_ascii_case(crate::ui::theme::DEFAULT_FONT_FAMILY)
                 });
-                self.state.font_family = normalized;
-                let task = self.sync_theme_font();
+                self.state.font_family = normalized.clone();
+                crate::ui::theme::set_active_font(normalized.as_deref());
                 self.push_desktop_lyrics_snapshot();
                 storage::save_state_async(self.state.to_persisted());
-                task
+                Task::none()
             }
             Message::SettingsUiFontScaleChanged(pct) => {
                 let normalized = crate::models::normalize_ui_font_scale(pct);
                 self.state.ui_font_scale = normalized;
-                self.apply_effective_font_scale();
+                crate::ui::theme::set_active_font_scale(normalized);
                 Task::none()
             }
             Message::SettingsUiFontScaleReleased => {
@@ -3434,7 +3432,7 @@ impl App {
             }
             Message::SettingsUiFontScaleReset => {
                 self.state.ui_font_scale = crate::models::DEFAULT_UI_FONT_SCALE;
-                self.apply_effective_font_scale();
+                crate::ui::theme::set_active_font_scale(self.state.ui_font_scale);
                 storage::save_state_async(self.state.to_persisted());
                 Task::none()
             }
@@ -3459,81 +3457,29 @@ impl App {
             }
             Message::SettingsSetAccent(hex) => {
                 self.color_picker_open = false;
-                self.color_picker_target = None;
                 self.color_picker_original_accent = None;
                 self.color_picker_dragging_sv = false;
                 self.color_picker_dragging_hue = false;
-                self.state.accent_color = crate::utils::accent::normalize_accent(&hex);
-                self.refresh_visuals();
-                storage::save_state_async(self.state.to_persisted());
+                self.set_quick_accent(&hex, true);
                 Task::none()
             }
             Message::SettingsPickCustomAccent => {
                 if self.color_picker_open {
                     return self.update(Message::SettingsColorPickerCancel);
                 }
-                self.color_picker_target = None;
                 self.color_picker_open = true;
-                self.color_picker_original_accent = Some(self.state.accent_color.clone());
+                self.color_picker_original_accent = Some(self.effective_accent_hex());
                 self.color_picker_dragging_sv = false;
                 self.color_picker_dragging_hue = false;
-                let init_hex = if self.state.accent_color == "default" {
+                let cur = self.effective_accent_hex();
+                let init_hex = if cur == "default" {
                     "#8b5cf6".to_string()
                 } else {
-                    self.effective_accent_hex()
+                    cur
                 };
                 self.color_picker_hsv = settings_view::hex_to_hsv(&init_hex);
                 self.color_picker_hex = init_hex;
                 Task::none()
-            }
-            Message::SettingsPickPluginAccent(plugin_id, key) => {
-                if self.color_picker_open {
-                    return self.update(Message::SettingsColorPickerCancel);
-                }
-                let original = self
-                    .state
-                    .plugins
-                    .configs
-                    .get(&plugin_id)
-                    .and_then(|m| m.get(&key))
-                    .cloned()
-                    .unwrap_or_default();
-                let default_hex = self
-                    .plugin_packs
-                    .iter()
-                    .find(|p| p.id == plugin_id)
-                    .and_then(|p| p.manifest.settings.iter().find(|f| f.key == key))
-                    .map(|f| f.default.clone())
-                    .unwrap_or_else(|| "#8b5cf6".to_string());
-                let init_hex = if original.trim().is_empty() {
-                    default_hex
-                } else {
-                    original.clone()
-                };
-                self.color_picker_target = Some((plugin_id, key));
-                self.color_picker_open = true;
-                self.color_picker_original_accent = Some(original);
-                self.color_picker_dragging_sv = false;
-                self.color_picker_dragging_hue = false;
-                self.color_picker_hsv = settings_view::hex_to_hsv(&init_hex);
-                self.color_picker_hex = init_hex;
-                Task::none()
-            }
-            Message::SettingsResetPluginAccent(plugin_id, key) => {
-                let mut changed = false;
-                if let Some(cfg) = self.state.plugins.configs.get_mut(&plugin_id) {
-                    changed = cfg.remove(&key).is_some();
-                    if cfg.is_empty() {
-                        self.state.plugins.configs.remove(&plugin_id);
-                    }
-                }
-                if changed {
-                    self.sync_appearance_layers();
-                    self.refresh_visuals();
-                    self.push_desktop_lyrics_snapshot();
-                    storage::save_state_async(self.state.to_persisted());
-                }
-                self.pending_bg_task.take().unwrap_or(Task::none())
             }
             Message::SettingsColorSvChanged(s, v, dragging) => {
                 self.color_picker_dragging_sv = dragging;
@@ -3546,12 +3492,7 @@ impl App {
                 );
                 self.color_picker_hex = hex.clone();
                 // 仅实时预览，不落盘；需点击勾选确认后才正式保存
-                if self.color_picker_target.is_some() {
-                    return self.apply_plugin_accent_color(&hex, false);
-                }
-                self.state.accent_color = hex;
-                self.palette = self.resolve_current_palette();
-                self.push_desktop_lyrics_snapshot();
+                self.set_quick_accent(&hex, false);
                 Task::none()
             }
             Message::SettingsColorHueChanged(h, dragging) => {
@@ -3565,12 +3506,7 @@ impl App {
                 );
                 self.color_picker_hex = hex.clone();
                 // 仅实时预览，不落盘；需点击勾选确认后才正式保存
-                if self.color_picker_target.is_some() {
-                    return self.apply_plugin_accent_color(&hex, false);
-                }
-                self.state.accent_color = hex;
-                self.palette = self.resolve_current_palette();
-                self.push_desktop_lyrics_snapshot();
+                self.set_quick_accent(&hex, false);
                 Task::none()
             }
             Message::SettingsColorHexInput(raw) => {
@@ -3585,12 +3521,7 @@ impl App {
                 if candidate.len() == 7 && candidate[1..].chars().all(|c| c.is_ascii_hexdigit()) {
                     let norm = crate::utils::accent::normalize_accent(&candidate);
                     self.color_picker_hsv = settings_view::hex_to_hsv(&norm);
-                    if self.color_picker_target.is_some() {
-                        return self.apply_plugin_accent_color(&norm, false);
-                    }
-                    self.state.accent_color = norm;
-                    self.palette = self.resolve_current_palette();
-                    self.push_desktop_lyrics_snapshot();
+                    self.set_quick_accent(&norm, false);
                 }
                 Task::none()
             }
@@ -3600,51 +3531,20 @@ impl App {
                     self.color_picker_hsv.1,
                     self.color_picker_hsv.2,
                 );
-                let plugin_task = if self.color_picker_target.is_some() {
-                    Some(self.apply_plugin_accent_color(&hex, true))
-                } else {
-                    None
-                };
                 self.color_picker_open = false;
-                self.color_picker_target = None;
                 self.color_picker_original_accent = None;
                 self.color_picker_dragging_sv = false;
                 self.color_picker_dragging_hue = false;
-                if let Some(task) = plugin_task {
-                    return task;
-                }
-                self.state.accent_color = crate::utils::accent::normalize_accent(&hex);
-                self.refresh_visuals();
-                storage::save_state_async(self.state.to_persisted());
+                self.set_quick_accent(&hex, true);
                 Task::none()
             }
             Message::SettingsColorPickerCancel => {
                 let orig = self.color_picker_original_accent.take();
-                let target = self.color_picker_target.take();
                 self.color_picker_open = false;
                 self.color_picker_dragging_sv = false;
                 self.color_picker_dragging_hue = false;
-                if let Some((plugin_id, key)) = target {
-                    if let Some(orig_hex) = orig.filter(|s| !s.trim().is_empty()) {
-                        self.state
-                            .plugins
-                            .configs
-                            .entry(plugin_id)
-                            .or_default()
-                            .insert(key, orig_hex);
-                    } else if let Some(cfg) = self.state.plugins.configs.get_mut(&plugin_id) {
-                        cfg.remove(&key);
-                        if cfg.is_empty() {
-                            self.state.plugins.configs.remove(&plugin_id);
-                        }
-                    }
-                    self.sync_appearance_layers();
-                    self.refresh_visuals();
-                    self.push_desktop_lyrics_snapshot();
-                    return self.pending_bg_task.take().unwrap_or(Task::none());
-                }
                 if let Some(orig_hex) = orig {
-                    self.state.accent_color = orig_hex;
+                    self.set_quick_accent(&orig_hex, false);
                 }
                 self.refresh_visuals();
                 Task::none()
@@ -4063,33 +3963,10 @@ impl App {
                         self.plugin_modal = None;
                     }
                     self.dispatch_plugin_hook(&plugin_id, PluginHook::OnDisable);
-                    if self
-                        .state
-                        .plugins
-                        .active_theme
-                        .as_ref()
-                        .is_some_and(|a| a.plugin_id == plugin_id)
-                    {
-                        self.state.plugins.active_theme = None;
-                    }
-                    if self.theme_gallery_plugin_id.as_deref() == Some(plugin_id.as_str()) {
-                        self.clear_theme_gallery();
-                    }
                 } else {
                     self.state.plugins.enabled_ids.push(plugin_id.clone());
-                    if self.state.plugins.active_theme.is_none() {
-                        if let Some(pack) = self.plugin_packs.iter().find(|p| p.id == plugin_id) {
-                            if let Some(first) = pack.resolved_themes.first() {
-                                self.state.plugins.active_theme = Some(ActiveThemeRef {
-                                    plugin_id: plugin_id.clone(),
-                                    theme_id: first.id.clone(),
-                                });
-                            }
-                        }
-                    }
                     self.dispatch_plugin_hook(&plugin_id, PluginHook::OnEnable);
                 }
-                self.sync_appearance_layers();
                 self.refresh_visuals();
                 self.push_desktop_lyrics_snapshot();
                 storage::save_state_async(self.state.to_persisted());
@@ -4099,23 +3976,11 @@ impl App {
                 self.state
                     .plugins
                     .configs
-                    .entry(plugin_id.clone())
+                    .entry(plugin_id)
                     .or_default()
                     .insert(key, value);
-                let active_matches = self
-                    .state
-                    .plugins
-                    .active_theme
-                    .as_ref()
-                    .is_some_and(|a| a.plugin_id == plugin_id);
-                if active_matches {
-                    // `${var.*}` 插值实时预览：立即重算色板、富背景与主题字体
-                    self.sync_appearance_layers();
-                    self.refresh_visuals();
-                    self.push_desktop_lyrics_snapshot();
-                }
                 storage::save_state_async(self.state.to_persisted());
-                self.pending_bg_task.take().unwrap_or(Task::none())
+                Task::none()
             }
             Message::SettingsPickPluginDir(plugin_id, key) => Task::perform(
                 async move {
@@ -4177,9 +4042,7 @@ impl App {
                 }
                 // 重载插件可能改变在线搜索提供者：关闭在线面板并停其试听
                 self.close_online_search();
-                self.clear_theme_gallery();
                 self.plugin_packs = plugins::scan_plugins();
-                self.sync_appearance_layers();
                 self.refresh_visuals();
                 self.push_desktop_lyrics_snapshot();
                 let lang = resolve_language(&self.state.language).code();
@@ -4255,18 +4118,8 @@ impl App {
                         self.expanded_plugin_ids.remove(&plugin_id);
                         self.preset_plugin_statuses.remove(&plugin_id);
                         self.preset_download_rxs.remove(&plugin_id);
-                        self.clear_theme_gallery();
-                        if self
-                            .state
-                            .plugins
-                            .active_theme
-                            .as_ref()
-                            .is_some_and(|a| a.plugin_id == plugin_id)
-                        {
-                            self.state.plugins.active_theme = None;
-                        }
+                        self.preset_download_rxs.remove(&plugin_id);
                         self.plugin_packs = plugins::scan_plugins();
-                        self.sync_appearance_layers();
                         self.refresh_visuals();
                         self.push_desktop_lyrics_snapshot();
                         storage::save_state_async(self.state.to_persisted());
@@ -4278,97 +4131,481 @@ impl App {
                 }
                 Task::none()
             }
-            Message::SettingsOpenThemeGallery(plugin_id) => {
-                self.theme_gallery_gen = self.theme_gallery_gen.wrapping_add(1);
-                let gen = self.theme_gallery_gen;
-                self.theme_gallery_plugin_id = Some(plugin_id.clone());
-                self.theme_gallery_filter = ThemeGalleryFilter::All;
-                self.theme_gallery_thumbs.clear();
-                if let Some(pack) = self.plugin_packs.iter().find(|p| p.id == plugin_id) {
-                    if pack.has_themes() {
-                        return plugin_runtime::load_theme_gallery_thumbs(
-                            pack.clone(),
-                            self.system_dark,
-                            gen,
-                        );
+            Message::OpenAppearanceStudio => {
+                if let Some(id) = self.appearance_window {
+                    if let Some(hwnd) = self.appearance_hwnd {
+                        win::force_window_foreground(hwnd);
                     }
+                    return window::gain_focus(id);
                 }
-                Task::none()
-            }
-            Message::SettingsCloseThemeGallery => {
-                self.clear_theme_gallery();
-                Task::none()
-            }
-            Message::SettingsThemeGalleryFilterChanged(filter) => {
-                self.theme_gallery_filter = filter;
-                Task::none()
-            }
-            Message::ThemeGalleryThumbsLoaded(gen, thumbs) => {
-                // 过期代际或已离开画廊时直接丢弃，立即释放缩略图内存
-                if gen == self.theme_gallery_gen && self.theme_gallery_plugin_id.is_some() {
-                    self.theme_gallery_thumbs = thumbs;
-                }
-                Task::none()
-            }
-            Message::AppearanceBgReady(gen, key, handle) => {
-                // 过期代际直接丢弃；空 handle 表示解码失败，不占用缓存
-                if gen == self.bg_load_gen {
-                    if let Some(h) = handle {
-                        self.active_bg_textures.insert(key, h);
-                    }
-                }
-                Task::none()
-            }
-            Message::ThemeFontLoaded(gen, path, family) => {
-                if gen == self.theme_font_gen {
-                    self.loaded_theme_fonts.insert(path);
-                    crate::ui::theme::set_active_font(Some(&family));
-                    self.push_desktop_lyrics_snapshot();
-                }
-                Task::none()
-            }
-            Message::SettingsSelectPluginTheme(plugin_id, theme_id) => {
-                let Some(pack) = self
-                    .plugin_packs
-                    .iter()
-                    .find(|p| p.id == plugin_id)
-                    .cloned()
-                else {
-                    return Task::none();
-                };
-                if !pack.has_themes() || pack.find_theme(&theme_id).is_none() {
-                    return Task::none();
-                }
-                if !self
-                    .state
-                    .plugins
-                    .enabled_ids
-                    .iter()
-                    .any(|id| id == &plugin_id)
-                {
-                    self.state.plugins.enabled_ids.push(plugin_id.clone());
-                    self.dispatch_plugin_hook(&plugin_id, PluginHook::OnEnable);
-                }
-                self.dynamic_appearance_override = None;
-                self.state.plugins.active_theme = Some(ActiveThemeRef {
-                    plugin_id,
-                    theme_id,
+                let base = AppearanceBase::from_is_dark(self.effective_is_dark());
+                self.appearance_preview_base = Some(base);
+                self.appearance_selected_slot = None;
+                self.clear_studio_naming();
+                let (id, open_task) = window::open(window::Settings {
+                    size: Size::new(400.0, 640.0),
+                    min_size: Some(Size::new(360.0, 480.0)),
+                    position: window::Position::Centered,
+                    resizable: true,
+                    decorations: false,
+                    exit_on_close_request: false,
+                    ..Default::default()
                 });
-                self.sync_appearance_layers();
+                self.appearance_window = Some(id);
+                open_task.map(Message::AppearanceWindowOpened)
+            }
+            Message::AppearanceWindowOpened(id) => {
+                self.appearance_window = Some(id);
+                window::run_with_handle(id, |handle| {
+                    use raw_window_handle::RawWindowHandle;
+                    if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                        let hwnd = win32.hwnd.get();
+                        win::apply_window_icon(hwnd);
+                        win::apply_win11_rounded_corners(hwnd);
+                        win::enable_mini_window_ime(hwnd);
+                        win::force_window_foreground(hwnd);
+                        Some(hwnd)
+                    } else {
+                        None
+                    }
+                })
+                .map(Message::AppearanceWindowHwndReady)
+            }
+            Message::AppearanceWindowHwndReady(hwnd) => {
+                self.appearance_hwnd = hwnd;
+                Task::none()
+            }
+            Message::AppearanceDragWindow => {
+                if let Some(id) = self.appearance_window {
+                    return window::drag(id);
+                }
+                Task::none()
+            }
+            Message::CloseAppearanceStudio => {
+                if let Some(id) = self.appearance_window.take() {
+                    self.appearance_hwnd = None;
+                    self.appearance_preview_base = None;
+                    self.appearance_selected_slot = None;
+                    self.appearance_picker_dragging_sv = false;
+                    self.appearance_picker_dragging_hue = false;
+                    self.clear_studio_naming();
+                    self.refresh_visuals();
+                    let bg_task = self.sync_appearance_background();
+                    return Task::batch([window::close(id), bg_task]);
+                }
+                Task::none()
+            }
+            Message::AppearanceSelectProfile(profile_id) => {
+                let base = self.studio_base();
+                self.state
+                    .appearance
+                    .set_active_profile_id(base, profile_id);
+                self.clear_studio_naming();
                 self.refresh_visuals();
-                self.push_desktop_lyrics_snapshot();
+                if let Some(slot) = self.appearance_selected_slot {
+                    self.sync_studio_picker_to_slot(slot);
+                }
+                storage::save_state_async(self.state.to_persisted());
+                self.sync_appearance_background()
+            }
+            Message::AppearanceSwitchPreviewBase(base) => {
+                self.appearance_preview_base = Some(base);
+                self.clear_studio_naming();
+                self.refresh_visuals();
+                if let Some(slot) = self.appearance_selected_slot {
+                    self.sync_studio_picker_to_slot(slot);
+                }
+                self.sync_appearance_background()
+            }
+            Message::AppearanceStartCreate => {
+                self.appearance_naming_mode = Some(AppearanceNamingMode::Creating);
+                self.appearance_name_input =
+                    self.state
+                        .appearance
+                        .unique_profile_name(if self.studio_base().is_dark() {
+                            self.texts.appearance_default_dark
+                        } else {
+                            self.texts.appearance_default_light
+                        });
+                self.appearance_name_error = None;
+                text_input::focus(studio_profile_name_input_id())
+            }
+            Message::AppearanceStartSaveAs => {
+                let base = self.studio_base();
+                let seed = self
+                    .state
+                    .appearance
+                    .active_profile(base.is_dark())
+                    .map(|p| format!("{} {}", p.name, self.texts.appearance_copy_suffix))
+                    .unwrap_or_else(|| {
+                        self.state
+                            .appearance
+                            .unique_profile_name(if base.is_dark() {
+                                self.texts.appearance_default_dark
+                            } else {
+                                self.texts.appearance_default_light
+                            })
+                    });
+                self.appearance_naming_mode = Some(AppearanceNamingMode::SavingAs);
+                self.appearance_name_input = seed;
+                self.appearance_name_error = None;
+                text_input::focus(studio_profile_name_input_id())
+            }
+            Message::AppearanceStartRename => {
+                let base = self.studio_base();
+                if let Some(prof) = self.state.appearance.active_profile(base.is_dark()) {
+                    let id = prof.id.clone();
+                    let name = prof.name.clone();
+                    self.appearance_naming_mode = Some(AppearanceNamingMode::Renaming(id));
+                    self.appearance_name_input = name;
+                    self.appearance_name_error = None;
+                    return text_input::focus(studio_profile_name_input_id());
+                }
+                Task::none()
+            }
+            Message::AppearanceNameInput(v) => {
+                self.appearance_name_input = v;
+                self.appearance_name_error = None;
+                Task::none()
+            }
+            Message::AppearanceNameConfirm => self.confirm_studio_naming(),
+            Message::AppearanceNameCancel => {
+                self.clear_studio_naming();
+                Task::none()
+            }
+            Message::AppearanceDeleteProfile => {
+                let base = self.studio_base();
+                if let Some(id) = self
+                    .state
+                    .appearance
+                    .active_profile_id(base.is_dark())
+                    .map(str::to_string)
+                {
+                    self.state.appearance.profiles.retain(|p| p.id != id);
+                    self.state.appearance.set_active_profile_id(base, None);
+                    self.clear_studio_naming();
+                    self.refresh_visuals();
+                    if let Some(slot) = self.appearance_selected_slot {
+                        self.sync_studio_picker_to_slot(slot);
+                    }
+                    storage::save_state_async(self.state.to_persisted());
+                    return self.sync_appearance_background();
+                }
+                Task::none()
+            }
+            Message::AppearanceResetCurrentProfile => {
+                let base = self.studio_base();
+                if let Some(id) = self
+                    .state
+                    .appearance
+                    .active_profile_id(base.is_dark())
+                    .map(str::to_string)
+                {
+                    if let Some(prof) = self.state.appearance.find_profile_mut(&id) {
+                        prof.background = crate::models::AppearanceBackgroundConfig::default();
+                        prof.colors.clear_all();
+                    }
+                    self.refresh_visuals();
+                    if let Some(slot) = self.appearance_selected_slot {
+                        self.sync_studio_picker_to_slot(slot);
+                    }
+                    storage::save_state_async(self.state.to_persisted());
+                    return self.sync_appearance_background();
+                }
+                Task::none()
+            }
+            Message::AppearanceSetBgMode(mode) => {
+                let id = match self.ensure_editable_profile_for_studio() {
+                    Ok(id) => id,
+                    Err(err) => {
+                        self.show_toast(err.to_string(), "error");
+                        return Task::none();
+                    }
+                };
+                if let Some(prof) = self.state.appearance.find_profile_mut(&id) {
+                    prof.background.mode = mode;
+                }
+                self.refresh_visuals();
+                storage::save_state_async(self.state.to_persisted());
+                self.sync_appearance_background()
+            }
+            Message::AppearancePickBgImage => Task::perform(
+                async move {
+                    rfd::AsyncFileDialog::new()
+                        .add_filter("Image", &["png", "jpg", "jpeg", "webp", "bmp"])
+                        .pick_file()
+                        .await
+                        .map(|h| h.path().to_string_lossy().to_string())
+                },
+                Message::AppearanceBgImagePicked,
+            ),
+            Message::AppearanceBgImagePicked(Some(path)) => {
+                let id = match self.ensure_editable_profile_for_studio() {
+                    Ok(id) => id,
+                    Err(err) => {
+                        self.show_toast(err.to_string(), "error");
+                        return Task::none();
+                    }
+                };
+                if let Some(prof) = self.state.appearance.find_profile_mut(&id) {
+                    prof.background.mode = BackgroundMode::Image;
+                    prof.background.image_path = Some(path);
+                }
+                self.refresh_visuals();
+                storage::save_state_async(self.state.to_persisted());
+                self.sync_appearance_background()
+            }
+            Message::AppearanceBgImagePicked(None) => Task::none(),
+            Message::AppearanceRefreshWallpaper => {
+                self.active_bg_handle = None;
+                self.cached_wallpaper_sig = None;
+                self.sync_appearance_background()
+            }
+            Message::AppearanceBgBlurChanged(blur) => {
+                let id = match self.ensure_editable_profile_for_studio() {
+                    Ok(id) => id,
+                    Err(err) => {
+                        self.show_toast(err.to_string(), "error");
+                        return Task::none();
+                    }
+                };
+                if let Some(prof) = self.state.appearance.find_profile_mut(&id) {
+                    prof.background.blur = blur.clamp(0.0, 40.0);
+                }
+                self.appearance_bg_debounce = Some(Instant::now() + Duration::from_millis(120));
+                Task::none()
+            }
+            Message::AppearanceBgBlurReleased => {
+                self.appearance_bg_debounce = None;
+                storage::save_state_async(self.state.to_persisted());
+                self.sync_appearance_background()
+            }
+            Message::AppearanceBgScrimChanged(scrim) => {
+                let id = match self.ensure_editable_profile_for_studio() {
+                    Ok(id) => id,
+                    Err(err) => {
+                        self.show_toast(err.to_string(), "error");
+                        return Task::none();
+                    }
+                };
+                if let Some(prof) = self.state.appearance.find_profile_mut(&id) {
+                    prof.background.scrim = scrim.clamp(0.0, 0.85);
+                }
+                self.appearance_bg_debounce = Some(Instant::now() + Duration::from_millis(120));
+                Task::none()
+            }
+            Message::AppearanceBgScrimReleased => {
+                self.appearance_bg_debounce = None;
+                storage::save_state_async(self.state.to_persisted());
+                self.sync_appearance_background()
+            }
+            Message::AppearancePanelOpacityChanged(op) => {
+                let id = match self.ensure_editable_profile_for_studio() {
+                    Ok(id) => id,
+                    Err(err) => {
+                        self.show_toast(err.to_string(), "error");
+                        return Task::none();
+                    }
+                };
+                if let Some(prof) = self.state.appearance.find_profile_mut(&id) {
+                    prof.background.panel_opacity = op.clamp(0.25, 1.0);
+                }
+                self.palette = self.resolve_current_palette();
+                self.cached_iced_theme = self.palette.to_iced_theme();
+                Task::none()
+            }
+            Message::AppearancePanelOpacityReleased => {
                 storage::save_state_async(self.state.to_persisted());
                 Task::none()
             }
-            Message::SettingsResetPluginTheme => {
-                let had_static = self.state.plugins.active_theme.take().is_some();
-                let had_dynamic = self.dynamic_appearance_override.take().is_some();
-                if had_static || had_dynamic {
-                    self.sync_appearance_layers();
+            Message::AppearanceBgReady(gen, key, source_path, handle) => {
+                if gen == self.bg_load_gen {
+                    self.active_bg_handle = handle.map(|h| appearance::LoadedBackground {
+                        key,
+                        handle: h,
+                        source_path,
+                    });
+                }
+                Task::none()
+            }
+            Message::AppearanceSelectColorSlot(slot) => {
+                if self.appearance_selected_slot == Some(slot) {
+                    self.appearance_selected_slot = None;
+                } else {
+                    self.appearance_selected_slot = Some(slot);
+                    self.sync_studio_picker_to_slot(slot);
+                }
+                Task::none()
+            }
+            Message::AppearanceResetColorSlot(slot) => {
+                let base = self.studio_base();
+                if let Some(id) = self
+                    .state
+                    .appearance
+                    .active_profile_id(base.is_dark())
+                    .map(str::to_string)
+                {
+                    if let Some(prof) = self.state.appearance.find_profile_mut(&id) {
+                        prof.colors.set(slot, None);
+                    }
                     self.refresh_visuals();
-                    self.push_desktop_lyrics_snapshot();
+                    if self.appearance_selected_slot == Some(slot) {
+                        self.sync_studio_picker_to_slot(slot);
+                    }
                     storage::save_state_async(self.state.to_persisted());
                 }
+                Task::none()
+            }
+            Message::AppearanceToggleAdvanced => {
+                self.appearance_advanced_open = !self.appearance_advanced_open;
+                Task::none()
+            }
+            Message::AppearanceColorSvChanged(s, v, dragging) => {
+                self.appearance_picker_dragging_sv = dragging;
+                let (h, _, _) = self.appearance_picker_hsv;
+                self.appearance_picker_hsv = (h, s.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
+                let hex = settings_view::hsv_to_hex(
+                    self.appearance_picker_hsv.0,
+                    self.appearance_picker_hsv.1,
+                    self.appearance_picker_hsv.2,
+                );
+                self.appearance_picker_hex = hex.clone();
+                self.apply_studio_slot_color(hex, !dragging);
+                Task::none()
+            }
+            Message::AppearanceColorHueChanged(h, dragging) => {
+                self.appearance_picker_dragging_hue = dragging;
+                let (_, s, v) = self.appearance_picker_hsv;
+                self.appearance_picker_hsv = (h.rem_euclid(360.0), s, v);
+                let hex = settings_view::hsv_to_hex(
+                    self.appearance_picker_hsv.0,
+                    self.appearance_picker_hsv.1,
+                    self.appearance_picker_hsv.2,
+                );
+                self.appearance_picker_hex = hex.clone();
+                self.apply_studio_slot_color(hex, !dragging);
+                Task::none()
+            }
+            Message::AppearanceColorHexInput(raw) => {
+                let cleaned: String = raw.chars().take(9).collect();
+                self.appearance_picker_hex = cleaned.clone();
+                let trimmed = cleaned.trim();
+                let candidate = if trimmed.starts_with('#') {
+                    trimmed.to_string()
+                } else {
+                    format!("#{trimmed}")
+                };
+                if let Some(norm) = crate::utils::accent::normalize_hex_rgba(&candidate) {
+                    self.appearance_picker_hsv = settings_view::hex_to_hsv(&norm[..7]);
+                    self.apply_studio_slot_color(norm, true);
+                }
+                Task::none()
+            }
+            Message::AppearanceColorPresetAccent(hex) => {
+                self.appearance_picker_hsv = settings_view::hex_to_hsv(&hex);
+                self.appearance_picker_hex = hex.clone();
+                self.apply_studio_slot_color(hex, true);
+                Task::none()
+            }
+            Message::AppearanceExportJson => {
+                let base = self.studio_base();
+                let prof = self
+                    .state
+                    .appearance
+                    .active_profile(base.is_dark())
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        let name = if base.is_dark() {
+                            self.texts.appearance_default_dark
+                        } else {
+                            self.texts.appearance_default_light
+                        };
+                        let mut p = crate::models::AppearanceProfile::new_default(
+                            crate::models::create_profile_id(),
+                            name.to_string(),
+                            base,
+                        );
+                        if self.state.accent_color != "default" {
+                            p.colors.accent = Some(self.state.accent_color.clone());
+                        }
+                        p
+                    });
+                let file_name = format!(
+                    "{}.json",
+                    prof.name
+                        .replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_")
+                );
+                let payload = AppearanceExportFile::from_profile(prof);
+                let json = serde_json::to_string_pretty(&payload).unwrap_or_default();
+                Task::perform(
+                    async move {
+                        let handle = rfd::AsyncFileDialog::new()
+                            .set_file_name(&file_name)
+                            .add_filter("Appearance JSON", &["json"])
+                            .save_file()
+                            .await?;
+                        Some(std::fs::write(handle.path(), json).map_err(|e| e.to_string()))
+                    },
+                    Message::AppearanceExportDone,
+                )
+            }
+            Message::AppearanceExportDone(Some(Ok(()))) => {
+                self.show_toast(self.texts.appearance_export_ok.to_string(), "success");
+                Task::none()
+            }
+            Message::AppearanceExportDone(Some(Err(err))) => {
+                self.show_toast(
+                    format!("{}: {err}", self.texts.appearance_export_failed),
+                    "error",
+                );
+                Task::none()
+            }
+            Message::AppearanceExportDone(None) => Task::none(),
+            Message::AppearanceImportJson => Task::perform(
+                async move {
+                    let handle = rfd::AsyncFileDialog::new()
+                        .add_filter("Appearance JSON", &["json"])
+                        .pick_file()
+                        .await?;
+                    Some(std::fs::read_to_string(handle.path()).map_err(|e| e.to_string()))
+                },
+                Message::AppearanceImportLoaded,
+            ),
+            Message::AppearanceImportLoaded(Some(Ok(raw))) => {
+                if self.state.appearance.profiles.len() >= crate::models::MAX_APPEARANCE_PROFILES {
+                    self.show_toast(self.texts.appearance_profile_limit.to_string(), "error");
+                    return Task::none();
+                }
+                let Ok(mut file) = serde_json::from_str::<AppearanceExportFile>(&raw) else {
+                    self.show_toast(self.texts.appearance_import_failed.to_string(), "error");
+                    return Task::none();
+                };
+                if file.validate().is_err() {
+                    self.show_toast(self.texts.appearance_import_failed.to_string(), "error");
+                    return Task::none();
+                }
+                let mut prof = file.profile;
+                prof.id = crate::models::create_profile_id();
+                if self.state.appearance.is_name_taken(&prof.name, None) {
+                    prof.name = self.state.appearance.unique_profile_name(&prof.name);
+                }
+                let base = prof.base;
+                let id = prof.id.clone();
+                self.state.appearance.profiles.push(prof);
+                self.state.appearance.set_active_profile_id(base, Some(id));
+                self.appearance_preview_base = Some(base);
+                self.refresh_visuals();
+                storage::save_state_async(self.state.to_persisted());
+                self.show_toast(self.texts.appearance_import_ok.to_string(), "success");
+                self.sync_appearance_background()
+            }
+            Message::AppearanceImportLoaded(Some(Err(_))) => {
+                self.show_toast(self.texts.appearance_import_failed.to_string(), "error");
+                Task::none()
+            }
+            Message::AppearanceImportLoaded(None) => Task::none(),
+            Message::AppearanceScrolled => {
+                self.appearance_scroll_last = Some(Instant::now());
                 Task::none()
             }
             Message::SettingsInstallPresetPlugin(plugin_id) => {
@@ -4505,7 +4742,6 @@ impl App {
                             storage::save_state_async(self.state.to_persisted());
                             self.dispatch_plugin_hook(&info.plugin_id, PluginHook::OnEnable);
                         }
-                        self.sync_appearance_layers();
                         self.refresh_visuals();
                         self.push_desktop_lyrics_snapshot();
                         let lang = resolve_language(&self.state.language).code();
@@ -4536,9 +4772,7 @@ impl App {
                 self.close_online_search();
                 self.cancel_active_plugin_request();
                 self.stop_preview_audio();
-                self.clear_theme_gallery();
                 self.plugin_packs = plugins::scan_plugins();
-                self.sync_appearance_layers();
                 self.refresh_visuals();
                 self.push_desktop_lyrics_snapshot();
                 Task::none()
@@ -4659,9 +4893,7 @@ impl App {
                     if self.search_action_in_flight.is_some() {
                         self.cancel_active_plugin_request();
                     }
-                    self.clear_theme_gallery();
                     self.plugin_packs = plugins::scan_plugins();
-                    self.sync_appearance_layers();
                     self.refresh_visuals();
                     self.push_desktop_lyrics_snapshot();
                     self.show_settings = true;
@@ -4838,6 +5070,12 @@ impl App {
                         return text_input::move_cursor_to(plugin_modal_input_id(key), pos);
                     }
                     return Task::none();
+                } else if self.appearance_window.is_some() && self.appearance_naming_mode.is_some()
+                {
+                    let pos =
+                        splice_ime_at_focused_cursor(&mut self.appearance_name_input, &committed);
+                    self.appearance_name_error = None;
+                    return text_input::move_cursor_to(studio_profile_name_input_id(), pos);
                 } else if self.font_picker_open {
                     let pos = splice_ime_at_focused_cursor(&mut self.font_search, &committed);
                     return text_input::move_cursor_to(font_search_input_id(), pos);
@@ -5078,7 +5316,7 @@ impl App {
                         if !manual_active && idx >= 0 {
                             self.lyric_scroll_from = self.lyric_scroll_y;
                             self.lyric_scroll_target =
-                                idx as f32 * self.palette.tokens.lyric_line_height;
+                                idx as f32 * crate::ui::views::lyrics_panel::LYRIC_LINE_HEIGHT;
                             self.lyric_anim_started = Some(now);
                         }
                     }
@@ -5153,6 +5391,12 @@ impl App {
                     }
                 }
                 let mut tasks = Vec::new();
+                if let Some(deadline) = self.appearance_bg_debounce {
+                    if now >= deadline {
+                        self.appearance_bg_debounce = None;
+                        tasks.push(self.sync_appearance_background());
+                    }
+                }
                 // 应用内试听自然结束（或输出错误导致结束）后仅释放试听引擎，
                 // 绝不触发主播放器自动下一首、不修改主进度、不写入 state.json
                 if self.preview_plugin_id.is_some() && self.preview_audio.is_finished_or_failed() {
@@ -5688,7 +5932,7 @@ impl App {
                         self.plugin_toast = None;
                     }
                 }
-                // 系统主题/任务栏变更检测（由 WM_SETTINGCHANGE 置位并唤醒，无空闲注册表轮询）
+                // 系统主题/任务栏/壁纸变更检测（由 WM_SETTINGCHANGE 置位并唤醒，无空闲轮询）
                 if win::take_system_theme_changed() {
                     let dark = win::system_uses_dark_theme();
                     let tb_dark = win::system_taskbar_is_dark();
@@ -5697,6 +5941,7 @@ impl App {
                         self.taskbar_is_dark = tb_dark;
                         self.refresh_visuals();
                     }
+                    tasks.push(self.sync_appearance_background());
                 }
                 // 6 秒删除歌单撤销条自动到期清理，并回收不再被引用的歌单独立曲目
                 if let Some(ref undo) = self.state.deleted_playlist_undo {

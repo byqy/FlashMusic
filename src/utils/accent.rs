@@ -59,6 +59,37 @@ pub fn to_hex(c: Rgb) -> String {
     format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b)
 }
 
+/// 解析 `#rrggbb` 或 `#rrggbbaa` 为 `(r, g, b, alpha_0_1)`
+pub fn parse_hex_rgba(value: &str) -> Option<(u8, u8, u8, f32)> {
+    let s = value.trim().strip_prefix('#')?;
+    match s.len() {
+        6 => {
+            let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+            Some((r, g, b, 1.0))
+        }
+        8 => {
+            let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+            let a = u8::from_str_radix(&s[6..8], 16).ok()? as f32 / 255.0;
+            Some((r, g, b, a))
+        }
+        _ => None,
+    }
+}
+
+/// 校验并归一化 `#rrggbb` 或 `#rrggbbaa` 为小写十六进制字符串
+pub fn normalize_hex_rgba(value: &str) -> Option<String> {
+    let s = value.trim().strip_prefix('#')?;
+    if (s.len() == 6 || s.len() == 8) && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(format!("#{}", s.to_ascii_lowercase()))
+    } else {
+        None
+    }
+}
+
 /// 非法值收敛到 "default"
 pub fn normalize_accent(value: &str) -> String {
     if is_hex_color(value) {
@@ -268,5 +299,20 @@ mod tests {
                 b: b2
             }) <= 0.45
         );
+    }
+
+    #[test]
+    fn parse_and_normalize_hex_rgba_variants() {
+        assert_eq!(parse_hex_rgba("#8b5cf6"), Some((139, 92, 246, 1.0)));
+        let rgba = parse_hex_rgba("#1e1e2e80").unwrap();
+        assert_eq!((rgba.0, rgba.1, rgba.2), (30, 30, 46));
+        assert!((rgba.3 - 128.0 / 255.0).abs() < 0.001);
+        assert_eq!(parse_hex_rgba("#fff"), None);
+        assert_eq!(parse_hex_rgba("8b5cf6"), None);
+        assert_eq!(
+            normalize_hex_rgba(" #AABBCCDD "),
+            Some("#aabbccdd".to_string())
+        );
+        assert_eq!(normalize_hex_rgba("#12345"), None);
     }
 }

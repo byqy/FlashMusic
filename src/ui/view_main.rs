@@ -876,7 +876,6 @@ impl App {
             appearance_studio::AppearanceStudioProps {
                 palette: self.palette,
                 texts: self.texts,
-                theme_mode: &self.state.theme,
                 preview_base,
                 active_profile_id,
                 active_variant,

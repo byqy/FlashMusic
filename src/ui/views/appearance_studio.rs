@@ -42,7 +42,6 @@ pub enum AppearanceNamingMode {
 pub struct AppearanceStudioProps<'a> {
     pub palette: UiPalette,
     pub texts: &'a Texts,
-    pub theme_mode: &'a str,
     pub preview_base: AppearanceBase,
     pub active_profile_id: Option<&'a str>,
     pub active_variant: Option<&'a AppearanceVariant>,
@@ -530,16 +529,7 @@ pub fn view<'a, M: Clone + 'a>(
         ..Default::default()
     });
 
-    let mut variant_bar = row![base_seg].spacing(8).align_y(Alignment::Center);
-    if props.theme_mode == "system" {
-        variant_bar = variant_bar.push(
-            text(t.appearance_restore_system_hint)
-                .size(fs(10.0))
-                .color(p.text_tertiary),
-        );
-    }
-
-    let mut fixed_top = column![profiles_box, action_bar, variant_bar]
+    let mut fixed_top = column![profiles_box, action_bar, base_seg]
         .spacing(8)
         .padding([10, 14])
         .width(Length::Fill);

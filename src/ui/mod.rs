@@ -2165,18 +2165,7 @@ impl App {
                     return window::close(id);
                 }
                 if Some(id) == self.appearance_window {
-                    self.appearance_window = None;
-                    self.appearance_hwnd = None;
-                    self.appearance_preview_base = None;
-                    self.appearance_draft = None;
-                    self.appearance_selected_slot = None;
-                    self.appearance_picker_dragging_sv = false;
-                    self.appearance_picker_dragging_hue = false;
-                    self.appearance_bg_debounce = None;
-                    self.clear_studio_naming();
-                    self.refresh_visuals();
-                    let bg_task = self.sync_appearance_background();
-                    return Task::batch([window::close(id), bg_task]);
+                    return self.close_appearance_studio_window(id);
                 }
                 if Some(id) == self.main_window {
                     if self.flush_persist().is_err() {
@@ -4046,18 +4035,8 @@ impl App {
                 Task::none()
             }
             Message::CloseAppearanceStudio => {
-                if let Some(id) = self.appearance_window.take() {
-                    self.appearance_hwnd = None;
-                    self.appearance_preview_base = None;
-                    self.appearance_draft = None;
-                    self.appearance_selected_slot = None;
-                    self.appearance_picker_dragging_sv = false;
-                    self.appearance_picker_dragging_hue = false;
-                    self.appearance_bg_debounce = None;
-                    self.clear_studio_naming();
-                    self.refresh_visuals();
-                    let bg_task = self.sync_appearance_background();
-                    return Task::batch([window::close(id), bg_task]);
+                if let Some(id) = self.appearance_window {
+                    return self.close_appearance_studio_window(id);
                 }
                 Task::none()
             }

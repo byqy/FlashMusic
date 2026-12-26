@@ -340,6 +340,49 @@ impl App {
         self.appearance_name_error = None;
     }
 
+    /// 关闭独立调色浮窗并清理未保存草稿；若关闭前临时预览的深浅态与主设置不一致，弹 Toast 提示恢复结果
+    pub(super) fn close_appearance_studio_window(&mut self, id: iced::window::Id) -> Task<Message> {
+        let preview_dark = self.appearance_preview_base.take().map(|b| b.is_dark());
+        self.appearance_window = None;
+        self.appearance_hwnd = None;
+        self.appearance_draft = None;
+        self.appearance_selected_slot = None;
+        self.appearance_picker_dragging_sv = false;
+        self.appearance_picker_dragging_hue = false;
+        self.appearance_bg_debounce = None;
+        self.clear_studio_naming();
+
+        let main_dark = match self.state.theme.as_str() {
+            "dark" => true,
+            "light" => false,
+            _ => self.system_dark,
+        };
+        self.refresh_visuals();
+        if let Some(pd) = preview_dark {
+            if pd != main_dark {
+                let restored_label = match self.state.theme.as_str() {
+                    "dark" => self.texts.dark,
+                    "light" => self.texts.light,
+                    _ => self.texts.follow_system,
+                };
+                let preview_label = if pd {
+                    self.texts.dark
+                } else {
+                    self.texts.light
+                };
+                self.show_toast(
+                    self.texts
+                        .appearance_restored_theme_toast
+                        .replace("{restored}", restored_label)
+                        .replace("{preview}", preview_label),
+                    "info",
+                );
+            }
+        }
+        let bg_task = self.sync_appearance_background();
+        Task::batch([iced::window::close(id), bg_task])
+    }
+
     /// 处理浮窗确认另存为/重命名方案
     pub(super) fn confirm_studio_naming(&mut self) -> Task<Message> {
         let Some(mode) = self.appearance_naming_mode.clone() else {

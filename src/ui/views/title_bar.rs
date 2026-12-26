@@ -76,6 +76,8 @@ pub struct TitleBarProps<'a> {
     pub has_current_track: bool,
     /// 当前是否处于「自动跟随播放滚动」锁定态
     pub locate_following: bool,
+    /// 鼠标是否正悬停在定位按钮上
+    pub locate_hovered: bool,
     pub show_settings: bool,
     pub is_maximized: bool,
     pub close_hovered: bool,
@@ -241,7 +243,16 @@ pub fn view<'a, M: Clone + 'a>(
             ));
         }
 
-        let locate_color = locate_button_color(p, props.has_current_track, props.locate_following);
+        let search_active =
+            props.search_focused || props.search_hovered || !props.search_query.is_empty();
+        let locate_color = locate_button_color(
+            p,
+            props.has_current_track,
+            props.locate_following,
+            props.transparent_search,
+            props.locate_hovered,
+            search_active,
+        );
         let locate_tip = if props.locate_following && props.has_current_track {
             t.locate_current_following
         } else {
@@ -530,15 +541,38 @@ fn win_ctrl_button<'a, M: Clone + 'a>(
     app_tooltip(p, btn, tip, tooltip::Position::Bottom)
 }
 
-/// 计算标题栏「定位当前播放歌曲」图标颜色（跟随时高亮为主题色）
-fn locate_button_color(p: UiPalette, has_current_track: bool, locate_following: bool) -> Color {
+/// 计算标题栏「定位当前播放歌曲」图标颜色（跟随时高亮为主题色；图片背景模式下按交互态跟随半透明）
+fn locate_button_color(
+    p: UiPalette,
+    has_current_track: bool,
+    locate_following: bool,
+    transparent_search: bool,
+    locate_hovered: bool,
+    search_active: bool,
+) -> Color {
     if !has_current_track {
-        with_alpha(p.text_tertiary, 0.35)
-    } else if locate_following {
+        return with_alpha(p.text_tertiary, 0.35);
+    }
+    let base = if locate_following {
         p.accent
     } else {
         p.text_secondary
+    };
+    if !transparent_search || locate_hovered {
+        return base;
     }
+    let factor = if locate_following {
+        if search_active {
+            0.90
+        } else {
+            0.75
+        }
+    } else if search_active {
+        0.72
+    } else {
+        0.52
+    };
+    with_alpha(base, base.a * factor)
 }
 
 /// 计算搜索框在不同背景模式与交互态下的 (底色, 边框色, 边框宽度)
@@ -663,14 +697,35 @@ mod tests {
     fn locate_button_color_highlights_when_following() {
         let p = UiPalette::resolve("dark", true, "default");
         assert_eq!(
-            locate_button_color(p, false, false),
+            locate_button_color(p, false, false, false, false, false),
             with_alpha(p.text_tertiary, 0.35)
         );
         assert_eq!(
-            locate_button_color(p, false, true),
+            locate_button_color(p, false, true, true, true, true),
             with_alpha(p.text_tertiary, 0.35)
         );
-        assert_eq!(locate_button_color(p, true, false), p.text_secondary);
-        assert_eq!(locate_button_color(p, true, true), p.accent);
+        // 纯色模式保持完全不透明
+        assert_eq!(
+            locate_button_color(p, true, false, false, false, false),
+            p.text_secondary
+        );
+        assert_eq!(
+            locate_button_color(p, true, true, false, false, false),
+            p.accent
+        );
+        // 图片背景模式：未悬停时随搜索框状态半透明，直接悬停时恢复不透明
+        let idle = locate_button_color(p, true, false, true, false, false);
+        let active = locate_button_color(p, true, false, true, false, true);
+        let hovered = locate_button_color(p, true, false, true, true, true);
+        assert!((idle.a - 0.52).abs() < 0.001);
+        assert!((active.a - 0.72).abs() < 0.001);
+        assert_eq!(hovered, p.text_secondary);
+
+        let follow_idle = locate_button_color(p, true, true, true, false, false);
+        let follow_active = locate_button_color(p, true, true, true, false, true);
+        let follow_hovered = locate_button_color(p, true, true, true, true, true);
+        assert!((follow_idle.a - 0.75).abs() < 0.001);
+        assert!((follow_active.a - 0.90).abs() < 0.001);
+        assert_eq!(follow_hovered, p.accent);
     }
 }

@@ -1950,7 +1950,7 @@ fn resolve_profile_name<'a>(
         .unwrap_or(fallback)
 }
 
-/// 主题三选一卡片（深/浅按钮内附带当前绑定方案名，三张卡片保持等高对齐）
+/// 主题三选一卡片（深/浅绑定方案名位于同行右侧、勾选图标左侧，三张卡片保持单行等高）
 fn theme_radio_card<'a, M: Clone + 'a>(
     p: UiPalette,
     label: &'a str,
@@ -1959,37 +1959,31 @@ fn theme_radio_card<'a, M: Clone + 'a>(
     on_press: M,
 ) -> Element<'a, M> {
     let label_fs = crate::ui::theme::fs(12.0);
-    let sub_fs = crate::ui::theme::fs(10.0);
-    let card_h = (label_fs * 1.35 + sub_fs * 1.35 + 24.0).ceil();
+    let sub_fs = crate::ui::theme::fs(10.5);
+    let row_h = (label_fs + 8.0).max(20.0);
 
     let card_label: Element<'a, M> = if selected {
-        container(gradient_text(
-            label,
-            12.0,
-            p.brand_from,
-            p.brand_to,
-            font_regular(),
-        ))
-        .width(Length::Fill)
-        .align_y(Alignment::Center)
-        .into()
+        gradient_text(label, 12.0, p.brand_from, p.brand_to, font_regular())
     } else {
         text(label)
             .size(label_fs)
             .color(p.text_primary)
             .wrapping(Wrapping::None)
-            .width(Length::Fill)
             .into()
     };
-    let mut top_row = row![card_label].align_y(Alignment::Center);
-    if selected {
-        top_row = top_row.push(icon_svg(IconKind::Check, 14.0, p.accent));
-    }
 
-    let content: Element<'a, M> = if let Some(sub) = subtitle {
-        let sub_display = truncate_text_to_width(sub, sub_fs, 124.0);
-        column![
-            top_row,
+    let mut content = row![card_label, Space::with_width(Length::Fill)]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .height(Length::Fixed(row_h));
+
+    if let Some(sub) = subtitle {
+        let avail_w =
+            (126.0 - estimate_text_width_px(label, label_fs) - if selected { 22.0 } else { 6.0 })
+                .max(32.0);
+        let sub_display = truncate_text_to_width(sub, sub_fs, avail_w);
+        content = content.push(
             text(sub_display)
                 .size(sub_fs)
                 .color(if selected {
@@ -1998,44 +1992,37 @@ fn theme_radio_card<'a, M: Clone + 'a>(
                     p.text_tertiary
                 })
                 .wrapping(Wrapping::None),
-        ]
-        .spacing(2)
-        .width(Length::Fill)
-        .into()
-    } else {
-        top_row.into()
-    };
+        );
+    }
 
-    button(
-        container(content)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_y(Alignment::Center),
-    )
-    .width(Length::Fill)
-    .height(Length::Fixed(card_h))
-    .padding([8, 12])
-    .style(move |_theme: &Theme, status: button::Status| {
-        let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
-        button::Style {
-            background: Some(Background::Color(if selected {
-                p.accent_soft
-            } else if h {
-                p.hover
-            } else {
-                p.bg_secondary
-            })),
-            text_color: if selected { p.accent } else { p.text_primary },
-            border: Border {
-                color: if selected { p.accent } else { p.border },
-                width: 1.0,
-                radius: 7.0.into(),
-            },
-            shadow: Shadow::default(),
-        }
-    })
-    .on_press(on_press)
-    .into()
+    if selected {
+        content = content.push(icon_svg(IconKind::Check, 14.0, p.accent));
+    }
+
+    button(content)
+        .width(Length::Fill)
+        .padding([9, 12])
+        .style(move |_theme: &Theme, status: button::Status| {
+            let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: Some(Background::Color(if selected {
+                    p.accent_soft
+                } else if h {
+                    p.hover
+                } else {
+                    p.bg_secondary
+                })),
+                text_color: if selected { p.accent } else { p.text_primary },
+                border: Border {
+                    color: if selected { p.accent } else { p.border },
+                    width: 1.0,
+                    radius: 7.0.into(),
+                },
+                shadow: Shadow::default(),
+            }
+        })
+        .on_press(on_press)
+        .into()
 }
 
 fn radio_card<'a, M: Clone + 'a>(

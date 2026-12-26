@@ -70,7 +70,7 @@ impl App {
         win::sync_titlebar_hit_state(
             !self.show_settings && self.state.search_visible(),
             self.search_anim.current,
-            self.show_settings && (self.font_picker_open || self.color_picker_open),
+            self.show_settings && self.font_picker_open,
         );
         // 同步当前活动输入框的光标坐标到 Win32 IME，使输入法候选框精准显示在光标正下方
         {
@@ -206,8 +206,8 @@ impl App {
         let modal_blocking = self.has_blocking_overlay();
         let mut root_layers: Vec<Element<'_, Message>> = Vec::new();
         let show_bg_img = self
-            .active_appearance_profile()
-            .is_some_and(|prof| prof.background.mode != BackgroundMode::Solid);
+            .active_appearance_variant()
+            .is_some_and(|v| v.background.mode != BackgroundMode::Solid);
         if show_bg_img {
             if let Some(ref bg) = self.active_bg_handle {
                 root_layers.push(appearance::render_background_layer(&bg.handle));
@@ -736,12 +736,6 @@ impl App {
             .as_ref()
             .filter(|(_, deadline)| Instant::now() < *deadline)
             .map(|(id, _)| id.as_str());
-        let effective_is_dark = self.effective_is_dark();
-        let active_base = AppearanceBase::from_is_dark(effective_is_dark);
-        let appearance_profiles = self.state.appearance.profiles_for_base(active_base);
-        let appearance_active_profile_id =
-            self.state.appearance.active_profile_id(effective_is_dark);
-        let effective_accent = self.effective_accent_hex();
         settings_view::view(
             settings_view::SettingsViewProps {
                 palette: self.palette,
@@ -755,12 +749,6 @@ impl App {
                 font_search: &self.font_search,
                 filtered_font_indices: &self.cached_filtered_fonts,
                 default_font_matches: self.cached_default_font_matches,
-                accent_color: effective_accent,
-                color_picker_open: self.color_picker_open,
-                color_picker_hsv: self.color_picker_hsv,
-                color_picker_hex: &self.color_picker_hex,
-                color_picker_dragging_sv: self.color_picker_dragging_sv,
-                color_picker_dragging_hue: self.color_picker_dragging_hue,
                 close_to_tray: self.state.close_behavior != "exit",
                 desktop_lyrics_enabled: self.state.desktop_lyrics_enabled,
                 desktop_lyrics_font_size: self.state.desktop_lyrics_font_size,
@@ -784,9 +772,8 @@ impl App {
                 plugins_state: &self.state.plugins,
                 expanded_plugin_ids: &self.expanded_plugin_ids,
                 uninstall_confirm_plugin_id,
-                appearance_active_profile_id,
-                appearance_profiles,
-                effective_is_dark,
+                appearance_active_profile_id: self.state.appearance.active_profile_id(),
+                appearance_profiles: &self.state.appearance.profiles,
                 preset_plugin_statuses: &self.preset_plugin_statuses,
                 auto_check_updates: self.state.auto_check_updates,
                 update_status: &self.update_status,
@@ -803,13 +790,6 @@ impl App {
                 on_open_font_picker: Message::SettingsOpenFontPicker,
                 on_close_font_picker: Message::SettingsCloseFontPicker,
                 on_font_search_input: Message::SettingsFontSearchInput,
-                on_set_accent: Message::SettingsSetAccent,
-                on_pick_custom_accent: Message::SettingsPickCustomAccent,
-                on_color_sv_change: Message::SettingsColorSvChanged,
-                on_color_hue_change: Message::SettingsColorHueChanged,
-                on_color_hex_input: Message::SettingsColorHexInput,
-                on_color_picker_confirm: Message::SettingsColorPickerConfirm,
-                on_color_picker_cancel: Message::SettingsColorPickerCancel,
                 on_set_close_to_tray: Message::SettingsSetCloseToTray,
                 on_toggle_desktop_lyrics: Message::SettingsToggleDesktopLyrics,
                 on_desktop_lyrics_font_change: Message::SettingsDesktopLyricsFontChanged,
@@ -864,14 +844,14 @@ impl App {
         let preview_base = self
             .appearance_preview_base
             .unwrap_or_else(|| AppearanceBase::from_is_dark(self.effective_is_dark()));
-        let active_profile_id = self
+        let active_profile_id = self.state.appearance.active_profile_id();
+        let active_variant = self
             .state
             .appearance
-            .active_profile_id(preview_base.is_dark());
-        let active_profile = self.state.appearance.active_profile(preview_base.is_dark());
-        let profiles_for_base = self.state.appearance.profiles_for_base(preview_base);
-        let wallpaper_missing = active_profile.is_some_and(|p| {
-            p.background.mode == BackgroundMode::Wallpaper && self.active_bg_handle.is_none()
+            .active_profile()
+            .map(|p| p.variant(preview_base.is_dark()));
+        let wallpaper_missing = active_variant.is_some_and(|v| {
+            v.background.mode == BackgroundMode::Wallpaper && self.active_bg_handle.is_none()
         });
         let bg_source_name = self
             .active_bg_handle
@@ -889,8 +869,8 @@ impl App {
                 theme_mode: &self.state.theme,
                 preview_base,
                 active_profile_id,
-                active_profile,
-                profiles_for_base,
+                active_variant,
+                profiles: &self.state.appearance.profiles,
                 background_source_name: bg_source_name,
                 wallpaper_missing,
                 selected_slot: self.appearance_selected_slot,

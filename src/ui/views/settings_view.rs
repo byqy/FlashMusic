@@ -21,15 +21,12 @@ use crate::services::plugins::{resolve_plugin_config, Permission, PluginPack};
 use crate::services::updater::{ReleaseInfo, CURRENT_VERSION};
 use crate::ui::icons::{icon_svg, IconKind};
 use crate::ui::theme::{
-    font_regular, font_semibold, hex_to_color, scale_alpha, ui_text as text, with_alpha, UiPalette,
+    font_regular, font_semibold, scale_alpha, ui_text as text, with_alpha, UiPalette,
 };
-pub use crate::ui::widgets::color_picker::{hex_to_hsv, hsv_to_hex};
-use crate::ui::widgets::color_picker::{hue_to_color, HueSliderCanvas, SvSquareCanvas};
 use crate::ui::widgets::{
     app_tooltip, auto_hide_scroll, gradient_text, inline_confirm, nav_item_button, pointer_blocker,
     touch_scroll,
 };
-use crate::utils::accent::ACCENT_PRESETS;
 use crate::utils::equalizer::{
     gain_to_percent, percent_to_gain, BAND_FREQUENCIES, BUILTIN_PRESETS, MAX_CUSTOM_PRESETS,
 };
@@ -123,12 +120,6 @@ pub struct SettingsViewProps<'a> {
     pub font_search: &'a str,
     pub filtered_font_indices: &'a [usize],
     pub default_font_matches: bool,
-    pub accent_color: String,
-    pub color_picker_open: bool,
-    pub color_picker_hsv: (f32, f32, f32),
-    pub color_picker_hex: &'a str,
-    pub color_picker_dragging_sv: bool,
-    pub color_picker_dragging_hue: bool,
     pub close_to_tray: bool,
     pub desktop_lyrics_enabled: bool,
     pub desktop_lyrics_font_size: u32,
@@ -153,8 +144,7 @@ pub struct SettingsViewProps<'a> {
     pub expanded_plugin_ids: &'a HashSet<String>,
     pub uninstall_confirm_plugin_id: Option<&'a str>,
     pub appearance_active_profile_id: Option<&'a str>,
-    pub appearance_profiles: Vec<AppearanceProfile>,
-    pub effective_is_dark: bool,
+    pub appearance_profiles: &'a [AppearanceProfile],
     pub preset_plugin_statuses: &'a std::collections::HashMap<String, PresetPluginUiStatus>,
     pub auto_check_updates: bool,
     pub update_status: &'a UpdateUiStatus,
@@ -173,13 +163,6 @@ pub struct SettingsViewCallbacks<M> {
     pub on_open_font_picker: M,
     pub on_close_font_picker: M,
     pub on_font_search_input: fn(String) -> M,
-    pub on_set_accent: fn(String) -> M,
-    pub on_pick_custom_accent: M,
-    pub on_color_sv_change: fn(f32, f32, bool) -> M,
-    pub on_color_hue_change: fn(f32, bool) -> M,
-    pub on_color_hex_input: fn(String) -> M,
-    pub on_color_picker_confirm: M,
-    pub on_color_picker_cancel: M,
     pub on_set_close_to_tray: fn(bool) -> M,
     pub on_toggle_desktop_lyrics: M,
     pub on_desktop_lyrics_font_change: fn(u32) -> M,
@@ -225,55 +208,6 @@ pub struct SettingsViewCallbacks<M> {
     pub on_start_update_download: M,
     pub on_open_release_notes: M,
     pub on_scroll: M,
-}
-
-/// 26×26 锥形彩虹自定义取色圆环 Canvas
-struct RainbowRingCanvas {
-    inner_bg: Color,
-    is_custom_active: bool,
-    accent: Color,
-}
-
-impl<M> canvas::Program<M> for RainbowRingCanvas {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let cx = bounds.width * 0.5;
-        let cy = bounds.height * 0.5;
-        let r_outer = 12.0_f32;
-        let segs = 24usize;
-        for i in 0..segs {
-            let a0 = (i as f32 / segs as f32) * std::f32::consts::TAU;
-            let a1 = ((i + 1) as f32 / segs as f32) * std::f32::consts::TAU;
-            let hue = (i as f32 / segs as f32) * 360.0;
-            let col = hue_to_color(hue);
-            let wedge = Path::new(|b| {
-                b.move_to(Point::new(cx, cy));
-                b.line_to(Point::new(cx + r_outer * a0.cos(), cy + r_outer * a0.sin()));
-                b.line_to(Point::new(cx + r_outer * a1.cos(), cy + r_outer * a1.sin()));
-                b.close();
-            });
-            frame.fill(&wedge, col);
-        }
-        let inner = Path::circle(Point::new(cx, cy), 8.0);
-        frame.fill(
-            &inner,
-            if self.is_custom_active {
-                self.accent
-            } else {
-                self.inner_bg
-            },
-        );
-        vec![frame.into_geometry()]
-    }
 }
 
 /// 10 段竖向均衡器推子 Canvas（每列 6×112 轨道、50% 中心基准线、上下延伸填充柱、16×8→19×10 拇指）
@@ -639,10 +573,7 @@ pub fn view<'a, M: Clone + 'a>(
         )
         .id(iced::widget::scrollable::Id::new("settings-right-scroll"))
         .on_scroll(move |_| on_scroll_msg.clone()),
-        props.eq_dragging_band.is_none()
-            && !props.color_picker_dragging_sv
-            && !props.color_picker_dragging_hue
-            && !props.font_picker_open,
+        props.eq_dragging_band.is_none() && !props.font_picker_open,
     );
 
     let body = row![left_nav, nav_divider, right_scroll]
@@ -653,177 +584,10 @@ pub fn view<'a, M: Clone + 'a>(
         column![header, body]
             .width(Length::Fill)
             .height(Length::Fill),
-        props.color_picker_open || props.font_picker_open,
+        props.font_picker_open,
     );
 
-    if props.color_picker_open {
-        let (h, s, v) = props.color_picker_hsv;
-        let preview_hex = hsv_to_hex(h, s, v);
-        let preview_col = hex_to_color(&preview_hex);
-
-        let sv_canvas = Canvas::new(SvSquareCanvas {
-            hue: h,
-            sat: s,
-            val: v,
-            dragging: props.color_picker_dragging_sv,
-            on_change: cb.on_color_sv_change,
-        })
-        .width(264.0)
-        .height(160.0);
-
-        let hue_canvas = Canvas::new(HueSliderCanvas {
-            hue: h,
-            dragging: props.color_picker_dragging_hue,
-            on_change: cb.on_color_hue_change,
-        })
-        .width(264.0)
-        .height(22.0);
-
-        let preview_dot = container(Space::with_width(0.0))
-            .width(26.0)
-            .height(26.0)
-            .style(move |_theme: &Theme| container::Style {
-                background: Some(Background::Color(preview_col)),
-                border: Border {
-                    color: p.border,
-                    width: 1.0,
-                    radius: 7.0.into(),
-                },
-                ..Default::default()
-            });
-
-        let hex_input = text_input("#8b5cf6", props.color_picker_hex)
-            .on_input(cb.on_color_hex_input)
-            .on_submit(cb.on_color_picker_confirm.clone())
-            .font(crate::ui::theme::font_regular())
-            .size(crate::ui::theme::fs(12.0))
-            .padding([6, 8])
-            .width(104.0)
-            .style(move |_theme: &Theme, status: text_input::Status| {
-                let focused = matches!(status, text_input::Status::Focused);
-                text_input::Style {
-                    background: Background::Color(p.bg_primary),
-                    border: Border {
-                        color: if focused { p.accent } else { p.border },
-                        width: 1.0,
-                        radius: 6.0.into(),
-                    },
-                    icon: p.text_tertiary,
-                    placeholder: p.text_tertiary,
-                    value: p.text_primary,
-                    selection: p.accent_soft,
-                }
-            });
-
-        let done_btn = button(
-            container(icon_svg(IconKind::Check, 15.0, p.accent))
-                .width(28.0)
-                .height(28.0)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center),
-        )
-        .padding(0)
-        .style(move |_theme: &Theme, status: button::Status| {
-            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            button::Style {
-                background: Some(Background::Color(if hovered {
-                    p.accent_soft
-                } else {
-                    p.bg_primary
-                })),
-                text_color: p.accent,
-                border: Border {
-                    color: p.border,
-                    width: 1.0,
-                    radius: 6.0.into(),
-                },
-                shadow: Shadow::default(),
-            }
-        })
-        .on_press(cb.on_color_picker_confirm);
-
-        let picker_header = row![
-            text(t.custom_color)
-                .size(crate::ui::theme::fs(12.0))
-                .font(font_semibold())
-                .color(p.text_primary)
-                .width(Length::Fill),
-            button(
-                container(icon_svg(IconKind::Cross, 14.0, p.text_secondary))
-                    .width(24.0)
-                    .height(24.0)
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center),
-            )
-            .padding(0)
-            .style(move |_theme: &Theme, status: button::Status| {
-                let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-                button::Style {
-                    background: if hovered {
-                        Some(Background::Color(p.hover))
-                    } else {
-                        None
-                    },
-                    text_color: p.text_secondary,
-                    border: Border {
-                        radius: 5.0.into(),
-                        ..Default::default()
-                    },
-                    shadow: Shadow::default(),
-                }
-            })
-            .on_press(cb.on_color_picker_cancel.clone()),
-        ]
-        .align_y(Alignment::Center)
-        .width(264.0);
-
-        let picker_footer = row![
-            preview_dot,
-            hex_input,
-            Space::with_width(Length::Fill),
-            done_btn,
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .width(264.0);
-
-        let picker_card = container(
-            column![picker_header, sv_canvas, hue_canvas, picker_footer]
-                .spacing(12)
-                .align_x(Alignment::Start),
-        )
-        .padding(14)
-        .style(move |_theme: &Theme| container::Style {
-            background: Some(Background::Color(p.bg_elevated)),
-            border: Border {
-                color: p.border,
-                width: 1.0,
-                radius: 12.0.into(),
-            },
-            ..Default::default()
-        });
-
-        let backdrop = button(Space::new(Length::Fill, Length::Fill))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .padding(0)
-            .style(|_theme: &Theme, _status: button::Status| button::Style {
-                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.28))),
-                ..Default::default()
-            })
-            .on_press(cb.on_color_picker_cancel);
-
-        let centered_modal = container(picker_card)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center);
-
-        stack![base_page, backdrop, centered_modal]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
-    } else if props.font_picker_open {
+    if props.font_picker_open {
         let close_btn = button(
             container(icon_svg(IconKind::Cross, 14.0, p.text_secondary))
                 .width(24.0)
@@ -1252,143 +1016,30 @@ fn view_general<'a, M: Clone + 'a>(
             ..Default::default()
         });
 
-    // 2. 主题三选一
-    let theme_cards = column![
-        radio_card(
-            p,
-            t.follow_system,
-            props.theme == "system",
-            (cb.on_set_theme)("system")
-        ),
-        radio_card(p, t.dark, props.theme == "dark", (cb.on_set_theme)("dark")),
-        radio_card(
-            p,
-            t.light,
-            props.theme == "light",
-            (cb.on_set_theme)("light")
-        ),
-    ]
-    .spacing(6)
-    .max_width(260.0);
-
-    // 3. 主题色（6 枚预设圆点 + 彩虹自定义圆环 + 恢复默认）
-    let mut color_row = row![].spacing(10).align_y(Alignment::Center);
-    let preset_names = [
-        t.accent_violet,
-        t.accent_blue,
-        t.accent_cyan,
-        t.accent_green,
-        t.accent_amber,
-        t.accent_rose,
-    ];
-    let selected_preset_idx = ACCENT_PRESETS
-        .iter()
-        .position(|(_, hex)| props.accent_color.eq_ignore_ascii_case(hex))
-        .or_else(|| (props.accent_color == "default").then_some(0));
-    let is_custom = selected_preset_idx.is_none() && props.accent_color != "default";
-    for (idx, (_, hex)) in ACCENT_PRESETS.iter().enumerate() {
-        let selected = selected_preset_idx == Some(idx);
-        let dot_color = hex_to_color(hex);
-        let dot_inner: Element<'a, M> = if selected {
-            icon_svg(IconKind::Check, 13.0, Color::WHITE).into()
-        } else {
-            Space::with_width(0.0).into()
-        };
-        let inner_dot = container(dot_inner)
-            .width(if selected { 20.0 } else { 24.0 })
-            .height(if selected { 20.0 } else { 24.0 })
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .style(move |_theme: &Theme| container::Style {
-                background: Some(Background::Color(dot_color)),
-                border: Border {
-                    radius: (if selected { 10.0 } else { 12.0 }).into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            });
-        let dot_btn = button(
-            container(inner_dot)
-                .width(26.0)
-                .height(26.0)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center),
-        )
-        .padding(0)
-        .style(
-            move |_theme: &Theme, _status: button::Status| button::Style {
-                background: None,
-                text_color: Color::WHITE,
-                border: Border {
-                    color: if selected {
-                        with_alpha(dot_color, 0.55)
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                    width: if selected { 1.5 } else { 0.0 },
-                    radius: 13.0.into(),
-                },
-                shadow: Shadow::default(),
-            },
-        )
-        .on_press((cb.on_set_accent)((*hex).to_string()));
-
-        color_row = color_row.push(app_tooltip(
-            p,
-            dot_btn,
-            preset_names[idx],
-            tooltip::Position::Top,
-        ));
-    }
-
-    let custom_ring = app_tooltip(
-        p,
-        button(
-            Canvas::new(RainbowRingCanvas {
-                inner_bg: p.bg_secondary,
-                is_custom_active: is_custom,
-                accent: p.accent,
-            })
-            .width(26.0)
-            .height(26.0),
-        )
-        .padding(0)
-        .style(|_theme: &Theme, _status: button::Status| button::Style {
-            background: None,
-            ..Default::default()
-        })
-        .on_press(cb.on_pick_custom_accent.clone()),
-        t.custom_color,
-        tooltip::Position::Top,
-    );
-    color_row = color_row.push(custom_ring);
-
-    let reset_btn = button(
-        text(t.reset_color)
-            .size(crate::ui::theme::fs(11.0))
-            .color(p.text_secondary),
+    // 2. 主题三选一（横排）
+    let theme_cards = container(
+        row![
+            radio_card(
+                p,
+                t.follow_system,
+                props.theme == "system",
+                (cb.on_set_theme)("system")
+            ),
+            radio_card(p, t.dark, props.theme == "dark", (cb.on_set_theme)("dark")),
+            radio_card(
+                p,
+                t.light,
+                props.theme == "light",
+                (cb.on_set_theme)("light")
+            ),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
     )
-    .padding([4, 8])
-    .style(move |_theme: &Theme, status: button::Status| {
-        let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
-        button::Style {
-            background: if h {
-                Some(Background::Color(p.hover))
-            } else {
-                None
-            },
-            text_color: if h { p.accent } else { p.text_secondary },
-            border: Border {
-                radius: 5.0.into(),
-                ..Default::default()
-            },
-            shadow: Shadow::default(),
-        }
-    })
-    .on_press((cb.on_set_accent)("default".to_string()));
-    color_row = color_row.push(reset_btn);
+    .width(Length::Fill)
+    .max_width(480.0);
 
-    // 3.5 当前字体紧凑卡片（点击弹出系统字体选择弹窗）
+    // 3. 当前字体紧凑卡片（点击弹出系统字体选择弹窗）
     let current_font_label = props
         .font_family
         .map(|cur| {
@@ -1549,11 +1200,6 @@ fn view_general<'a, M: Clone + 'a>(
         ui_font_row = ui_font_row.push(reset_btn);
     }
 
-    let default_prof_label = if props.effective_is_dark {
-        t.appearance_default_dark
-    } else {
-        t.appearance_default_light
-    };
     let mut prof_chips = row![].spacing(6).align_y(Alignment::Center);
     let make_prof_chip = |label: String, selected: bool, msg: M| {
         button(
@@ -1585,7 +1231,7 @@ fn view_general<'a, M: Clone + 'a>(
         .on_press(msg)
     };
     prof_chips = prof_chips.push(make_prof_chip(
-        default_prof_label.to_string(),
+        t.appearance_default_profile.to_string(),
         props.appearance_active_profile_id.is_none(),
         (cb.on_select_appearance_profile)(None),
     ));
@@ -1639,11 +1285,6 @@ fn view_general<'a, M: Clone + 'a>(
         section_title(p, t.theme),
         theme_cards,
         profile_row,
-        section_title(p, t.accent_color),
-        color_row,
-        text(t.accent_hint)
-            .size(crate::ui::theme::fs(11.0))
-            .color(p.text_tertiary),
         section_title(p, t.font_family),
         font_card,
         ui_font_row,

@@ -11,8 +11,8 @@ use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Shado
 
 use crate::i18n::Texts;
 use crate::models::{
-    AppearanceBase, AppearanceProfile, BackgroundMode, ColorSlot, ADVANCED_ACCENT_SLOTS,
-    ADVANCED_PANEL_SLOTS, ADVANCED_TEXT_SLOTS, CORE_COLOR_SLOTS,
+    AppearanceBase, AppearanceProfile, AppearanceVariant, BackgroundMode, ColorSlot,
+    ADVANCED_ACCENT_SLOTS, ADVANCED_PANEL_SLOTS, ADVANCED_TEXT_SLOTS, CORE_COLOR_SLOTS,
 };
 use crate::ui::icons::{icon_svg, IconKind};
 use crate::ui::theme::{
@@ -45,8 +45,8 @@ pub struct AppearanceStudioProps<'a> {
     pub theme_mode: &'a str,
     pub preview_base: AppearanceBase,
     pub active_profile_id: Option<&'a str>,
-    pub active_profile: Option<&'a AppearanceProfile>,
-    pub profiles_for_base: Vec<AppearanceProfile>,
+    pub active_variant: Option<&'a AppearanceVariant>,
+    pub profiles: &'a [AppearanceProfile],
     pub background_source_name: Option<&'a str>,
     pub wallpaper_missing: bool,
     pub selected_slot: Option<ColorSlot>,
@@ -263,7 +263,7 @@ pub fn view<'a, M: Clone + 'a>(
 ) -> Element<'a, M> {
     let p = studio_surface_palette(props.palette);
     let t = props.texts;
-    let is_custom = props.active_profile.is_some();
+    let is_custom = props.active_profile_id.is_some();
 
     // 1. 顶部无边框标题栏（38px）
     let header_drag = mouse_area(
@@ -337,64 +337,19 @@ pub fn view<'a, M: Clone + 'a>(
             ..Default::default()
         });
 
-    // 2. 固定顶部控制区（深/浅切换 + 方案胶囊列表 + 操作条）
-    let base_seg = container(
-        row![
-            segment_btn(
-                p,
-                t.appearance_dark_track,
-                props.preview_base == AppearanceBase::Dark,
-                (cb.on_switch_base)(AppearanceBase::Dark),
-            ),
-            segment_btn(
-                p,
-                t.appearance_light_track,
-                props.preview_base == AppearanceBase::Light,
-                (cb.on_switch_base)(AppearanceBase::Light),
-            ),
-        ]
-        .spacing(2),
-    )
-    .padding(2)
-    .width(Length::Fixed(188.0))
-    .style(move |_theme: &Theme| container::Style {
-        background: Some(Background::Color(p.bg_primary)),
-        border: Border {
-            color: p.border,
-            width: 1.0,
-            radius: 7.0.into(),
-        },
-        ..Default::default()
-    });
-
-    let mut top_bar = row![base_seg].spacing(8).align_y(Alignment::Center);
-    if props.theme_mode == "system" {
-        top_bar = top_bar.push(
-            text(t.appearance_restore_system_hint)
-                .size(fs(10.0))
-                .color(p.text_tertiary),
-        );
-    }
-
-    // 方案胶囊换行排布
-    let default_name = if props.preview_base.is_dark() {
-        t.appearance_default_dark
-    } else {
-        t.appearance_default_light
-    };
+    // 2. 固定顶部控制区（通用方案列表 + 操作条 + 当前方案深/浅变体切换）
     let mut profile_rows: Vec<Element<'a, M>> = Vec::new();
     let mut cur_row = row![].spacing(6).align_y(Alignment::Center);
     let mut used_w = 0.0_f32;
     let max_row_w = 336.0_f32;
 
-    let mut chip_items: Vec<(String, bool, M)> =
-        Vec::with_capacity(1 + props.profiles_for_base.len());
+    let mut chip_items: Vec<(String, bool, M)> = Vec::with_capacity(1 + props.profiles.len());
     chip_items.push((
-        default_name.to_string(),
+        t.appearance_default_profile.to_string(),
         props.active_profile_id.is_none(),
         (cb.on_select_profile)(None),
     ));
-    for prof in &props.profiles_for_base {
+    for prof in props.profiles {
         let sel = props.active_profile_id == Some(prof.id.as_str());
         chip_items.push((
             prof.name.clone(),
@@ -482,7 +437,45 @@ pub fn view<'a, M: Clone + 'a>(
     .spacing(4)
     .align_y(Alignment::Center);
 
-    let mut fixed_top = column![top_bar, profiles_box, action_bar]
+    let base_seg = container(
+        row![
+            segment_btn(
+                p,
+                t.appearance_dark_track,
+                props.preview_base == AppearanceBase::Dark,
+                (cb.on_switch_base)(AppearanceBase::Dark),
+            ),
+            segment_btn(
+                p,
+                t.appearance_light_track,
+                props.preview_base == AppearanceBase::Light,
+                (cb.on_switch_base)(AppearanceBase::Light),
+            ),
+        ]
+        .spacing(2),
+    )
+    .padding(2)
+    .width(Length::Fixed(188.0))
+    .style(move |_theme: &Theme| container::Style {
+        background: Some(Background::Color(p.bg_primary)),
+        border: Border {
+            color: p.border,
+            width: 1.0,
+            radius: 7.0.into(),
+        },
+        ..Default::default()
+    });
+
+    let mut variant_bar = row![base_seg].spacing(8).align_y(Alignment::Center);
+    if props.theme_mode == "system" {
+        variant_bar = variant_bar.push(
+            text(t.appearance_restore_system_hint)
+                .size(fs(10.0))
+                .color(p.text_tertiary),
+        );
+    }
+
+    let mut fixed_top = column![profiles_box, action_bar, variant_bar]
         .spacing(8)
         .padding([10, 14])
         .width(Length::Fill);
@@ -546,8 +539,8 @@ pub fn view<'a, M: Clone + 'a>(
 
     // 3. 可滚动编辑正文
     let bg_cfg = props
-        .active_profile
-        .map(|pr| pr.background.clone())
+        .active_variant
+        .map(|v| v.background.clone())
         .unwrap_or_default();
 
     let bg_seg = container(
@@ -762,8 +755,8 @@ pub fn view<'a, M: Clone + 'a>(
 
     // 高级 16 色槽折叠区
     let override_count = props
-        .active_profile
-        .map(|pr| pr.colors.advanced_override_count())
+        .active_variant
+        .map(|v| v.colors.advanced_override_count())
         .unwrap_or(0);
     let adv_title = if props.advanced_open {
         format!(
@@ -866,7 +859,7 @@ pub fn view<'a, M: Clone + 'a>(
                 .width(Length::Fill),
             small_action_btn(
                 p,
-                t.appearance_reset_profile,
+                t.appearance_reset_variant,
                 is_custom,
                 false,
                 cb.on_reset_profile.clone(),
@@ -912,7 +905,7 @@ fn color_slot_block<'a, M: Clone + 'a>(
 ) -> Element<'a, M> {
     let t = props.texts;
     let is_expanded = props.selected_slot == Some(slot);
-    let override_hex = props.active_profile.and_then(|pr| pr.colors.get(slot));
+    let override_hex = props.active_variant.and_then(|v| v.colors.get(slot));
     let current_col = props.palette.resolved_slot_color(slot);
     let display_hex = override_hex
         .map(|s| s.to_string())

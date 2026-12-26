@@ -264,8 +264,6 @@ pub enum Message {
     SettingsBack,
     /// 设置页：切换深浅主题
     SettingsSetTheme(&'static str),
-    /// 设置页：设置主题色
-    SettingsSetAccent(String),
     /// 设置页：选择系统已安装字体（None 恢复默认微软雅黑）
     SettingsSelectFont(Option<String>),
     /// 设置页：调节软件界面字体大小百分比（实时预览）
@@ -280,18 +278,6 @@ pub enum Message {
     SettingsCloseFontPicker,
     /// 设置页：系统字体搜索输入
     SettingsFontSearchInput(String),
-    /// 设置页：展开/收起应用内现代 HSV 取色板
-    SettingsPickCustomAccent,
-    /// 设置页：HSV 取色板饱和度/明度变化（s, v, dragging）
-    SettingsColorSvChanged(f32, f32, bool),
-    /// 设置页：HSV 取色板色相条变化（h, dragging）
-    SettingsColorHueChanged(f32, bool),
-    /// 设置页：取色板 HEX 输入变更
-    SettingsColorHexInput(String),
-    /// 设置页：点击勾选确认保存取色板颜色
-    SettingsColorPickerConfirm,
-    /// 设置页：直接关闭/取消取色板（恢复打开前的主题色，不落盘）
-    SettingsColorPickerCancel,
     /// 设置页：切换关闭行为
     SettingsSetCloseToTray(bool),
     /// 设置页：开关桌面歌词
@@ -567,12 +553,6 @@ pub struct App {
     pub font_picker_open: bool,
     /// 设置页字体搜索关键词
     pub font_search: String,
-    pub color_picker_open: bool,
-    pub color_picker_original_accent: Option<String>,
-    pub color_picker_hsv: (f32, f32, f32),
-    pub color_picker_hex: String,
-    pub color_picker_dragging_sv: bool,
-    pub color_picker_dragging_hue: bool,
     pub default_apps_status: Vec<DefaultAppStatus>,
     pub scanning_library: bool,
     pub clear_confirm_until: Option<Instant>,
@@ -743,16 +723,11 @@ impl App {
         crate::ui::theme::set_active_font(state.font_family.as_deref());
         crate::ui::theme::set_active_font_scale(state.ui_font_scale);
         let plugin_packs = plugins::scan_plugins();
-        let init_is_dark = match state.theme.as_str() {
-            "dark" => true,
-            "light" => false,
-            _ => system_dark,
-        };
         let palette = UiPalette::resolve_with_profile(
             &state.theme,
             system_dark,
             &state.accent_color,
-            state.appearance.active_profile(init_is_dark),
+            state.appearance.active_profile(),
             None,
         );
         let cached_iced_theme = palette.to_iced_theme();
@@ -838,12 +813,6 @@ impl App {
             cached_default_font_matches: true,
             font_picker_open: false,
             font_search: String::new(),
-            color_picker_open: false,
-            color_picker_original_accent: None,
-            color_picker_hsv: (258.0, 0.62, 0.96),
-            color_picker_hex: "#8b5cf6".to_string(),
-            color_picker_dragging_sv: false,
-            color_picker_dragging_hue: false,
             default_apps_status: Vec::new(),
             scanning_library: false,
             clear_confirm_until: None,
@@ -1771,10 +1740,9 @@ impl App {
             self.recording_shortcut.is_some(),
             self.has_active_text_input(),
             self.font_picker_open,
-            self.color_picker_open
-                || (self.appearance_window.is_some()
-                    && (self.appearance_naming_mode.is_some()
-                        || self.appearance_selected_slot.is_some())),
+            self.appearance_window.is_some()
+                && (self.appearance_naming_mode.is_some()
+                    || self.appearance_selected_slot.is_some()),
             self.show_settings && self.settings_tab == SettingsTab::Plugins,
         )
     }
@@ -1937,8 +1905,6 @@ impl App {
                 | Message::SeekCommit(_)
                 | Message::VolumeChanged(..)
                 | Message::SettingsEqBandChanged(_, _, _)
-                | Message::SettingsColorSvChanged(..)
-                | Message::SettingsColorHueChanged(..)
                 | Message::SettingsUiFontScaleChanged(_)
                 | Message::SettingsDesktopLyricsFontChanged(_)
                 | Message::AppearanceBgReady(..)
@@ -1971,35 +1937,6 @@ impl App {
             self.rebuild_list_cache();
         }
         task
-    }
-
-    /// 常规页快捷主题色设置：若当前轨激活了自定义方案则同步写入其 `colors.accent`，否则改全局 `accent_color`
-    fn set_quick_accent(&mut self, hex: &str, persist: bool) {
-        let norm = crate::utils::accent::normalize_accent(hex);
-        let is_dark = self.effective_is_dark();
-        if let Some(id) = self
-            .state
-            .appearance
-            .active_profile_id(is_dark)
-            .map(str::to_string)
-        {
-            if let Some(prof) = self.state.appearance.find_profile_mut(&id) {
-                if norm == "default" {
-                    prof.colors.accent = None;
-                } else {
-                    prof.colors.accent = Some(norm);
-                }
-            }
-        } else {
-            self.state.accent_color = norm;
-        }
-        if persist {
-            self.refresh_visuals();
-            storage::save_state_async(self.state.to_persisted());
-        } else {
-            self.palette = self.resolve_current_palette();
-            self.push_desktop_lyrics_snapshot();
-        }
     }
 
     fn handle_message(&mut self, message: Message) -> Task<Message> {
@@ -2282,9 +2219,6 @@ impl App {
                 if !self.show_settings {
                     self.eq_saving_preset = false;
                     self.eq_preset_error = None;
-                    if self.color_picker_open {
-                        let _ = self.handle_message(Message::SettingsColorPickerCancel);
-                    }
                 } else {
                     self.settings_tab = SettingsTab::General;
                     return self.maybe_load_system_fonts();
@@ -2890,25 +2824,15 @@ impl App {
                 if Some(win_id) != self.main_window {
                     return Task::none();
                 }
-                // 设置页弹窗打开时，触摸非弹窗区域（含遮罩、标题栏或控制栏）立即关闭弹窗
-                if self.show_settings && (self.font_picker_open || self.color_picker_open) {
+                // 设置页字体弹窗打开时，触摸非弹窗区域（含遮罩、标题栏或控制栏）立即关闭弹窗
+                if self.show_settings && self.font_picker_open {
                     let body_top = 40.0_f32;
                     let body_h = (self.window_size.height - 116.0).max(200.0);
                     let cx = self.window_size.width * 0.5;
                     let cy = body_top + body_h * 0.5;
-                    let (half_w, half_h) = if self.font_picker_open {
-                        (204.0_f32, 220.0_f32)
-                    } else {
-                        (152.0_f32, 162.0_f32)
-                    };
-                    let outside_modal = (pt.x - cx).abs() > half_w || (pt.y - cy).abs() > half_h;
+                    let outside_modal = (pt.x - cx).abs() > 204.0 || (pt.y - cy).abs() > 220.0;
                     if outside_modal {
-                        if self.font_picker_open {
-                            self.font_picker_open = false;
-                        }
-                        if self.color_picker_open {
-                            let _ = self.handle_message(Message::SettingsColorPickerCancel);
-                        }
+                        self.font_picker_open = false;
                         return Task::none();
                     }
                 }
@@ -3264,9 +3188,6 @@ impl App {
                 self.show_settings = self.state.toggle_full_lyrics(self.show_settings);
                 if !self.show_settings {
                     self.font_picker_open = false;
-                    if self.color_picker_open {
-                        let _ = self.handle_message(Message::SettingsColorPickerCancel);
-                    }
                 }
                 self.sync_panel_targets(true);
                 Task::none()
@@ -3383,9 +3304,6 @@ impl App {
                 if tab != SettingsTab::Shortcuts {
                     self.cancel_shortcut_recording();
                 }
-                if self.color_picker_open {
-                    let _ = self.handle_message(Message::SettingsColorPickerCancel);
-                }
                 if tab == SettingsTab::DefaultApps {
                     self.default_apps_status = default_apps::get_default_app_status();
                 } else if tab == SettingsTab::General {
@@ -3399,9 +3317,6 @@ impl App {
                 self.eq_saving_preset = false;
                 self.eq_preset_error = None;
                 self.cancel_shortcut_recording();
-                if self.color_picker_open {
-                    let _ = self.handle_message(Message::SettingsColorPickerCancel);
-                }
                 Task::none()
             }
             Message::SettingsSetTheme(mode) => {
@@ -3437,7 +3352,6 @@ impl App {
                 Task::none()
             }
             Message::SettingsOpenFontPicker => {
-                self.color_picker_open = false;
                 self.font_picker_open = true;
                 self.font_search.clear();
                 self.rebuild_filtered_fonts_cache();
@@ -3453,100 +3367,6 @@ impl App {
             Message::SettingsFontSearchInput(q) => {
                 self.font_search = q;
                 self.rebuild_filtered_fonts_cache();
-                Task::none()
-            }
-            Message::SettingsSetAccent(hex) => {
-                self.color_picker_open = false;
-                self.color_picker_original_accent = None;
-                self.color_picker_dragging_sv = false;
-                self.color_picker_dragging_hue = false;
-                self.set_quick_accent(&hex, true);
-                Task::none()
-            }
-            Message::SettingsPickCustomAccent => {
-                if self.color_picker_open {
-                    return self.update(Message::SettingsColorPickerCancel);
-                }
-                self.color_picker_open = true;
-                self.color_picker_original_accent = Some(self.effective_accent_hex());
-                self.color_picker_dragging_sv = false;
-                self.color_picker_dragging_hue = false;
-                let cur = self.effective_accent_hex();
-                let init_hex = if cur == "default" {
-                    "#8b5cf6".to_string()
-                } else {
-                    cur
-                };
-                self.color_picker_hsv = settings_view::hex_to_hsv(&init_hex);
-                self.color_picker_hex = init_hex;
-                Task::none()
-            }
-            Message::SettingsColorSvChanged(s, v, dragging) => {
-                self.color_picker_dragging_sv = dragging;
-                let (h, _, _) = self.color_picker_hsv;
-                self.color_picker_hsv = (h, s.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
-                let hex = settings_view::hsv_to_hex(
-                    self.color_picker_hsv.0,
-                    self.color_picker_hsv.1,
-                    self.color_picker_hsv.2,
-                );
-                self.color_picker_hex = hex.clone();
-                // 仅实时预览，不落盘；需点击勾选确认后才正式保存
-                self.set_quick_accent(&hex, false);
-                Task::none()
-            }
-            Message::SettingsColorHueChanged(h, dragging) => {
-                self.color_picker_dragging_hue = dragging;
-                let (_, s, v) = self.color_picker_hsv;
-                self.color_picker_hsv = (h.rem_euclid(360.0), s, v);
-                let hex = settings_view::hsv_to_hex(
-                    self.color_picker_hsv.0,
-                    self.color_picker_hsv.1,
-                    self.color_picker_hsv.2,
-                );
-                self.color_picker_hex = hex.clone();
-                // 仅实时预览，不落盘；需点击勾选确认后才正式保存
-                self.set_quick_accent(&hex, false);
-                Task::none()
-            }
-            Message::SettingsColorHexInput(raw) => {
-                let cleaned: String = raw.chars().take(7).collect();
-                self.color_picker_hex = cleaned.clone();
-                let trimmed = cleaned.trim();
-                let candidate = if trimmed.starts_with('#') {
-                    trimmed.to_string()
-                } else {
-                    format!("#{trimmed}")
-                };
-                if candidate.len() == 7 && candidate[1..].chars().all(|c| c.is_ascii_hexdigit()) {
-                    let norm = crate::utils::accent::normalize_accent(&candidate);
-                    self.color_picker_hsv = settings_view::hex_to_hsv(&norm);
-                    self.set_quick_accent(&norm, false);
-                }
-                Task::none()
-            }
-            Message::SettingsColorPickerConfirm => {
-                let hex = settings_view::hsv_to_hex(
-                    self.color_picker_hsv.0,
-                    self.color_picker_hsv.1,
-                    self.color_picker_hsv.2,
-                );
-                self.color_picker_open = false;
-                self.color_picker_original_accent = None;
-                self.color_picker_dragging_sv = false;
-                self.color_picker_dragging_hue = false;
-                self.set_quick_accent(&hex, true);
-                Task::none()
-            }
-            Message::SettingsColorPickerCancel => {
-                let orig = self.color_picker_original_accent.take();
-                self.color_picker_open = false;
-                self.color_picker_dragging_sv = false;
-                self.color_picker_dragging_hue = false;
-                if let Some(orig_hex) = orig {
-                    self.set_quick_accent(&orig_hex, false);
-                }
-                self.refresh_visuals();
                 Task::none()
             }
             Message::SettingsSetCloseToTray(val) => {
@@ -4196,10 +4016,7 @@ impl App {
                 Task::none()
             }
             Message::AppearanceSelectProfile(profile_id) => {
-                let base = self.studio_base();
-                self.state
-                    .appearance
-                    .set_active_profile_id(base, profile_id);
+                self.state.appearance.set_active_profile_id(profile_id);
                 self.clear_studio_naming();
                 self.refresh_visuals();
                 if let Some(slot) = self.appearance_selected_slot {
@@ -4219,32 +4036,23 @@ impl App {
             }
             Message::AppearanceStartCreate => {
                 self.appearance_naming_mode = Some(AppearanceNamingMode::Creating);
-                self.appearance_name_input =
-                    self.state
-                        .appearance
-                        .unique_profile_name(if self.studio_base().is_dark() {
-                            self.texts.appearance_default_dark
-                        } else {
-                            self.texts.appearance_default_light
-                        });
+                self.appearance_name_input = self
+                    .state
+                    .appearance
+                    .unique_profile_name(self.texts.appearance_custom_prefix);
                 self.appearance_name_error = None;
                 text_input::focus(studio_profile_name_input_id())
             }
             Message::AppearanceStartSaveAs => {
-                let base = self.studio_base();
                 let seed = self
                     .state
                     .appearance
-                    .active_profile(base.is_dark())
+                    .active_profile()
                     .map(|p| format!("{} {}", p.name, self.texts.appearance_copy_suffix))
                     .unwrap_or_else(|| {
                         self.state
                             .appearance
-                            .unique_profile_name(if base.is_dark() {
-                                self.texts.appearance_default_dark
-                            } else {
-                                self.texts.appearance_default_light
-                            })
+                            .unique_profile_name(self.texts.appearance_custom_prefix)
                     });
                 self.appearance_naming_mode = Some(AppearanceNamingMode::SavingAs);
                 self.appearance_name_input = seed;
@@ -4252,8 +4060,7 @@ impl App {
                 text_input::focus(studio_profile_name_input_id())
             }
             Message::AppearanceStartRename => {
-                let base = self.studio_base();
-                if let Some(prof) = self.state.appearance.active_profile(base.is_dark()) {
+                if let Some(prof) = self.state.appearance.active_profile() {
                     let id = prof.id.clone();
                     let name = prof.name.clone();
                     self.appearance_naming_mode = Some(AppearanceNamingMode::Renaming(id));
@@ -4274,15 +4081,14 @@ impl App {
                 Task::none()
             }
             Message::AppearanceDeleteProfile => {
-                let base = self.studio_base();
                 if let Some(id) = self
                     .state
                     .appearance
-                    .active_profile_id(base.is_dark())
+                    .active_profile_id()
                     .map(str::to_string)
                 {
                     self.state.appearance.profiles.retain(|p| p.id != id);
-                    self.state.appearance.set_active_profile_id(base, None);
+                    self.state.appearance.set_active_profile_id(None);
                     self.clear_studio_naming();
                     self.refresh_visuals();
                     if let Some(slot) = self.appearance_selected_slot {
@@ -4294,16 +4100,15 @@ impl App {
                 Task::none()
             }
             Message::AppearanceResetCurrentProfile => {
-                let base = self.studio_base();
+                let is_dark = self.studio_base().is_dark();
                 if let Some(id) = self
                     .state
                     .appearance
-                    .active_profile_id(base.is_dark())
+                    .active_profile_id()
                     .map(str::to_string)
                 {
                     if let Some(prof) = self.state.appearance.find_profile_mut(&id) {
-                        prof.background = crate::models::AppearanceBackgroundConfig::default();
-                        prof.colors.clear_all();
+                        prof.variant_mut(is_dark).reset();
                     }
                     self.refresh_visuals();
                     if let Some(slot) = self.appearance_selected_slot {
@@ -4315,6 +4120,7 @@ impl App {
                 Task::none()
             }
             Message::AppearanceSetBgMode(mode) => {
+                let is_dark = self.studio_base().is_dark();
                 let id = match self.ensure_editable_profile_for_studio() {
                     Ok(id) => id,
                     Err(err) => {
@@ -4323,7 +4129,7 @@ impl App {
                     }
                 };
                 if let Some(prof) = self.state.appearance.find_profile_mut(&id) {
-                    prof.background.mode = mode;
+                    prof.variant_mut(is_dark).background.mode = mode;
                 }
                 self.refresh_visuals();
                 storage::save_state_async(self.state.to_persisted());
@@ -4340,6 +4146,7 @@ impl App {
                 Message::AppearanceBgImagePicked,
             ),
             Message::AppearanceBgImagePicked(Some(path)) => {
+                let is_dark = self.studio_base().is_dark();
                 let id = match self.ensure_editable_profile_for_studio() {
                     Ok(id) => id,
                     Err(err) => {
@@ -4348,8 +4155,9 @@ impl App {
                     }
                 };
                 if let Some(prof) = self.state.appearance.find_profile_mut(&id) {
-                    prof.background.mode = BackgroundMode::Image;
-                    prof.background.image_path = Some(path);
+                    let bg = &mut prof.variant_mut(is_dark).background;
+                    bg.mode = BackgroundMode::Image;
+                    bg.image_path = Some(path);
                 }
                 self.refresh_visuals();
                 storage::save_state_async(self.state.to_persisted());
@@ -4362,6 +4170,7 @@ impl App {
                 self.sync_appearance_background()
             }
             Message::AppearanceBgBlurChanged(blur) => {
+                let is_dark = self.studio_base().is_dark();
                 let id = match self.ensure_editable_profile_for_studio() {
                     Ok(id) => id,
                     Err(err) => {
@@ -4370,7 +4179,7 @@ impl App {
                     }
                 };
                 if let Some(prof) = self.state.appearance.find_profile_mut(&id) {
-                    prof.background.blur = blur.clamp(0.0, 40.0);
+                    prof.variant_mut(is_dark).background.blur = blur.clamp(0.0, 40.0);
                 }
                 self.appearance_bg_debounce = Some(Instant::now() + Duration::from_millis(120));
                 Task::none()
@@ -4381,6 +4190,7 @@ impl App {
                 self.sync_appearance_background()
             }
             Message::AppearanceBgScrimChanged(scrim) => {
+                let is_dark = self.studio_base().is_dark();
                 let id = match self.ensure_editable_profile_for_studio() {
                     Ok(id) => id,
                     Err(err) => {
@@ -4389,7 +4199,7 @@ impl App {
                     }
                 };
                 if let Some(prof) = self.state.appearance.find_profile_mut(&id) {
-                    prof.background.scrim = scrim.clamp(0.0, 0.85);
+                    prof.variant_mut(is_dark).background.scrim = scrim.clamp(0.0, 0.85);
                 }
                 self.appearance_bg_debounce = Some(Instant::now() + Duration::from_millis(120));
                 Task::none()
@@ -4400,6 +4210,7 @@ impl App {
                 self.sync_appearance_background()
             }
             Message::AppearancePanelOpacityChanged(op) => {
+                let is_dark = self.studio_base().is_dark();
                 let id = match self.ensure_editable_profile_for_studio() {
                     Ok(id) => id,
                     Err(err) => {
@@ -4408,7 +4219,7 @@ impl App {
                     }
                 };
                 if let Some(prof) = self.state.appearance.find_profile_mut(&id) {
-                    prof.background.panel_opacity = op.clamp(0.25, 1.0);
+                    prof.variant_mut(is_dark).background.panel_opacity = op.clamp(0.25, 1.0);
                 }
                 self.palette = self.resolve_current_palette();
                 self.cached_iced_theme = self.palette.to_iced_theme();
@@ -4438,15 +4249,15 @@ impl App {
                 Task::none()
             }
             Message::AppearanceResetColorSlot(slot) => {
-                let base = self.studio_base();
+                let is_dark = self.studio_base().is_dark();
                 if let Some(id) = self
                     .state
                     .appearance
-                    .active_profile_id(base.is_dark())
+                    .active_profile_id()
                     .map(str::to_string)
                 {
                     if let Some(prof) = self.state.appearance.find_profile_mut(&id) {
-                        prof.colors.set(slot, None);
+                        prof.variant_mut(is_dark).colors.set(slot, None);
                     }
                     self.refresh_visuals();
                     if self.appearance_selected_slot == Some(slot) {
@@ -4464,7 +4275,7 @@ impl App {
                 self.appearance_picker_dragging_sv = dragging;
                 let (h, _, _) = self.appearance_picker_hsv;
                 self.appearance_picker_hsv = (h, s.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
-                let hex = settings_view::hsv_to_hex(
+                let hex = crate::ui::widgets::color_picker::hsv_to_hex(
                     self.appearance_picker_hsv.0,
                     self.appearance_picker_hsv.1,
                     self.appearance_picker_hsv.2,
@@ -4477,7 +4288,7 @@ impl App {
                 self.appearance_picker_dragging_hue = dragging;
                 let (_, s, v) = self.appearance_picker_hsv;
                 self.appearance_picker_hsv = (h.rem_euclid(360.0), s, v);
-                let hex = settings_view::hsv_to_hex(
+                let hex = crate::ui::widgets::color_picker::hsv_to_hex(
                     self.appearance_picker_hsv.0,
                     self.appearance_picker_hsv.1,
                     self.appearance_picker_hsv.2,
@@ -4496,37 +4307,32 @@ impl App {
                     format!("#{trimmed}")
                 };
                 if let Some(norm) = crate::utils::accent::normalize_hex_rgba(&candidate) {
-                    self.appearance_picker_hsv = settings_view::hex_to_hsv(&norm[..7]);
+                    self.appearance_picker_hsv =
+                        crate::ui::widgets::color_picker::hex_to_hsv(&norm[..7]);
                     self.apply_studio_slot_color(norm, true);
                 }
                 Task::none()
             }
             Message::AppearanceColorPresetAccent(hex) => {
-                self.appearance_picker_hsv = settings_view::hex_to_hsv(&hex);
+                self.appearance_picker_hsv = crate::ui::widgets::color_picker::hex_to_hsv(&hex);
                 self.appearance_picker_hex = hex.clone();
                 self.apply_studio_slot_color(hex, true);
                 Task::none()
             }
             Message::AppearanceExportJson => {
-                let base = self.studio_base();
                 let prof = self
                     .state
                     .appearance
-                    .active_profile(base.is_dark())
+                    .active_profile()
                     .cloned()
                     .unwrap_or_else(|| {
-                        let name = if base.is_dark() {
-                            self.texts.appearance_default_dark
-                        } else {
-                            self.texts.appearance_default_light
-                        };
                         let mut p = crate::models::AppearanceProfile::new_default(
                             crate::models::create_profile_id(),
-                            name.to_string(),
-                            base,
+                            self.texts.appearance_default_profile.to_string(),
                         );
                         if self.state.accent_color != "default" {
-                            p.colors.accent = Some(self.state.accent_color.clone());
+                            p.dark.colors.accent = Some(self.state.accent_color.clone());
+                            p.light.colors.accent = Some(self.state.accent_color.clone());
                         }
                         p
                     });
@@ -4589,12 +4395,13 @@ impl App {
                 if self.state.appearance.is_name_taken(&prof.name, None) {
                     prof.name = self.state.appearance.unique_profile_name(&prof.name);
                 }
-                let base = prof.base;
                 let id = prof.id.clone();
                 self.state.appearance.profiles.push(prof);
-                self.state.appearance.set_active_profile_id(base, Some(id));
-                self.appearance_preview_base = Some(base);
+                self.state.appearance.set_active_profile_id(Some(id));
                 self.refresh_visuals();
+                if let Some(slot) = self.appearance_selected_slot {
+                    self.sync_studio_picker_to_slot(slot);
+                }
                 storage::save_state_async(self.state.to_persisted());
                 self.show_toast(self.texts.appearance_import_ok.to_string(), "success");
                 self.sync_appearance_background()
@@ -5184,8 +4991,6 @@ impl App {
                         return self.update(Message::SidebarCancelRename);
                     } else if self.creating_playlist {
                         return self.update(Message::SidebarCancelCreate);
-                    } else if self.color_picker_open {
-                        return self.update(Message::SettingsColorPickerCancel);
                     } else if self.font_picker_open {
                         return self.update(Message::SettingsCloseFontPicker);
                     } else if self.show_settings {

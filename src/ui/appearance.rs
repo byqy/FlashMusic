@@ -125,10 +125,9 @@ impl App {
             .unwrap_or_else(|| AppearanceBase::from_is_dark(self.effective_is_dark()))
     }
 
-    /// 确保当前轨存在可编辑的自定义方案：若当前处于内置默认上，自动克隆新建并激活
+    /// 确保存在可编辑的自定义方案：若当前处于内置默认上，自动新建一套深浅通用方案并激活
     pub(super) fn ensure_editable_profile_for_studio(&mut self) -> Result<String, &'static str> {
-        let base = self.studio_base();
-        if let Some(id) = self.state.appearance.active_profile_id(base.is_dark()) {
+        if let Some(id) = self.state.appearance.active_profile_id() {
             let id = id.to_string();
             if self.state.appearance.find_profile(&id).is_some() {
                 return Ok(id);
@@ -137,25 +136,24 @@ impl App {
         if self.state.appearance.profiles.len() >= MAX_APPEARANCE_PROFILES {
             return Err(self.texts.appearance_profile_limit);
         }
-        let prefix = if base.is_dark() {
-            self.texts.appearance_default_dark
-        } else {
-            self.texts.appearance_default_light
-        };
-        let name = self.state.appearance.unique_profile_name(prefix);
-        let mut prof = AppearanceProfile::new_default(create_profile_id(), name, base);
+        let name = self
+            .state
+            .appearance
+            .unique_profile_name(self.texts.appearance_custom_prefix);
+        let mut prof = AppearanceProfile::new_default(create_profile_id(), name);
         if self.state.accent_color != "default" {
-            prof.colors.accent = Some(self.state.accent_color.clone());
+            prof.dark.colors.accent = Some(self.state.accent_color.clone());
+            prof.light.colors.accent = Some(self.state.accent_color.clone());
         }
         let id = prof.id.clone();
         self.state.appearance.profiles.push(prof);
         self.state
             .appearance
-            .set_active_profile_id(base, Some(id.clone()));
+            .set_active_profile_id(Some(id.clone()));
         Ok(id)
     }
 
-    /// 异步同步当前激活外观方案的背景图（纯色/托盘态立即释放内存，壁纸使用文件签名去重）
+    /// 异步同步当前激活外观方案在当前深/浅态下的背景图（纯色/托盘态立即释放内存，壁纸使用文件签名去重）
     pub(super) fn sync_appearance_background(&mut self) -> Task<Message> {
         // 主窗最小化到托盘时立即释放背景纹理，保住 10~15 MB 托盘常驻内存
         if self.main_window.is_none() {
@@ -164,15 +162,20 @@ impl App {
             return Task::none();
         }
         let is_dark = self.effective_is_dark();
-        let Some(prof) = self.state.appearance.active_profile(is_dark) else {
+        let Some(variant) = self
+            .state
+            .appearance
+            .active_profile()
+            .map(|p| p.variant(is_dark))
+        else {
             self.bg_load_gen = self.bg_load_gen.wrapping_add(1);
             self.active_bg_handle = None;
             return Task::none();
         };
-        let blur = prof.background.blur;
-        let scrim = prof.background.scrim;
-        let mode = prof.background.mode;
-        let img_path_opt = prof.background.image_path.clone();
+        let blur = variant.background.blur;
+        let scrim = variant.background.scrim;
+        let mode = variant.background.mode;
+        let img_path_opt = variant.background.image_path.clone();
 
         let target_path: Option<PathBuf> = match mode {
             BackgroundMode::Solid => None,
@@ -227,8 +230,8 @@ impl App {
     pub(super) fn sync_studio_picker_to_slot(&mut self, slot: ColorSlot) {
         let col = self.palette.resolved_slot_color(slot);
         let hex = self
-            .active_appearance_profile()
-            .and_then(|p| p.colors.get(slot))
+            .active_appearance_variant()
+            .and_then(|v| v.colors.get(slot))
             .map(|s| s.to_string())
             .unwrap_or_else(|| color_to_hex(col));
         let rgb_hex = if hex.len() >= 7 { &hex[..7] } else { "#8b5cf6" };
@@ -236,11 +239,12 @@ impl App {
         self.appearance_picker_hex = hex;
     }
 
-    /// 将浮窗取色器颜色写入当前选中色槽（必要时自动基于默认新建可编辑方案）
+    /// 将浮窗取色器颜色写入当前方案当前模式的选中色槽（必要时自动新建通用方案）
     pub(super) fn apply_studio_slot_color(&mut self, hex: String, persist: bool) {
         let Some(slot) = self.appearance_selected_slot else {
             return;
         };
+        let is_dark = self.studio_base().is_dark();
         let id = match self.ensure_editable_profile_for_studio() {
             Ok(id) => id,
             Err(err) => {
@@ -249,7 +253,7 @@ impl App {
             }
         };
         if let Some(prof) = self.state.appearance.find_profile_mut(&id) {
-            prof.colors.set(slot, Some(hex));
+            prof.variant_mut(is_dark).colors.set(slot, Some(hex));
         }
         self.palette = self.resolve_current_palette();
         self.cached_iced_theme = self.palette.to_iced_theme();
@@ -285,20 +289,20 @@ impl App {
             self.appearance_name_error = Some(self.texts.appearance_name_exists);
             return Task::none();
         }
-        let base = self.studio_base();
         match mode {
             AppearanceNamingMode::Creating => {
                 if self.state.appearance.profiles.len() >= MAX_APPEARANCE_PROFILES {
                     self.appearance_name_error = Some(self.texts.appearance_profile_limit);
                     return Task::none();
                 }
-                let mut prof = AppearanceProfile::new_default(create_profile_id(), name, base);
+                let mut prof = AppearanceProfile::new_default(create_profile_id(), name);
                 if self.state.accent_color != "default" {
-                    prof.colors.accent = Some(self.state.accent_color.clone());
+                    prof.dark.colors.accent = Some(self.state.accent_color.clone());
+                    prof.light.colors.accent = Some(self.state.accent_color.clone());
                 }
                 let id = prof.id.clone();
                 self.state.appearance.profiles.push(prof);
-                self.state.appearance.set_active_profile_id(base, Some(id));
+                self.state.appearance.set_active_profile_id(Some(id));
             }
             AppearanceNamingMode::SavingAs => {
                 if self.state.appearance.profiles.len() >= MAX_APPEARANCE_PROFILES {
@@ -308,22 +312,22 @@ impl App {
                 let mut prof = self
                     .state
                     .appearance
-                    .active_profile(base.is_dark())
+                    .active_profile()
                     .cloned()
                     .unwrap_or_else(|| {
                         let mut p =
-                            AppearanceProfile::new_default(create_profile_id(), name.clone(), base);
+                            AppearanceProfile::new_default(create_profile_id(), name.clone());
                         if self.state.accent_color != "default" {
-                            p.colors.accent = Some(self.state.accent_color.clone());
+                            p.dark.colors.accent = Some(self.state.accent_color.clone());
+                            p.light.colors.accent = Some(self.state.accent_color.clone());
                         }
                         p
                     });
                 prof.id = create_profile_id();
                 prof.name = name;
-                prof.base = base;
                 let id = prof.id.clone();
                 self.state.appearance.profiles.push(prof);
-                self.state.appearance.set_active_profile_id(base, Some(id));
+                self.state.appearance.set_active_profile_id(Some(id));
             }
             AppearanceNamingMode::Renaming(id) => {
                 if let Some(prof) = self.state.appearance.find_profile_mut(&id) {

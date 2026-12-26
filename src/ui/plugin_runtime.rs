@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use iced::Task;
 
 use crate::i18n::{resolve_language, texts};
-use crate::models::AppearanceProfile;
+use crate::models::{AppearanceProfile, AppearanceVariant};
 use crate::services::plugins::{
     self, resolve_plugin_config, validate_import_audio_path, validate_lyric_content,
     validate_pending_download_path, HostEffect, PluginHook, PluginHostContext, PluginModalSchema,
@@ -250,11 +250,15 @@ impl App {
         }
     }
 
-    /// 当前生效深/浅轨绑定的自定义外观方案（None 表示使用内置默认）
+    /// 当前启用的自定义外观方案（深浅通用，None 表示使用内置默认）
     pub(super) fn active_appearance_profile(&self) -> Option<&AppearanceProfile> {
-        self.state
-            .appearance
-            .active_profile(self.effective_is_dark())
+        self.state.appearance.active_profile()
+    }
+
+    /// 当前深浅态对应的外观变体
+    pub(super) fn active_appearance_variant(&self) -> Option<&AppearanceVariant> {
+        self.active_appearance_profile()
+            .map(|p| p.variant(self.effective_is_dark()))
     }
 
     /// 按当前外观模式与活跃方案解析最终色板
@@ -273,11 +277,11 @@ impl App {
         )
     }
 
-    /// 当前实际生效的强调色十六进制值（自定义方案优先于全局 `accent_color`）
+    /// 当前实际生效的强调色十六进制值（自定义方案变体优先于全局 `accent_color`）
     pub(super) fn effective_accent_hex(&self) -> String {
         if let Some(hex) = self
-            .active_appearance_profile()
-            .and_then(|p| p.colors.accent.as_deref())
+            .active_appearance_variant()
+            .and_then(|v| v.colors.accent.as_deref())
             .filter(|h| crate::utils::accent::parse_hex_rgba(h).is_some())
         {
             return hex.to_string();

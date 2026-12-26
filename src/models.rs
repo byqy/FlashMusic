@@ -505,7 +505,29 @@ impl AppearanceColorOverrides {
     }
 }
 
-/// 单个自定义外观方案
+/// 单个外观模式的背景与颜色配置变体（同一套方案内同时拥有深色与浅色两份变体）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppearanceVariant {
+    #[serde(default)]
+    pub background: AppearanceBackgroundConfig,
+    #[serde(default)]
+    pub colors: AppearanceColorOverrides,
+}
+
+impl AppearanceVariant {
+    pub fn normalize(&mut self) {
+        self.background.normalize();
+        self.colors.normalize();
+    }
+
+    pub fn reset(&mut self) {
+        self.background = AppearanceBackgroundConfig::default();
+        self.colors.clear_all();
+    }
+}
+
+/// 单个自定义外观方案（深色与浅色外观通用，内部各自独立保存深/浅两套变体）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppearanceProfile {
@@ -514,29 +536,68 @@ pub struct AppearanceProfile {
     #[serde(default)]
     pub name: String,
     #[serde(default)]
-    pub base: AppearanceBase,
+    pub dark: AppearanceVariant,
     #[serde(default)]
-    pub background: AppearanceBackgroundConfig,
-    #[serde(default)]
-    pub colors: AppearanceColorOverrides,
+    pub light: AppearanceVariant,
+    // 兼容旧版单轨方案的反序列化字段（normalize 时自动迁入 dark 或 light）
+    #[serde(default, skip_serializing, rename = "base")]
+    legacy_base: Option<AppearanceBase>,
+    #[serde(default, skip_serializing, rename = "background")]
+    legacy_background: Option<AppearanceBackgroundConfig>,
+    #[serde(default, skip_serializing, rename = "colors")]
+    legacy_colors: Option<AppearanceColorOverrides>,
 }
 
 impl AppearanceProfile {
-    pub fn new_default(id: String, name: String, base: AppearanceBase) -> Self {
+    pub fn new_default(id: String, name: String) -> Self {
         Self {
             id,
             name,
-            base,
-            background: AppearanceBackgroundConfig::default(),
-            colors: AppearanceColorOverrides::default(),
+            dark: AppearanceVariant::default(),
+            light: AppearanceVariant::default(),
+            legacy_base: None,
+            legacy_background: None,
+            legacy_colors: None,
+        }
+    }
+
+    pub fn variant(&self, is_dark: bool) -> &AppearanceVariant {
+        if is_dark {
+            &self.dark
+        } else {
+            &self.light
+        }
+    }
+
+    pub fn variant_mut(&mut self, is_dark: bool) -> &mut AppearanceVariant {
+        if is_dark {
+            &mut self.dark
+        } else {
+            &mut self.light
         }
     }
 
     pub fn normalize(&mut self) {
         self.id = self.id.trim().to_string();
         self.name = self.name.trim().chars().take(48).collect();
-        self.background.normalize();
-        self.colors.normalize();
+        if self.legacy_background.is_some() || self.legacy_colors.is_some() {
+            let target_dark = self
+                .legacy_base
+                .take()
+                .unwrap_or(AppearanceBase::Dark)
+                .is_dark();
+            let legacy_bg = self.legacy_background.take();
+            let legacy_colors = self.legacy_colors.take();
+            let target = self.variant_mut(target_dark);
+            if let Some(bg) = legacy_bg {
+                target.background = bg;
+            }
+            if let Some(colors) = legacy_colors {
+                target.colors = colors;
+            }
+        }
+        self.dark.normalize();
+        self.light.normalize();
     }
 }
 
@@ -570,16 +631,19 @@ impl AppearanceExportFile {
     }
 }
 
-/// 持久化外观设置（深浅分轨独立绑定 + 多套自定义方案）
+/// 持久化外观设置（深浅通用方案列表 + 当前启用方案 ID）
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppearanceSettings {
     #[serde(default)]
-    pub active_dark_profile_id: Option<String>,
-    #[serde(default)]
-    pub active_light_profile_id: Option<String>,
+    pub active_profile_id: Option<String>,
     #[serde(default)]
     pub profiles: Vec<AppearanceProfile>,
+    // 兼容旧版双轨绑定字段（normalize 时自动迁入 active_profile_id）
+    #[serde(default, skip_serializing, rename = "activeDarkProfileId")]
+    legacy_active_dark_id: Option<String>,
+    #[serde(default, skip_serializing, rename = "activeLightProfileId")]
+    legacy_active_light_id: Option<String>,
 }
 
 impl AppearanceSettings {
@@ -595,51 +659,31 @@ impl AppearanceSettings {
         if self.profiles.len() > MAX_APPEARANCE_PROFILES {
             self.profiles.truncate(MAX_APPEARANCE_PROFILES);
         }
-        if let Some(ref id) = self.active_dark_profile_id {
-            let valid = self
-                .profiles
-                .iter()
-                .any(|p| p.id == *id && p.base == AppearanceBase::Dark);
-            if !valid {
-                self.active_dark_profile_id = None;
-            }
+        let legacy_dark = self.legacy_active_dark_id.take();
+        let legacy_light = self.legacy_active_light_id.take();
+        if self.active_profile_id.is_none() {
+            self.active_profile_id = legacy_dark
+                .filter(|id| self.profiles.iter().any(|p| p.id == *id))
+                .or_else(|| legacy_light.filter(|id| self.profiles.iter().any(|p| p.id == *id)));
         }
-        if let Some(ref id) = self.active_light_profile_id {
-            let valid = self
-                .profiles
-                .iter()
-                .any(|p| p.id == *id && p.base == AppearanceBase::Light);
-            if !valid {
-                self.active_light_profile_id = None;
+        if let Some(ref id) = self.active_profile_id {
+            if !self.profiles.iter().any(|p| p.id == *id) {
+                self.active_profile_id = None;
             }
         }
     }
 
-    pub fn active_profile_id(&self, is_dark: bool) -> Option<&str> {
-        if is_dark {
-            self.active_dark_profile_id.as_deref()
-        } else {
-            self.active_light_profile_id.as_deref()
-        }
+    pub fn active_profile_id(&self) -> Option<&str> {
+        self.active_profile_id.as_deref()
     }
 
-    pub fn active_profile(&self, is_dark: bool) -> Option<&AppearanceProfile> {
-        let id = self.active_profile_id(is_dark)?;
-        self.profiles
-            .iter()
-            .find(|p| p.id == id && p.base.is_dark() == is_dark)
+    pub fn active_profile(&self) -> Option<&AppearanceProfile> {
+        let id = self.active_profile_id()?;
+        self.profiles.iter().find(|p| p.id == id)
     }
 
-    pub fn set_active_profile_id(&mut self, base: AppearanceBase, id: Option<String>) {
-        let valid_id = id.filter(|target| {
-            self.profiles
-                .iter()
-                .any(|p| p.id == *target && p.base == base)
-        });
-        match base {
-            AppearanceBase::Dark => self.active_dark_profile_id = valid_id,
-            AppearanceBase::Light => self.active_light_profile_id = valid_id,
-        }
+    pub fn set_active_profile_id(&mut self, id: Option<String>) {
+        self.active_profile_id = id.filter(|target| self.profiles.iter().any(|p| p.id == *target));
     }
 
     pub fn find_profile(&self, id: &str) -> Option<&AppearanceProfile> {
@@ -648,14 +692,6 @@ impl AppearanceSettings {
 
     pub fn find_profile_mut(&mut self, id: &str) -> Option<&mut AppearanceProfile> {
         self.profiles.iter_mut().find(|p| p.id == id)
-    }
-
-    pub fn profiles_for_base(&self, base: AppearanceBase) -> Vec<AppearanceProfile> {
-        self.profiles
-            .iter()
-            .filter(|p| p.base == base)
-            .cloned()
-            .collect()
     }
 
     pub fn is_name_taken(&self, name: &str, exclude_id: Option<&str>) -> bool {
@@ -1079,65 +1115,61 @@ mod tests {
     }
 
     #[test]
-    fn appearance_settings_normalize_cleans_mismatched_and_invalid_entries() {
-        let mut s = AppearanceSettings {
-            active_dark_profile_id: Some("light_one".to_string()),
-            active_light_profile_id: Some("missing".to_string()),
-            profiles: vec![
-                AppearanceProfile {
-                    id: "light_one".to_string(),
-                    name: "  晨光  ".to_string(),
-                    base: AppearanceBase::Light,
-                    background: AppearanceBackgroundConfig {
-                        mode: BackgroundMode::Wallpaper,
-                        image_path: Some("   ".to_string()),
-                        blur: 999.0,
-                        scrim: -1.0,
-                        panel_opacity: f32::NAN,
+    fn appearance_settings_normalize_migrates_legacy_and_cleans_invalid_entries() {
+        let legacy_json = r##"{
+            "activeDarkProfileId": "p_light",
+            "profiles": [
+                {
+                    "id": "p_light",
+                    "name": "  晨光  ",
+                    "base": "light",
+                    "background": {
+                        "mode": "wallpaper",
+                        "imagePath": "   ",
+                        "blur": 999.0,
+                        "scrim": -1.0
                     },
-                    colors: AppearanceColorOverrides {
-                        accent: Some("#AABBCC".to_string()),
-                        bg_primary: Some("not-a-color".to_string()),
-                        ..Default::default()
-                    },
+                    "colors": {
+                        "accent": "#AABBCC",
+                        "bgPrimary": "not-a-color"
+                    }
                 },
-                AppearanceProfile {
-                    id: "light_one".to_string(),
-                    name: "重复ID".to_string(),
-                    base: AppearanceBase::Light,
-                    background: AppearanceBackgroundConfig::default(),
-                    colors: AppearanceColorOverrides::default(),
+                {
+                    "id": "p_light",
+                    "name": "重复ID"
                 },
-                AppearanceProfile::new_default(
-                    "".to_string(),
-                    "空ID".to_string(),
-                    AppearanceBase::Dark,
-                ),
-            ],
-        };
+                {
+                    "id": "",
+                    "name": "空ID"
+                }
+            ]
+        }"##;
+        let mut s: AppearanceSettings = serde_json::from_str(legacy_json).unwrap();
         s.normalize();
         assert_eq!(s.profiles.len(), 1);
-        assert_eq!(s.active_dark_profile_id, None);
-        assert_eq!(s.active_light_profile_id, None);
+        assert_eq!(s.active_profile_id.as_deref(), Some("p_light"));
         let p = &s.profiles[0];
         assert_eq!(p.name, "晨光");
-        assert_eq!(p.background.image_path, None);
-        assert_eq!(p.background.blur, 40.0);
-        assert_eq!(p.background.scrim, 0.0);
-        assert_eq!(p.background.panel_opacity, 0.78);
-        assert_eq!(p.colors.accent.as_deref(), Some("#aabbcc"));
-        assert_eq!(p.colors.bg_primary, None);
+        assert_eq!(p.light.background.mode, BackgroundMode::Wallpaper);
+        assert_eq!(p.light.background.image_path, None);
+        assert_eq!(p.light.background.blur, 40.0);
+        assert_eq!(p.light.background.scrim, 0.0);
+        assert_eq!(p.light.colors.accent.as_deref(), Some("#aabbcc"));
+        assert_eq!(p.light.colors.bg_primary, None);
+        assert_eq!(p.dark.background.mode, BackgroundMode::Solid);
+
+        // 指向不存在方案 ID 时清空
+        s.active_profile_id = Some("missing".to_string());
+        s.normalize();
+        assert_eq!(s.active_profile_id, None);
     }
 
     #[test]
     fn appearance_export_file_roundtrip_and_validation() {
-        let mut profile = AppearanceProfile::new_default(
-            "p1".to_string(),
-            "夜雾".to_string(),
-            AppearanceBase::Dark,
-        );
-        profile.background.mode = BackgroundMode::Wallpaper;
-        profile.colors.accent = Some("#38bdf8".to_string());
+        let mut profile = AppearanceProfile::new_default("p1".to_string(), "夜雾".to_string());
+        profile.dark.background.mode = BackgroundMode::Wallpaper;
+        profile.dark.colors.accent = Some("#38bdf8".to_string());
+        profile.light.colors.accent = Some("#0284c7".to_string());
         let file = AppearanceExportFile::from_profile(profile.clone());
         let json = serde_json::to_string(&file).unwrap();
         let mut decoded: AppearanceExportFile = serde_json::from_str(&json).unwrap();

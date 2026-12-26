@@ -67,27 +67,6 @@ pub fn pure_hue_color(h: f32) -> Color {
     Color::from_rgb(r, g, b)
 }
 
-/// 彩虹圆环色相转 Color（柔和饱和度）
-pub fn hue_to_color(h: f32) -> Color {
-    let c = 0.85_f32;
-    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
-    let m = 0.12_f32;
-    let (r, g, b) = if h < 60.0 {
-        (c, x, 0.0)
-    } else if h < 120.0 {
-        (x, c, 0.0)
-    } else if h < 180.0 {
-        (0.0, c, x)
-    } else if h < 240.0 {
-        (0.0, x, c)
-    } else if h < 300.0 {
-        (x, 0.0, c)
-    } else {
-        (c, 0.0, x)
-    };
-    Color::from_rgb(r + m, g + m, b + m)
-}
-
 #[derive(Default)]
 pub struct PickerDragState {
     mouse_down: bool,

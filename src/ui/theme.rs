@@ -51,7 +51,7 @@ impl UiPalette {
         Self::resolve_with_profile(theme_mode, system_dark, accent_color, None, None)
     }
 
-    /// 结合内置深/浅自定义外观方案解析最终色板
+    /// 结合内置自定义外观方案解析最终色板（同一方案自动按当前深浅态取对应变体）
     pub fn resolve_with_profile(
         theme_mode: &str,
         system_dark: bool,
@@ -59,15 +59,15 @@ impl UiPalette {
         profile: Option<&AppearanceProfile>,
         preview_dark_override: Option<bool>,
     ) -> Self {
-        let base_dark = preview_dark_override.unwrap_or(match theme_mode {
+        let is_dark = preview_dark_override.unwrap_or(match theme_mode {
             "dark" => true,
             "light" => false,
             _ => system_dark,
         });
-        let is_dark = profile.map(|p| p.base.is_dark()).unwrap_or(base_dark);
+        let variant = profile.map(|p| p.variant(is_dark));
 
-        let effective_accent = profile
-            .and_then(|p| p.colors.accent.as_deref())
+        let effective_accent = variant
+            .and_then(|v| v.colors.accent.as_deref())
             .filter(|hex| parse_hex_rgba(hex).is_some())
             .unwrap_or(accent_color);
         let vars = derive_accent_palette(effective_accent, is_dark);
@@ -147,11 +147,11 @@ impl UiPalette {
             }
         };
 
-        if let Some(prof) = profile {
-            apply_profile_colors(&mut palette, &prof.colors);
-            if prof.background.mode != BackgroundMode::Solid {
-                let op = if prof.background.panel_opacity.is_finite() {
-                    prof.background.panel_opacity.clamp(0.25, 1.0)
+        if let Some(v) = variant {
+            apply_profile_colors(&mut palette, &v.colors);
+            if v.background.mode != BackgroundMode::Solid {
+                let op = if v.background.panel_opacity.is_finite() {
+                    v.background.panel_opacity.clamp(0.25, 1.0)
                 } else {
                     0.78
                 };
@@ -543,7 +543,7 @@ pub fn tooltip_container_style(palette: UiPalette) -> impl Fn(&Theme) -> contain
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{AppearanceBackgroundConfig, AppearanceBase};
+    use crate::models::AppearanceBackgroundConfig;
 
     #[test]
     fn dark_and_light_palettes_match_design_tokens() {
@@ -560,39 +560,40 @@ mod tests {
 
     #[test]
     fn core_five_colors_derive_secondary_slots_and_advanced_overrides_win() {
-        let mut prof = AppearanceProfile::new_default(
-            "p1".to_string(),
-            "深海".to_string(),
-            AppearanceBase::Dark,
-        );
-        prof.colors.accent = Some("#22d3ee".to_string());
-        prof.colors.bg_primary = Some("#101828".to_string());
-        prof.colors.bg_panel = Some("#182236".to_string());
-        prof.colors.text_primary = Some("#f8fafc".to_string());
-        prof.colors.text_secondary = Some("#94a3b8".to_string());
+        let mut prof = AppearanceProfile::new_default("p1".to_string(), "深海".to_string());
+        prof.dark.colors.accent = Some("#22d3ee".to_string());
+        prof.dark.colors.bg_primary = Some("#101828".to_string());
+        prof.dark.colors.bg_panel = Some("#182236".to_string());
+        prof.dark.colors.text_primary = Some("#f8fafc".to_string());
+        prof.dark.colors.text_secondary = Some("#94a3b8".to_string());
         // 高级精确覆写应盖过派生值
-        prof.colors.bg_titlebar = Some("#05070d".to_string());
+        prof.dark.colors.bg_titlebar = Some("#05070d".to_string());
+        // 浅色变体独立配置，互不干扰
+        prof.light.colors.accent = Some("#0284c7".to_string());
+        prof.light.colors.bg_primary = Some("#f0f9ff".to_string());
 
-        let p = UiPalette::resolve_with_profile("light", false, "#f43f5e", Some(&prof), None);
-        assert!(p.is_dark);
-        assert_eq!(p.accent, hex_to_color("#22d3ee"));
-        assert_eq!(p.bg_primary, hex_to_color("#101828"));
-        assert_eq!(p.bg_lyrics, hex_to_color("#101828"));
-        assert_eq!(p.bg_secondary, hex_to_color("#182236"));
-        assert_eq!(p.bg_sidebar, hex_to_color("#182236"));
-        assert_eq!(p.bg_titlebar, hex_to_color("#05070d"));
-        assert_eq!(p.text_primary, hex_to_color("#f8fafc"));
-        assert_eq!(p.text_secondary, hex_to_color("#94a3b8"));
+        let p_dark = UiPalette::resolve_with_profile("dark", false, "#f43f5e", Some(&prof), None);
+        assert!(p_dark.is_dark);
+        assert_eq!(p_dark.accent, hex_to_color("#22d3ee"));
+        assert_eq!(p_dark.bg_primary, hex_to_color("#101828"));
+        assert_eq!(p_dark.bg_lyrics, hex_to_color("#101828"));
+        assert_eq!(p_dark.bg_secondary, hex_to_color("#182236"));
+        assert_eq!(p_dark.bg_sidebar, hex_to_color("#182236"));
+        assert_eq!(p_dark.bg_titlebar, hex_to_color("#05070d"));
+        assert_eq!(p_dark.text_primary, hex_to_color("#f8fafc"));
+        assert_eq!(p_dark.text_secondary, hex_to_color("#94a3b8"));
+
+        let p_light = UiPalette::resolve_with_profile("light", true, "#f43f5e", Some(&prof), None);
+        assert!(!p_light.is_dark);
+        assert_eq!(p_light.bg_primary, hex_to_color("#f0f9ff"));
+        // 浅色模式下自定义强调色会按既定规则微微压暗以保证对比度
+        assert_ne!(p_light.accent, hex_to_color("#22d3ee"));
     }
 
     #[test]
     fn wallpaper_and_image_backgrounds_apply_panel_opacity() {
-        let mut prof = AppearanceProfile::new_default(
-            "p2".to_string(),
-            "毛玻璃".to_string(),
-            AppearanceBase::Dark,
-        );
-        prof.background = AppearanceBackgroundConfig {
+        let mut prof = AppearanceProfile::new_default("p2".to_string(), "毛玻璃".to_string());
+        prof.dark.background = AppearanceBackgroundConfig {
             mode: BackgroundMode::Wallpaper,
             image_path: None,
             blur: 18.0,
@@ -607,8 +608,12 @@ mod tests {
         // 浮层弹窗最低保留 0.88 以确保可读性
         assert!((p.bg_elevated.a - 0.88).abs() < 0.01);
 
-        // 纯色背景保持完全不透明
-        prof.background.mode = BackgroundMode::Solid;
+        // 浅色变体仍为纯色，不受深色变体背景影响
+        let light = UiPalette::resolve_with_profile("light", false, "default", Some(&prof), None);
+        assert_eq!(light.bg_primary.a, 1.0);
+
+        // 深色改为纯色背景后恢复完全不透明
+        prof.dark.background.mode = BackgroundMode::Solid;
         let solid = UiPalette::resolve_with_profile("dark", false, "default", Some(&prof), None);
         assert_eq!(solid.bg_primary.a, 1.0);
     }

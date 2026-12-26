@@ -249,7 +249,6 @@ pub fn view<'a, M: Clone + 'a>(
             p,
             props.has_current_track,
             props.locate_following,
-            props.transparent_search,
             props.locate_hovered,
             search_active,
         );
@@ -541,12 +540,11 @@ fn win_ctrl_button<'a, M: Clone + 'a>(
     app_tooltip(p, btn, tip, tooltip::Position::Bottom)
 }
 
-/// 计算标题栏「定位当前播放歌曲」图标颜色（跟随时高亮为主题色；图片背景模式下按交互态跟随半透明）
+/// 计算标题栏「定位当前播放歌曲」图标颜色（跟随时高亮为主题色；全背景模式统一按交互态半透明）
 fn locate_button_color(
     p: UiPalette,
     has_current_track: bool,
     locate_following: bool,
-    transparent_search: bool,
     locate_hovered: bool,
     search_active: bool,
 ) -> Color {
@@ -558,7 +556,7 @@ fn locate_button_color(
     } else {
         p.text_secondary
     };
-    if !transparent_search || locate_hovered {
+    if locate_hovered {
         return base;
     }
     let factor = if search_active { 0.72 } else { 0.52 };
@@ -687,33 +685,24 @@ mod tests {
     fn locate_button_color_highlights_when_following() {
         let p = UiPalette::resolve("dark", true, "default");
         assert_eq!(
-            locate_button_color(p, false, false, false, false, false),
+            locate_button_color(p, false, false, false, false),
             with_alpha(p.text_tertiary, 0.35)
         );
         assert_eq!(
-            locate_button_color(p, false, true, true, true, true),
+            locate_button_color(p, false, true, true, true),
             with_alpha(p.text_tertiary, 0.35)
         );
-        // 纯色模式保持完全不透明
-        assert_eq!(
-            locate_button_color(p, true, false, false, false, false),
-            p.text_secondary
-        );
-        assert_eq!(
-            locate_button_color(p, true, true, false, false, false),
-            p.accent
-        );
-        // 图片背景模式：未悬停时随搜索框状态半透明，直接悬停时恢复不透明
-        let idle = locate_button_color(p, true, false, true, false, false);
-        let active = locate_button_color(p, true, false, true, false, true);
-        let hovered = locate_button_color(p, true, false, true, true, true);
+        // 统一按搜索框交互态半透明，直接悬停时恢复不透明
+        let idle = locate_button_color(p, true, false, false, false);
+        let active = locate_button_color(p, true, false, false, true);
+        let hovered = locate_button_color(p, true, false, true, true);
         assert!((idle.a - 0.52).abs() < 0.001);
         assert!((active.a - 0.72).abs() < 0.001);
         assert_eq!(hovered, p.text_secondary);
 
-        let follow_idle = locate_button_color(p, true, true, true, false, false);
-        let follow_active = locate_button_color(p, true, true, true, false, true);
-        let follow_hovered = locate_button_color(p, true, true, true, true, true);
+        let follow_idle = locate_button_color(p, true, true, false, false);
+        let follow_active = locate_button_color(p, true, true, false, true);
+        let follow_hovered = locate_button_color(p, true, true, true, true);
         assert!((follow_idle.a - 0.52).abs() < 0.001);
         assert!((follow_active.a - 0.72).abs() < 0.001);
         assert_eq!(follow_hovered, p.accent);

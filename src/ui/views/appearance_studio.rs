@@ -769,7 +769,7 @@ pub fn view<'a, M: Clone + 'a>(
         .padding([11, 12])
         .style(card_style(p));
 
-    // 基础 5 色卡片
+    // 基础 6 色卡片
     let mut core_col = column![section_label(p, t.appearance_core_colors)]
         .spacing(4)
         .width(Length::Fill);
@@ -807,7 +807,7 @@ pub fn view<'a, M: Clone + 'a>(
         .padding([11, 12])
         .style(card_style(p));
 
-    // 高级 16 色槽折叠区
+    // 高级 15 色槽折叠区
     let override_count = props
         .active_variant
         .map(|v| v.colors.advanced_override_count())

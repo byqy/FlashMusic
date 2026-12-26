@@ -233,7 +233,7 @@ fn apply_profile_colors(palette: &mut UiPalette, colors: &AppearanceColorOverrid
             .map(|(r, g, b, a)| Color::from_rgba8(r, g, b, a))
     };
 
-    // 第一层：核心 5 色（含自动派生）
+    // 第一层：核心 6 色（含自动派生）
     if let Some(bg) = parse(&colors.bg_primary) {
         palette.bg_primary = bg;
         palette.bg_lyrics = bg;
@@ -259,6 +259,9 @@ fn apply_profile_colors(palette: &mut UiPalette, colors: &AppearanceColorOverrid
         }
         palette.tooltip_bg = palette.bg_elevated;
     }
+    if let Some(controls) = parse(&colors.bg_controls) {
+        palette.bg_controls = controls;
+    }
     if let Some(tp) = parse(&colors.text_primary) {
         palette.text_primary = tp;
         palette.tooltip_text = tp;
@@ -269,7 +272,7 @@ fn apply_profile_colors(palette: &mut UiPalette, colors: &AppearanceColorOverrid
         palette.text_tertiary = rgb_to_color(derived);
     }
 
-    // 第二层：高级 16 色槽精确覆盖
+    // 第二层：高级 15 色槽精确覆盖
     for &slot in ADVANCED_PANEL_SLOTS
         .iter()
         .chain(ADVANCED_TEXT_SLOTS.iter())
@@ -285,7 +288,6 @@ fn apply_profile_colors(palette: &mut UiPalette, colors: &AppearanceColorOverrid
         match slot {
             ColorSlot::BgTitlebar => palette.bg_titlebar = col,
             ColorSlot::BgSidebar => palette.bg_sidebar = col,
-            ColorSlot::BgControls => palette.bg_controls = col,
             ColorSlot::BgLyrics => palette.bg_lyrics = col,
             ColorSlot::BgElevated => {
                 palette.bg_elevated = col;
@@ -579,9 +581,21 @@ mod tests {
         assert_eq!(p_dark.bg_lyrics, hex_to_color("#101828"));
         assert_eq!(p_dark.bg_secondary, hex_to_color("#182236"));
         assert_eq!(p_dark.bg_sidebar, hex_to_color("#182236"));
+        // 未显式指定 bg_controls 时保持由 bg_panel 派生
+        assert_eq!(
+            p_dark.bg_controls,
+            rgb_to_color(shade_rgb(color_to_rgb(hex_to_color("#182236")), 0.04))
+        );
         assert_eq!(p_dark.bg_titlebar, hex_to_color("#05070d"));
         assert_eq!(p_dark.text_primary, hex_to_color("#f8fafc"));
         assert_eq!(p_dark.text_secondary, hex_to_color("#94a3b8"));
+
+        // 显式指定 bg_controls 应生效，且不计入高级覆写数（仅 bg_titlebar 算高级）
+        prof.dark.colors.bg_controls = Some("#1e293b".to_string());
+        let p_dark_controls =
+            UiPalette::resolve_with_profile("dark", false, "#f43f5e", Some(&prof), None);
+        assert_eq!(p_dark_controls.bg_controls, hex_to_color("#1e293b"));
+        assert_eq!(prof.dark.colors.advanced_override_count(), 1);
 
         let p_light = UiPalette::resolve_with_profile("light", true, "#f43f5e", Some(&prof), None);
         assert!(!p_light.is_dark);

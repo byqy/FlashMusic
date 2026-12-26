@@ -312,19 +312,19 @@ impl AppearanceBackgroundConfig {
     }
 }
 
-/// 可自定义的颜色槽位（核心 5 色 + 高级 16 色）
+/// 可自定义的颜色槽位（核心 6 色 + 高级 15 色）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ColorSlot {
-    // 核心 5 色
+    // 核心 6 色
     Accent,
     BgPrimary,
+    BgControls,
     BgPanel,
     TextPrimary,
     TextSecondary,
-    // 高级：面板区域 6 项
+    // 高级：面板区域 5 项
     BgTitlebar,
     BgSidebar,
-    BgControls,
     BgLyrics,
     BgElevated,
     BgInput,
@@ -342,18 +342,18 @@ pub enum ColorSlot {
     Success,
 }
 
-pub const CORE_COLOR_SLOTS: [ColorSlot; 5] = [
+pub const CORE_COLOR_SLOTS: [ColorSlot; 6] = [
     ColorSlot::Accent,
     ColorSlot::BgPrimary,
+    ColorSlot::BgControls,
     ColorSlot::BgPanel,
     ColorSlot::TextPrimary,
     ColorSlot::TextSecondary,
 ];
 
-pub const ADVANCED_PANEL_SLOTS: [ColorSlot; 6] = [
+pub const ADVANCED_PANEL_SLOTS: [ColorSlot; 5] = [
     ColorSlot::BgTitlebar,
     ColorSlot::BgSidebar,
-    ColorSlot::BgControls,
     ColorSlot::BgLyrics,
     ColorSlot::BgElevated,
     ColorSlot::BgInput,
@@ -379,24 +379,24 @@ pub const ADVANCED_ACCENT_SLOTS: [ColorSlot; 6] = [
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppearanceColorOverrides {
-    // 核心 5 色
+    // 核心 6 色
     #[serde(default)]
     pub accent: Option<String>,
     #[serde(default)]
     pub bg_primary: Option<String>,
+    #[serde(default)]
+    pub bg_controls: Option<String>,
     #[serde(default)]
     pub bg_panel: Option<String>,
     #[serde(default)]
     pub text_primary: Option<String>,
     #[serde(default)]
     pub text_secondary: Option<String>,
-    // 高级 16 色
+    // 高级 15 色
     #[serde(default)]
     pub bg_titlebar: Option<String>,
     #[serde(default)]
     pub bg_sidebar: Option<String>,
-    #[serde(default)]
-    pub bg_controls: Option<String>,
     #[serde(default)]
     pub bg_lyrics: Option<String>,
     #[serde(default)]

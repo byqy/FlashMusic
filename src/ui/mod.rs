@@ -5113,7 +5113,9 @@ impl App {
                 self.anim_elapsed_secs = now
                     .saturating_duration_since(self.anim_started_at)
                     .as_secs_f32();
+                let prev_songs_mounted = !self.show_settings && self.panel_anim.current[1] >= 2.0;
                 self.panel_anim.tick(now, self.window_size.width);
+                let now_songs_mounted = !self.show_settings && self.panel_anim.current[1] >= 2.0;
                 self.search_anim.tick(now);
                 self.handle_fade.tick(now);
 
@@ -5213,6 +5215,9 @@ impl App {
                             }
                         }
                     }
+                }
+                if !prev_songs_mounted && now_songs_mounted {
+                    return self.restore_song_scroll_task();
                 }
                 Task::none()
             }

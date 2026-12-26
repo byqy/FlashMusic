@@ -512,7 +512,20 @@ pub enum Message {
     Noop,
 }
 
-/// FlashMusic 主应用状态载体
+/// 打开「自定义外观」时保存的主窗口与界面布局快照（关闭后精准复原）
+#[derive(Debug, Clone)]
+pub struct AppearanceStudioSessionSnapshot {
+    pub persisted_window_size: crate::models::WindowState,
+    pub native_placement: Option<win::WindowPlacementBackup>,
+    pub show_settings: bool,
+    pub settings_tab: SettingsTab,
+    pub side_content: SideContent,
+    pub main_is_lyrics: bool,
+    pub sidebar_collapsed: bool,
+    pub full_lyrics_snapshot: Option<crate::state::LayoutSnapshot>,
+}
+
+/// 通用低耦合插件状态与主应用状态载体
 pub struct App {
     pub state: PlayerState,
     pub audio: AudioEngine,
@@ -650,6 +663,8 @@ pub struct App {
     pub appearance_picker_window: Option<window::Id>,
     pub appearance_picker_hwnd: Option<isize>,
     pub appearance_picker_rel_y: Option<i32>,
+    pub appearance_session_snapshot: Option<AppearanceStudioSessionSnapshot>,
+    pub appearance_pending_studio_rect: Option<(i32, i32, i32, i32)>,
     pub focused_window: Option<window::Id>,
     pub appearance_preview_base: Option<AppearanceBase>,
     pub appearance_draft: Option<AppearanceProfile>,
@@ -914,6 +929,8 @@ impl App {
             appearance_picker_window: None,
             appearance_picker_hwnd: None,
             appearance_picker_rel_y: None,
+            appearance_session_snapshot: None,
+            appearance_pending_studio_rect: None,
             focused_window: None,
             appearance_preview_base: None,
             appearance_draft: None,
@@ -1266,6 +1283,7 @@ impl App {
                                     self.appearance_draft = None;
                                     self.appearance_bg_debounce = None;
                                     self.clear_studio_naming();
+                                    self.restore_appearance_session_without_window_move();
                                     self.refresh_visuals();
                                     close_tasks.push(window::close(ap_id));
                                 }
@@ -1401,7 +1419,7 @@ impl App {
     }
 
     fn sync_window_state_from_native(&mut self) -> bool {
-        if self.main_window.is_none() {
+        if self.main_window.is_none() || self.appearance_session_snapshot.is_some() {
             return false;
         }
         let Some(snap) = self.main_hwnd.and_then(win::query_window_snapshot) else {
@@ -1432,6 +1450,9 @@ impl App {
     pub fn flush_persist(&mut self) -> Result<(), String> {
         self.sync_window_state_from_native();
         self.window_state_save_deadline = None;
+        if let Some(ref snap) = self.appearance_session_snapshot {
+            self.state.window_size = snap.persisted_window_size;
+        }
         if !self.state.needs_resume && self.audio.has_active_track() {
             if let Some(pos) = self.audio.current_position() {
                 self.state.position = pos;
@@ -2165,11 +2186,13 @@ impl App {
                         }
                     }
                     self.is_maximized = snap.is_maximized;
-                    if self.state.window_size.apply_native_state(
-                        false,
-                        snap.is_maximized,
-                        snap.normal_logical_size,
-                    ) {
+                    if self.appearance_session_snapshot.is_none()
+                        && self.state.window_size.apply_native_state(
+                            false,
+                            snap.is_maximized,
+                            snap.normal_logical_size,
+                        )
+                    {
                         self.schedule_window_state_save();
                     }
                     return Task::none();
@@ -2196,7 +2219,9 @@ impl App {
                     return Task::none();
                 }
                 self.is_maximized = maxed;
-                if is_valid_window_size(self.window_size) {
+                if self.appearance_session_snapshot.is_none()
+                    && is_valid_window_size(self.window_size)
+                {
                     let normal = Some((
                         self.window_size.width.round() as u32,
                         self.window_size.height.round() as u32,
@@ -2293,6 +2318,7 @@ impl App {
                         self.appearance_draft = None;
                         self.appearance_bg_debounce = None;
                         self.clear_studio_naming();
+                        self.restore_appearance_session_without_window_move();
                         self.refresh_visuals();
                         close_tasks.push(window::close(ap_id));
                     }
@@ -4109,6 +4135,89 @@ impl App {
                     }
                     return window::gain_focus(id);
                 }
+                // 先同步原生窗口状态，拍下主窗口与界面布局快照并禁止临时缩放污染持久化
+                self.sync_window_state_from_native();
+                self.window_state_save_deadline = None;
+                let native_placement = self.main_hwnd.and_then(win::backup_window_placement);
+                self.appearance_session_snapshot = Some(AppearanceStudioSessionSnapshot {
+                    persisted_window_size: self.state.window_size,
+                    native_placement,
+                    show_settings: self.show_settings,
+                    settings_tab: self.settings_tab,
+                    side_content: self.state.side_content,
+                    main_is_lyrics: self.state.main_is_lyrics,
+                    sidebar_collapsed: self.state.sidebar_collapsed,
+                    full_lyrics_snapshot: self.state.full_lyrics_snapshot,
+                });
+
+                // 切换主窗口到状态 1：侧边栏为歌单、主区域为歌曲列表，便于同屏预览全部色槽
+                self.show_settings = false;
+                self.state.side_content = SideContent::Playlists;
+                self.state.main_is_lyrics = false;
+                self.state.sidebar_collapsed = false;
+                self.state.full_lyrics_snapshot = None;
+                self.recording_shortcut = None;
+                self.eq_saving_preset = false;
+                self.font_picker_open = false;
+
+                let mut studio_pos = window::Position::Centered;
+                let mut studio_size = Size::new(400.0, 640.0);
+                self.appearance_pending_studio_rect = None;
+                if let Some(main_hwnd) = self.main_hwnd {
+                    if let Some((ml, mt, mr, mb, scale)) = win::get_window_rect_and_scale(main_hwnd)
+                    {
+                        let (work, _) =
+                            win::tray::monitor_work_area_at((ml + mr) / 2, (mt + mb) / 2);
+                        let (pref_w, pref_h) = if native_placement.is_some_and(|b| b.is_maximized) {
+                            let s = self.state.window_size.sanitized();
+                            (
+                                (s.width as f32 * scale).round() as i32,
+                                (s.height as f32 * scale).round() as i32,
+                            )
+                        } else {
+                            ((mr - ml).max(1), (mb - mt).max(1))
+                        };
+                        let layout = win::compute_side_by_side_layout(
+                            pref_w,
+                            pref_h,
+                            (crate::models::MIN_WINDOW_WIDTH as f32 * scale).round() as i32,
+                            (crate::models::MIN_WINDOW_HEIGHT as f32 * scale).round() as i32,
+                            (400.0 * scale).round() as i32,
+                            (640.0 * scale).round() as i32,
+                            (360.0 * scale).round() as i32,
+                            (480.0 * scale).round() as i32,
+                            (12.0 * scale).round() as i32,
+                            work,
+                        );
+                        win::set_window_normal_rect(
+                            main_hwnd,
+                            layout.main_x,
+                            layout.main_y,
+                            layout.main_w,
+                            layout.main_h,
+                        );
+                        self.is_maximized = false;
+                        self.window_size =
+                            Size::new(layout.main_w as f32 / scale, layout.main_h as f32 / scale);
+                        self.appearance_pending_studio_rect = Some((
+                            layout.studio_x,
+                            layout.studio_y,
+                            layout.studio_w,
+                            layout.studio_h,
+                        ));
+                        studio_size = Size::new(
+                            layout.studio_w as f32 / scale,
+                            layout.studio_h as f32 / scale,
+                        );
+                        studio_pos = window::Position::Specific(iced::Point::new(
+                            layout.studio_x as f32 / scale,
+                            layout.studio_y as f32 / scale,
+                        ));
+                    }
+                }
+                self.sync_panel_targets(false);
+                self.sync_search_target(false);
+
                 let is_dark = self.effective_is_dark();
                 let base = AppearanceBase::from_is_dark(is_dark);
                 self.appearance_preview_base = Some(base);
@@ -4117,16 +4226,17 @@ impl App {
                 self.appearance_bg_debounce = None;
                 self.clear_studio_naming();
                 let (id, open_task) = window::open(window::Settings {
-                    size: Size::new(400.0, 640.0),
+                    size: studio_size,
                     min_size: Some(Size::new(360.0, 480.0)),
-                    position: window::Position::Centered,
+                    position: studio_pos,
                     resizable: true,
                     decorations: false,
                     exit_on_close_request: false,
                     ..Default::default()
                 });
                 self.appearance_window = Some(id);
-                open_task.map(Message::AppearanceWindowOpened)
+                let scroll_task = self.restore_song_scroll_task();
+                Task::batch([open_task.map(Message::AppearanceWindowOpened), scroll_task])
             }
             Message::AppearanceWindowOpened(id) => {
                 self.appearance_window = Some(id);
@@ -4148,6 +4258,11 @@ impl App {
             }
             Message::AppearanceWindowHwndReady(hwnd) => {
                 self.appearance_hwnd = hwnd;
+                if let (Some(h), Some((sx, sy, sw, sh))) =
+                    (hwnd, self.appearance_pending_studio_rect.take())
+                {
+                    win::set_window_rect(h, sx, sy, sw, sh);
+                }
                 Task::none()
             }
             Message::AppearanceDragWindow => {

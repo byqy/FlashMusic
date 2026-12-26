@@ -777,6 +777,262 @@ pub fn move_window_pos(hwnd_raw: isize, x: i32, y: i32) {
     }
 }
 
+/// 主窗与自定义外观窗并排排布的物理屏幕坐标与尺寸
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SideBySideLayout {
+    pub main_x: i32,
+    pub main_y: i32,
+    pub main_w: i32,
+    pub main_h: i32,
+    pub studio_x: i32,
+    pub studio_y: i32,
+    pub studio_w: i32,
+    pub studio_h: i32,
+}
+
+/// 在工作区内计算「主窗在左、自定义外观窗在右、顶部对齐」的并排布局
+#[allow(clippy::too_many_arguments)]
+pub fn compute_side_by_side_layout(
+    main_pref_w: i32,
+    main_pref_h: i32,
+    main_min_w: i32,
+    main_min_h: i32,
+    studio_pref_w: i32,
+    studio_pref_h: i32,
+    studio_min_w: i32,
+    studio_min_h: i32,
+    gap: i32,
+    work: tray::WorkArea,
+) -> SideBySideLayout {
+    let work_w = (work.right - work.left).max(1);
+    let work_h = (work.bottom - work.top).max(1);
+    let gap = gap.max(0);
+
+    let main_min_w = main_min_w.max(1).min(work_w);
+    let main_min_h = main_min_h.max(1).min(work_h);
+    let studio_min_w = studio_min_w.max(1).min(work_w);
+    let studio_min_h = studio_min_h.max(1).min(work_h);
+
+    let main_h = main_pref_h.max(main_min_h).min(work_h);
+    let studio_h = studio_pref_h.max(studio_min_h).min(work_h);
+    let pair_h = main_h.max(studio_h);
+    let top_y = work.top + ((work_h - pair_h) / 2).max(0);
+
+    let (main_x, main_w, studio_x, studio_w) = if main_pref_w
+        .saturating_add(gap)
+        .saturating_add(studio_pref_w)
+        <= work_w
+    {
+        let mw = main_pref_w.max(main_min_w);
+        let sw = studio_pref_w.max(studio_min_w);
+        let total_w = mw.saturating_add(gap).saturating_add(sw);
+        let mx = work.left + ((work_w - total_w) / 2).max(0);
+        (mx, mw, mx + mw + gap, sw)
+    } else if main_min_w.saturating_add(gap).saturating_add(studio_pref_w) <= work_w {
+        let sw = studio_pref_w.max(studio_min_w);
+        let mw = (work_w - gap - sw).max(main_min_w);
+        let total_w = mw + gap + sw;
+        let mx = work.left + ((work_w - total_w) / 2).max(0);
+        (mx, mw, mx + mw + gap, sw)
+    } else if main_min_w.saturating_add(gap).saturating_add(studio_min_w) <= work_w {
+        let mw = main_min_w;
+        let sw = (work_w - gap - mw).max(studio_min_w);
+        let total_w = mw + gap + sw;
+        let mx = work.left + ((work_w - total_w) / 2).max(0);
+        (mx, mw, mx + mw + gap, sw)
+    } else {
+        let mw = main_min_w;
+        let sw = studio_min_w;
+        let sx = (work.right - sw).max(work.left);
+        (work.left, mw, sx, sw)
+    };
+
+    SideBySideLayout {
+        main_x,
+        main_y: top_y,
+        main_w,
+        main_h,
+        studio_x,
+        studio_y: top_y,
+        studio_w,
+        studio_h,
+    }
+}
+
+/// 主窗口进入调色模式前的原生位置、尺寸与最大化状态备份
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowPlacementBackup {
+    pub screen_rect: (i32, i32, i32, i32),
+    pub normal_rect: Option<(i32, i32, i32, i32)>,
+    pub is_maximized: bool,
+}
+
+/// 备份窗口当前的原生位置与最大化状态
+pub fn backup_window_placement(hwnd_raw: isize) -> Option<WindowPlacementBackup> {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowPlacement, GetWindowRect, IsWindow, IsZoomed, WINDOWPLACEMENT,
+        };
+        if hwnd_raw == 0 {
+            return None;
+        }
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return None;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err() {
+            return None;
+        }
+        let is_maximized = IsZoomed(hwnd).as_bool();
+        let mut wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        let normal_rect = if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+            let r = wp.rcNormalPosition;
+            Some((r.left, r.top, r.right, r.bottom))
+        } else {
+            None
+        };
+        Some(WindowPlacementBackup {
+            screen_rect: (rect.left, rect.top, rect.right, rect.bottom),
+            normal_rect,
+            is_maximized,
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd_raw;
+        None
+    }
+}
+
+/// 设置窗口物理屏幕位置与尺寸（不改变 Z 序与激活焦点）
+pub fn set_window_rect(hwnd_raw: isize, x: i32, y: i32, w: i32, h: i32) {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsWindow, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
+        };
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return;
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            w.max(1),
+            h.max(1),
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd_raw, x, y, w, h);
+    }
+}
+
+/// 若窗口当前处于最大化状态先还原，再将其移动并缩放至指定物理矩形
+pub fn set_window_normal_rect(hwnd_raw: isize, x: i32, y: i32, w: i32, h: i32) {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsWindow, IsZoomed, SetWindowPos, ShowWindow, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE,
+        };
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return;
+        }
+        if IsZoomed(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            w.max(1),
+            h.max(1),
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd_raw, x, y, w, h);
+    }
+}
+
+/// 恢复窗口备份的原生位置与最大化状态（若已最小化则保持最小化不强行弹出）
+pub fn restore_window_placement(hwnd_raw: isize, backup: WindowPlacementBackup) {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowPlacement, IsIconic, IsWindow, IsZoomed, SetWindowPlacement, SetWindowPos,
+            ShowWindow, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOWMAXIMIZED,
+            WINDOWPLACEMENT,
+        };
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        if !IsWindow(Some(hwnd)).as_bool() || IsIconic(hwnd).as_bool() {
+            return;
+        }
+        if backup.is_maximized {
+            let mut wp = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+                if let Some((nl, nt, nr, nb)) = backup.normal_rect {
+                    wp.rcNormalPosition = RECT {
+                        left: nl,
+                        top: nt,
+                        right: nr,
+                        bottom: nb,
+                    };
+                }
+                wp.showCmd = SW_SHOWMAXIMIZED.0 as u32;
+                let _ = SetWindowPlacement(hwnd, &wp);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+            }
+        } else {
+            if IsZoomed(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let (l, t, r, b) = backup.screen_rect;
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                l,
+                t,
+                (r - l).max(1),
+                (b - t).max(1),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd_raw, backup);
+    }
+}
+
 /// 为无边框窗口启用 Windows 11 系统圆角（Win10 上自动静默忽略）
 pub fn apply_win11_rounded_corners(hwnd_raw: isize) {
     #[cfg(target_os = "windows")]
@@ -1202,5 +1458,66 @@ mod tests {
         let pos_bot =
             compute_picker_window_pos((600, 100, 1000, 740), 276, 276, 8, work, Some(1030));
         assert_eq!(pos_bot.1, 764);
+    }
+
+    #[test]
+    fn test_compute_side_by_side_layout_adapts_across_screen_widths() {
+        // 1. 宽屏 1920x1040：保留首选尺寸，水平整体居中、顶部对齐
+        let wide = tray::WorkArea {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let l1 = compute_side_by_side_layout(900, 600, 600, 400, 400, 640, 360, 480, 12, wide);
+        assert_eq!(l1.main_w, 900);
+        assert_eq!(l1.main_h, 600);
+        assert_eq!(l1.studio_w, 400);
+        assert_eq!(l1.studio_h, 640);
+        assert_eq!(l1.main_y, l1.studio_y);
+        assert_eq!(l1.main_y, 200);
+        assert_eq!(l1.main_x, 304);
+        assert_eq!(l1.studio_x, 304 + 900 + 12);
+
+        // 2. 中屏 1200x800：主窗缩窄以保住调色窗首选宽度
+        let mid = tray::WorkArea {
+            left: 0,
+            top: 0,
+            right: 1200,
+            bottom: 800,
+        };
+        let l2 = compute_side_by_side_layout(960, 620, 600, 400, 400, 640, 360, 480, 12, mid);
+        assert_eq!(l2.studio_w, 400);
+        assert_eq!(l2.main_w, 1200 - 12 - 400);
+        assert_eq!(l2.main_x, 0);
+        assert_eq!(l2.studio_x, l2.main_w + 12);
+        assert_eq!(l2.main_y, l2.studio_y);
+
+        // 3. 窄屏 980x700：主窗达最小宽度，再收窄调色窗
+        let narrow = tray::WorkArea {
+            left: 0,
+            top: 0,
+            right: 980,
+            bottom: 700,
+        };
+        let l3 = compute_side_by_side_layout(900, 600, 600, 400, 400, 640, 360, 480, 12, narrow);
+        assert_eq!(l3.main_w, 600);
+        assert_eq!(l3.studio_w, 368);
+        assert_eq!(l3.main_x, 0);
+        assert_eq!(l3.studio_x, 612);
+
+        // 4. 极小屏 800x600：主窗贴左、调色窗贴右且不越界
+        let tiny = tray::WorkArea {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 600,
+        };
+        let l4 = compute_side_by_side_layout(900, 600, 600, 400, 400, 640, 360, 480, 12, tiny);
+        assert_eq!(l4.main_x, 0);
+        assert_eq!(l4.main_w, 600);
+        assert_eq!(l4.studio_x, 440);
+        assert_eq!(l4.studio_w, 360);
+        assert_eq!(l4.studio_h, 600);
     }
 }

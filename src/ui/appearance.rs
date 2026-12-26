@@ -675,6 +675,22 @@ impl App {
             .unwrap_or_else(Task::none)
     }
 
+    /// 清理调色会话快照并恢复持久化窗口尺寸与界面布局字段（不移动主窗口，用于关窗/托盘隐藏路径）
+    pub(super) fn restore_appearance_session_without_window_move(&mut self) {
+        self.appearance_pending_studio_rect = None;
+        if let Some(snap) = self.appearance_session_snapshot.take() {
+            self.state.window_size = snap.persisted_window_size;
+            self.show_settings = snap.show_settings;
+            self.settings_tab = snap.settings_tab;
+            self.state.side_content = snap.side_content;
+            self.state.main_is_lyrics = snap.main_is_lyrics;
+            self.state.sidebar_collapsed = snap.sidebar_collapsed;
+            self.state.full_lyrics_snapshot = snap.full_lyrics_snapshot;
+            self.sync_panel_targets(false);
+            self.sync_search_target(false);
+        }
+    }
+
     /// 关闭独立调色浮窗并清理未保存草稿；若关闭前临时预览的深浅态与主设置不一致，弹 Toast 提示恢复结果
     pub(super) fn close_appearance_studio_window(&mut self, id: iced::window::Id) -> Task<Message> {
         let picker_close = self.close_appearance_picker_window();
@@ -683,7 +699,45 @@ impl App {
         self.appearance_hwnd = None;
         self.appearance_draft = None;
         self.appearance_bg_debounce = None;
+        self.appearance_pending_studio_rect = None;
         self.clear_studio_naming();
+
+        let mut restore_tasks = Vec::new();
+        if let Some(snap) = self.appearance_session_snapshot.take() {
+            self.state.window_size = snap.persisted_window_size;
+            self.show_settings = snap.show_settings;
+            self.settings_tab = snap.settings_tab;
+            self.state.side_content = snap.side_content;
+            self.state.main_is_lyrics = snap.main_is_lyrics;
+            self.state.sidebar_collapsed = snap.sidebar_collapsed;
+            self.state.full_lyrics_snapshot = snap.full_lyrics_snapshot;
+
+            if self.main_window.is_some() {
+                if let (Some(main_hwnd), Some(placement)) = (self.main_hwnd, snap.native_placement)
+                {
+                    win::restore_window_placement(main_hwnd, placement);
+                    self.is_maximized = placement.is_maximized;
+                    if !placement.is_maximized {
+                        let scale = win::get_window_rect_and_scale(main_hwnd)
+                            .map(|(_, _, _, _, s)| s)
+                            .unwrap_or(1.0);
+                        let (l, t, r, b) = placement.screen_rect;
+                        let w = (r - l).max(1) as f32 / scale;
+                        let h = (b - t).max(1) as f32 / scale;
+                        if w >= crate::models::MIN_WINDOW_WIDTH as f32
+                            && h >= crate::models::MIN_WINDOW_HEIGHT as f32
+                        {
+                            self.window_size = iced::Size::new(w, h);
+                        }
+                    }
+                }
+            }
+            self.sync_panel_targets(false);
+            self.sync_search_target(false);
+            if !self.show_settings && !self.state.main_is_lyrics {
+                restore_tasks.push(self.restore_song_scroll_task());
+            }
+        }
 
         let main_dark = match self.state.theme.as_str() {
             "dark" => true,
@@ -713,7 +767,9 @@ impl App {
             }
         }
         let bg_task = self.sync_appearance_background();
-        Task::batch([picker_close, iced::window::close(id), bg_task])
+        let mut all = vec![picker_close, iced::window::close(id), bg_task];
+        all.extend(restore_tasks);
+        Task::batch(all)
     }
 
     /// 处理浮窗确认另存为/重命名方案

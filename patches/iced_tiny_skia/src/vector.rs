@@ -153,19 +153,17 @@ impl Cache {
 
             resvg::render(tree, transform, &mut image.as_mut());
 
-            if let Some([r, g, b, _]) = key.color {
-                // Apply color filter
+            if let Some([r, g, b, a]) = key.color {
+                // 应用着色滤镜并同时调制 Alpha 通道（修复上游忽略颜色透明度导致 SVG 半透明失效）
                 for pixel in
                     bytemuck::cast_slice_mut::<u8, u32>(image.data_mut())
                 {
+                    let src_a = (*pixel >> 24) as u8;
+                    let out_a =
+                        ((u16::from(src_a) * u16::from(a) + 127) / 255) as u8;
                     *pixel = bytemuck::cast(
-                        tiny_skia::ColorU8::from_rgba(
-                            b,
-                            g,
-                            r,
-                            (*pixel >> 24) as u8,
-                        )
-                        .premultiply(),
+                        tiny_skia::ColorU8::from_rgba(b, g, r, out_a)
+                            .premultiply(),
                     );
                 }
             } else {
@@ -202,5 +200,39 @@ impl std::fmt::Debug for Cache {
             .field("rasters", &self.rasters)
             .field("raster_hits", &self.raster_hits)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn svg_tint_modulates_alpha_channel() {
+        let svg_bytes = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 4"><rect width="4" height="4" fill="#000000"/></svg>"##;
+        let handle = Handle::from_memory(svg_bytes.to_vec());
+        let mut cache = Cache::default();
+
+        let half = cache
+            .draw(
+                &handle,
+                Some(Color::from_rgba8(255, 255, 255, 128.0 / 255.0)),
+                Size::new(4, 4),
+            )
+            .expect("render half-alpha svg");
+        let px_half = half.pixels()[0];
+        assert_eq!(px_half.alpha(), 128);
+        assert_eq!(px_half.red(), 128);
+
+        let full = cache
+            .draw(
+                &handle,
+                Some(Color::from_rgba8(255, 255, 255, 1.0)),
+                Size::new(4, 4),
+            )
+            .expect("render opaque svg");
+        let px_full = full.pixels()[0];
+        assert_eq!(px_full.alpha(), 255);
+        assert_eq!(px_full.red(), 255);
     }
 }

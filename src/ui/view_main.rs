@@ -113,6 +113,10 @@ impl App {
             win::set_ime_caret_pos(caret_x, caret_y);
         }
 
+        let show_bg_img = self
+            .active_appearance_variant()
+            .is_some_and(|v| v.background.mode != BackgroundMode::Solid);
+
         let titlebar = title_bar::view(
             title_bar::TitleBarProps {
                 palette: p,
@@ -121,6 +125,8 @@ impl App {
                 search_query: &self.state.search_query,
                 search_width: self.search_anim.current,
                 search_focused: self.search_focused,
+                search_hovered: self.search_box_hovered,
+                transparent_search: show_bg_img,
                 has_current_track: self.state.current_track().is_some(),
                 show_settings: self.show_settings,
                 is_maximized: self.is_maximized,
@@ -204,9 +210,6 @@ impl App {
 
         let modal_blocking = self.has_blocking_overlay();
         let mut root_layers: Vec<Element<'_, Message>> = Vec::new();
-        let show_bg_img = self
-            .active_appearance_variant()
-            .is_some_and(|v| v.background.mode != BackgroundMode::Solid);
         if show_bg_img {
             if let Some(ref bg) = self.active_bg_handle {
                 root_layers.push(appearance::render_background_layer(&bg.handle));

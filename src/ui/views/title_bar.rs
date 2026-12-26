@@ -68,6 +68,9 @@ pub struct TitleBarProps<'a> {
     pub search_query: &'a str,
     pub search_width: f32,
     pub search_focused: bool,
+    pub search_hovered: bool,
+    /// 图片 / 壁纸背景模式下启用近透明细边框玻璃风格
+    pub transparent_search: bool,
     pub has_current_track: bool,
     pub show_settings: bool,
     pub is_maximized: bool,
@@ -280,6 +283,13 @@ pub fn view<'a, M: Clone + 'a>(
         bar_row = bar_row.push(locate_area);
 
         let focused = props.search_focused;
+        let (search_bg, search_border_color, search_border_width) = search_box_style_tokens(
+            p,
+            props.transparent_search,
+            focused,
+            props.search_hovered,
+            !props.search_query.is_empty(),
+        );
         let search_box = container(bar_row)
             .width(Length::Fixed(props.search_width))
             .height(28.0)
@@ -291,15 +301,11 @@ pub fn view<'a, M: Clone + 'a>(
             })
             .align_y(Alignment::Center)
             .style(move |_theme: &Theme| container::Style {
-                background: Some(Background::Color(p.bg_input)),
+                background: Some(Background::Color(search_bg)),
                 text_color: Some(p.text_primary),
                 border: Border {
-                    color: if focused {
-                        p.accent
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                    width: if focused { 1.0 } else { 0.0 },
+                    color: search_border_color,
+                    width: search_border_width,
                     radius: 6.0.into(),
                 },
                 shadow: Shadow::default(),
@@ -516,4 +522,96 @@ fn win_ctrl_button<'a, M: Clone + 'a>(
     .on_press(on_press);
 
     app_tooltip(p, btn, tip, tooltip::Position::Bottom)
+}
+
+/// 计算搜索框在不同背景模式与交互态下的 (底色, 边框色, 边框宽度)
+fn search_box_style_tokens(
+    p: UiPalette,
+    transparent_search: bool,
+    focused: bool,
+    hovered: bool,
+    has_query: bool,
+) -> (Color, Color, f32) {
+    if !transparent_search {
+        return (
+            p.bg_input,
+            if focused {
+                p.accent
+            } else {
+                Color::TRANSPARENT
+            },
+            if focused { 1.0 } else { 0.0 },
+        );
+    }
+
+    if focused {
+        (
+            with_alpha(p.bg_input, (p.bg_input.a * 0.45).min(0.55)),
+            p.accent,
+            1.0,
+        )
+    } else if hovered {
+        (
+            with_alpha(p.bg_input, p.bg_input.a * 0.18),
+            with_alpha(p.border, (p.border.a * 2.6).clamp(0.22, 0.38)),
+            1.0,
+        )
+    } else if has_query {
+        (
+            with_alpha(p.bg_input, p.bg_input.a * 0.24),
+            with_alpha(p.border, (p.border.a * 2.2).clamp(0.18, 0.34)),
+            1.0,
+        )
+    } else {
+        (
+            with_alpha(p.bg_input, p.bg_input.a * 0.05),
+            with_alpha(p.border, (p.border.a * 1.8).clamp(0.14, 0.28)),
+            1.0,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_box_style_preserves_solid_mode() {
+        let p = UiPalette::resolve("dark", true, "default");
+        let (idle_bg, idle_border, idle_w) = search_box_style_tokens(p, false, false, false, false);
+        assert_eq!(idle_bg, p.bg_input);
+        assert_eq!(idle_border, Color::TRANSPARENT);
+        assert_eq!(idle_w, 0.0);
+
+        let (focus_bg, focus_border, focus_w) =
+            search_box_style_tokens(p, false, true, false, false);
+        assert_eq!(focus_bg, p.bg_input);
+        assert_eq!(focus_border, p.accent);
+        assert_eq!(focus_w, 1.0);
+    }
+
+    #[test]
+    fn search_box_style_uses_transparent_hairline_on_image_bg() {
+        let p = UiPalette::resolve("dark", true, "default");
+        let (idle_bg, idle_border, idle_w) = search_box_style_tokens(p, true, false, false, false);
+        assert!(idle_bg.a <= 0.08);
+        assert!(idle_border.a >= 0.14);
+        assert_eq!(idle_w, 1.0);
+
+        let (hover_bg, hover_border, hover_w) =
+            search_box_style_tokens(p, true, false, true, false);
+        assert!(hover_bg.a > idle_bg.a);
+        assert!(hover_border.a > idle_border.a);
+        assert_eq!(hover_w, 1.0);
+
+        let (query_bg, _, query_w) = search_box_style_tokens(p, true, false, false, true);
+        assert!(query_bg.a > idle_bg.a);
+        assert_eq!(query_w, 1.0);
+
+        let (focus_bg, focus_border, focus_w) =
+            search_box_style_tokens(p, true, true, false, false);
+        assert!(focus_bg.a > hover_bg.a);
+        assert_eq!(focus_border, p.accent);
+        assert_eq!(focus_w, 1.0);
+    }
 }

@@ -561,17 +561,7 @@ fn locate_button_color(
     if !transparent_search || locate_hovered {
         return base;
     }
-    let factor = if locate_following {
-        if search_active {
-            0.90
-        } else {
-            0.75
-        }
-    } else if search_active {
-        0.72
-    } else {
-        0.52
-    };
+    let factor = if search_active { 0.72 } else { 0.52 };
     with_alpha(base, base.a * factor)
 }
 
@@ -724,8 +714,8 @@ mod tests {
         let follow_idle = locate_button_color(p, true, true, true, false, false);
         let follow_active = locate_button_color(p, true, true, true, false, true);
         let follow_hovered = locate_button_color(p, true, true, true, true, true);
-        assert!((follow_idle.a - 0.75).abs() < 0.001);
-        assert!((follow_active.a - 0.90).abs() < 0.001);
+        assert!((follow_idle.a - 0.52).abs() < 0.001);
+        assert!((follow_active.a - 0.72).abs() < 0.001);
         assert_eq!(follow_hovered, p.accent);
     }
 }

@@ -1679,6 +1679,35 @@ impl App {
         )
     }
 
+    /// 恢复重建后的歌曲列表滚动条至上次记录位置（按最新列表高度与视口高度夹紧）
+    fn restore_song_scroll_task(&mut self) -> Task<Message> {
+        let rh = self.song_row_height();
+        let content_h = self.cached_filtered_tracks.len() as f32 * rh + 12.0;
+        let max_scroll = (content_h - self.song_viewport_h).max(0.0);
+        self.song_scroll_y = self.song_scroll_y.clamp(0.0, max_scroll);
+        if self.song_scroll_y > 0.5 {
+            scrollable::scroll_to(
+                song_list_scroll_id(),
+                scrollable::AbsoluteOffset {
+                    x: 0.0,
+                    y: self.song_scroll_y,
+                },
+            )
+        } else {
+            Task::none()
+        }
+    }
+
+    /// 统一退出设置页：清理临时编辑态并恢复歌曲列表原滚动位置
+    fn exit_settings_view(&mut self) -> Task<Message> {
+        self.show_settings = false;
+        self.font_picker_open = false;
+        self.eq_saving_preset = false;
+        self.eq_preset_error = None;
+        self.cancel_shortcut_recording();
+        self.restore_song_scroll_task()
+    }
+
     /// 插件 `library.import_file` 显式定位（`reveal=true && auto_play=true`）：
     /// 切回全部歌曲、清空搜索与搜索焦点/展开动画状态、关闭设置页，再按现有逻辑起播并滚动定位。
     fn reveal_imported_track(&mut self, track_id: &str, index: usize) -> Task<Message> {
@@ -1959,7 +1988,7 @@ impl App {
                 self.main_window = Some(id);
                 self.close_btn_hovered = false;
                 win::mark_system_theme_changed();
-                window::run_with_handle(id, |handle| {
+                let handle_task = window::run_with_handle(id, |handle| {
                     use raw_window_handle::RawWindowHandle;
                     match handle.as_raw() {
                         RawWindowHandle::Win32(win32) => {
@@ -1973,7 +2002,12 @@ impl App {
                         _ => None,
                     }
                 })
-                .map(Message::MainWindowHwndReady)
+                .map(Message::MainWindowHwndReady);
+                if !self.show_settings {
+                    Task::batch([handle_task, self.restore_song_scroll_task()])
+                } else {
+                    handle_task
+                }
             }
             Message::MainWindowHwndReady(hwnd) => {
                 self.main_hwnd = hwnd;
@@ -2220,17 +2254,14 @@ impl App {
             Message::ToggleSettings => {
                 // 进入/退出设置页时保留当前联网搜索结果与状态，返回歌曲列表后继续显示；
                 // 只有插件本身被禁用/卸载/重载或搜索词变化时才清理。
-                self.show_settings = !self.show_settings;
+                if self.show_settings {
+                    return self.exit_settings_view();
+                }
+                self.show_settings = true;
                 self.font_picker_open = false;
                 self.cancel_shortcut_recording();
-                if !self.show_settings {
-                    self.eq_saving_preset = false;
-                    self.eq_preset_error = None;
-                } else {
-                    self.settings_tab = SettingsTab::General;
-                    return self.maybe_load_system_fonts();
-                }
-                Task::none()
+                self.settings_tab = SettingsTab::General;
+                self.maybe_load_system_fonts()
             }
             Message::FocusSearch => {
                 if self.locate_btn_hovered {
@@ -3192,11 +3223,20 @@ impl App {
             Message::ToggleFullLyrics => {
                 self.clear_compact_float();
                 self.playlist_menu = None;
+                let was_showing_settings = self.show_settings;
+                let was_hiding_songs =
+                    self.state.main_is_lyrics && self.state.side_content != SideContent::Songs;
                 self.show_settings = self.state.toggle_full_lyrics(self.show_settings);
                 if !self.show_settings {
                     self.font_picker_open = false;
                 }
                 self.sync_panel_targets(true);
+                let songs_now_visible = !self.show_settings
+                    && (!self.state.main_is_lyrics
+                        || self.state.side_content == SideContent::Songs);
+                if (was_showing_settings || was_hiding_songs) && songs_now_visible {
+                    return self.restore_song_scroll_task();
+                }
                 Task::none()
             }
             Message::TogglePlay => {
@@ -3318,14 +3358,7 @@ impl App {
                 }
                 Task::none()
             }
-            Message::SettingsBack => {
-                self.show_settings = false;
-                self.font_picker_open = false;
-                self.eq_saving_preset = false;
-                self.eq_preset_error = None;
-                self.cancel_shortcut_recording();
-                Task::none()
-            }
+            Message::SettingsBack => self.exit_settings_view(),
             Message::SettingsSetTheme(mode) => {
                 let prev_dark = self.effective_is_dark();
                 self.state.theme = mode.to_string();
@@ -4998,7 +5031,7 @@ impl App {
                     } else if self.font_picker_open {
                         return self.update(Message::SettingsCloseFontPicker);
                     } else if self.show_settings {
-                        self.show_settings = false;
+                        return self.exit_settings_view();
                     } else if self.search_focused || self.search_expanded {
                         self.search_focused = false;
                         if self.state.search_query.is_empty() {

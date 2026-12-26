@@ -633,4 +633,26 @@ mod tests {
         );
         assert_eq!(ensure_readable_contrast(black, white, true), white);
     }
+
+    #[test]
+    fn all_builtin_appearance_presets_meet_readable_contrast() {
+        for preset in crate::models::builtin_appearance_presets() {
+            for mode in ["dark", "light"] {
+                let p =
+                    UiPalette::resolve_with_profile(mode, false, "default", Some(&preset), None);
+                let text_ratio = contrast_ratio(p.bg_primary, p.text_primary);
+                assert!(
+                    text_ratio >= 7.0,
+                    "预置 {} ({mode}) 文字对比度过低: {text_ratio:.2}",
+                    preset.name
+                );
+                let btn_ratio = contrast_ratio(p.accent, Color::WHITE);
+                assert!(
+                    btn_ratio >= 3.0,
+                    "预置 {} ({mode}) 强调色白字对比度过低: {btn_ratio:.2}",
+                    preset.name
+                );
+            }
+        }
+    }
 }

@@ -631,6 +631,101 @@ impl AppearanceExportFile {
     }
 }
 
+/// 内置预置外观方案 ID 前缀（恢复默认时仅还原/补回该前缀方案，不删除用户自建方案）
+pub const BUILTIN_PRESET_ID_PREFIX: &str = "builtin_";
+
+/// 判断给定方案 ID 是否属于软件内置预置方案
+pub fn is_builtin_preset_id(id: &str) -> bool {
+    id.starts_with(BUILTIN_PRESET_ID_PREFIX)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_core_variant(
+    accent: &str,
+    bg_primary: &str,
+    bg_panel: &str,
+    text_primary: &str,
+    text_secondary: &str,
+) -> AppearanceVariant {
+    AppearanceVariant {
+        background: AppearanceBackgroundConfig::default(),
+        colors: AppearanceColorOverrides {
+            accent: Some(accent.to_string()),
+            bg_primary: Some(bg_primary.to_string()),
+            bg_panel: Some(bg_panel.to_string()),
+            text_primary: Some(text_primary.to_string()),
+            text_secondary: Some(text_secondary.to_string()),
+            ..Default::default()
+        },
+    }
+}
+
+fn make_preset(
+    id: &str,
+    name: &str,
+    light: AppearanceVariant,
+    dark: AppearanceVariant,
+) -> AppearanceProfile {
+    let mut p = AppearanceProfile::new_default(id.to_string(), name.to_string());
+    p.light = light;
+    p.dark = dark;
+    p
+}
+
+/// 软件内置的 8 套深浅双变体基础配色方案（均仅覆写基础 5 色，对比度已校验）
+pub fn builtin_appearance_presets() -> Vec<AppearanceProfile> {
+    vec![
+        make_preset(
+            "builtin_amber_paper",
+            "暖咖纸墨",
+            make_core_variant("#b45309", "#f6f1e7", "#ede5d6", "#2b241d", "#75675a"),
+            make_core_variant("#c96f22", "#181512", "#211d19", "#efe7dc", "#9e9183"),
+        ),
+        make_preset(
+            "builtin_celadon_pine",
+            "青瓷雾松",
+            make_core_variant("#0f766e", "#eef4f2", "#e2ece9", "#1a2b28", "#5c726d"),
+            make_core_variant("#0f9d90", "#111921", "#18232e", "#e2edf2", "#859baa"),
+        ),
+        make_preset(
+            "builtin_rose_vinyl",
+            "暮山粉黛",
+            make_core_variant("#be4d6b", "#f8f2f3", "#f0e6e8", "#2e2126", "#7c656d"),
+            make_core_variant("#d64866", "#171316", "#211b20", "#f0e6ea", "#9c8993"),
+        ),
+        make_preset(
+            "builtin_cobalt_film",
+            "晴空胶片",
+            make_core_variant("#2563eb", "#f0f4f8", "#e4ecf4", "#172234", "#5a6c82"),
+            make_core_variant("#3b82f6", "#101724", "#172133", "#e6eef8", "#8b9cb5"),
+        ),
+        make_preset(
+            "builtin_olive_moss",
+            "苔藓茶室",
+            make_core_variant("#4d7c0f", "#f3f4ec", "#e7e9dc", "#23281b", "#646c57"),
+            make_core_variant("#6d9b22", "#151812", "#1e231a", "#e8ecdf", "#949e84"),
+        ),
+        make_preset(
+            "builtin_sunset_clay",
+            "落日陶土",
+            make_core_variant("#c2410c", "#faf3ef", "#f1e5de", "#2e1e18", "#7d6258"),
+            make_core_variant("#ea6c1f", "#1c1412", "#261c19", "#f3e7e1", "#a88e84"),
+        ),
+        make_preset(
+            "builtin_wisteria_mist",
+            "紫藤烟岚",
+            make_core_variant("#7e22ce", "#f5f2fa", "#ebe4f5", "#241b30", "#6c5e80"),
+            make_core_variant("#9b5de5", "#161221", "#201a30", "#ece6f7", "#9a8db3"),
+        ),
+        make_preset(
+            "builtin_monochrome_ink",
+            "极简素墨",
+            make_core_variant("#27272a", "#f5f5f5", "#eaeaea", "#18181b", "#63636b"),
+            make_core_variant("#71717a", "#121214", "#1b1b1e", "#f4f4f5", "#94949c"),
+        ),
+    ]
+}
+
 /// 持久化外观设置（共用方案池 + 深/浅外观各自独立绑定启用方案 ID）
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -641,6 +736,9 @@ pub struct AppearanceSettings {
     pub active_light_profile_id: Option<String>,
     #[serde(default)]
     pub profiles: Vec<AppearanceProfile>,
+    /// 是否已完成首次预置方案注入（避免用户主动删除预置后每次重启又被强行补回）
+    #[serde(default)]
+    pub builtin_presets_seeded: bool,
     // 兼容单槽位旧格式（normalize 时若双轨均为空则迁入深/浅两轨）
     #[serde(default, skip_serializing, rename = "activeProfileId")]
     legacy_active_profile_id: Option<String>,
@@ -676,6 +774,49 @@ impl AppearanceSettings {
                 self.active_light_profile_id = None;
             }
         }
+    }
+
+    /// 首次启动或老版本升级时自动注入内置 8 套预置方案（不覆盖已有方案，已注入过则跳过）
+    pub fn ensure_builtin_presets(&mut self) {
+        if self.builtin_presets_seeded {
+            return;
+        }
+        let existing: std::collections::HashSet<String> =
+            self.profiles.iter().map(|p| p.id.clone()).collect();
+        let mut merged = Vec::with_capacity(self.profiles.len() + 8);
+        for preset in builtin_appearance_presets() {
+            if !existing.contains(&preset.id) {
+                merged.push(preset);
+            }
+        }
+        merged.append(&mut self.profiles);
+        if merged.len() > MAX_APPEARANCE_PROFILES {
+            merged.truncate(MAX_APPEARANCE_PROFILES);
+        }
+        self.profiles = merged;
+        self.builtin_presets_seeded = true;
+    }
+
+    /// 恢复全部内置预置方案至出厂配色与名称（补回被删预置、还原被改预置，保留用户自建方案）
+    ///
+    /// 返回值表示方案列表是否发生了实际变化。
+    pub fn restore_builtin_presets(&mut self) -> bool {
+        let user_profiles: Vec<AppearanceProfile> = self
+            .profiles
+            .iter()
+            .filter(|p| !is_builtin_preset_id(&p.id))
+            .cloned()
+            .collect();
+        let mut rebuilt = builtin_appearance_presets();
+        rebuilt.extend(user_profiles);
+        if rebuilt.len() > MAX_APPEARANCE_PROFILES {
+            rebuilt.truncate(MAX_APPEARANCE_PROFILES);
+        }
+        let changed = self.profiles != rebuilt || !self.builtin_presets_seeded;
+        self.profiles = rebuilt;
+        self.builtin_presets_seeded = true;
+        self.normalize();
+        changed
     }
 
     pub fn active_profile_id(&self, is_dark: bool) -> Option<&str> {
@@ -1209,6 +1350,41 @@ mod tests {
         s.normalize();
         assert_eq!(s.active_profile_id(true), None);
         assert_eq!(s.active_profile_id(false), None);
+    }
+
+    #[test]
+    fn builtin_presets_seed_and_restore_preserves_user_profiles() {
+        let mut s = AppearanceSettings::default();
+        s.profiles.push(AppearanceProfile::new_default(
+            "user_custom_1".to_string(),
+            "我的自建".to_string(),
+        ));
+        s.ensure_builtin_presets();
+        assert!(s.builtin_presets_seeded);
+        assert_eq!(s.profiles.len(), 9);
+        assert!(s.profiles.iter().any(|p| p.id == "user_custom_1"));
+
+        // 用户删除一套并改坏一套后，再次 ensure 不会强制复活
+        s.profiles.retain(|p| p.id != "builtin_rose_vinyl");
+        if let Some(p) = s.find_profile_mut("builtin_amber_paper") {
+            p.name = "改名".to_string();
+            p.dark.colors.accent = Some("#000000".to_string());
+        }
+        s.ensure_builtin_presets();
+        assert!(s.find_profile("builtin_rose_vinyl").is_none());
+
+        // restore_builtin_presets 补回被删预置、还原被改预置，同时保留用户自建方案
+        assert!(s.restore_builtin_presets());
+        assert_eq!(s.profiles.len(), 9);
+        assert!(s.find_profile("builtin_rose_vinyl").is_some());
+        assert!(s.find_profile("user_custom_1").is_some());
+        assert_eq!(
+            s.find_profile("builtin_amber_paper")
+                .map(|p| p.name.as_str()),
+            Some("暖咖纸墨")
+        );
+        // 再次调用应返回 false（幂等）
+        assert!(!s.restore_builtin_presets());
     }
 
     #[test]

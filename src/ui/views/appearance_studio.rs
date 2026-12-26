@@ -75,6 +75,7 @@ pub struct AppearanceStudioCallbacks<M> {
     pub on_name_cancel: M,
     pub on_delete_profile: M,
     pub on_reset_profile: M,
+    pub on_restore_defaults: M,
     pub on_export_json: M,
     pub on_import_json: M,
     pub on_set_bg_mode: fn(BackgroundMode) -> M,
@@ -474,6 +475,13 @@ pub fn view<'a, M: Clone + 'a>(
             cb.on_delete_profile.clone(),
         ),
         Space::with_width(Length::Fill),
+        small_action_btn(
+            p,
+            t.appearance_restore_defaults,
+            true,
+            false,
+            cb.on_restore_defaults.clone(),
+        ),
         small_action_btn(
             p,
             t.appearance_import,
@@ -918,17 +926,12 @@ pub fn view<'a, M: Clone + 'a>(
             Space::with_width(Length::Fill),
             small_action_btn(
                 p,
-                t.appearance_save_as,
-                true,
-                false,
-                cb.on_start_save_as.clone(),
-            ),
-            primary_action_btn(
-                p,
                 t.appearance_save,
                 props.has_unsaved_changes,
+                false,
                 cb.on_save_profile.clone(),
             ),
+            primary_action_btn(p, t.appearance_save_as, true, cb.on_start_save_as.clone()),
         ]
         .spacing(6)
         .align_y(Alignment::Center),

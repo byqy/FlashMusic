@@ -385,6 +385,7 @@ pub enum Message {
     AppearanceNameCancel,
     AppearanceDeleteProfile,
     AppearanceResetCurrentProfile,
+    AppearanceRestoreDefaults,
     /// 浮窗背景管理
     AppearanceSetBgMode(BackgroundMode),
     AppearancePickBgImage,
@@ -4175,6 +4176,45 @@ impl App {
                 if let Some(slot) = self.appearance_selected_slot {
                     self.sync_studio_picker_to_slot(slot);
                 }
+                self.sync_appearance_background()
+            }
+            Message::AppearanceRestoreDefaults => {
+                let is_dark = self.effective_is_dark();
+                let cur_id = self
+                    .state
+                    .appearance
+                    .active_profile_id(is_dark)
+                    .map(str::to_string);
+                let had_dirty = self.is_appearance_draft_dirty();
+                let old_profile = cur_id
+                    .as_deref()
+                    .and_then(|id| self.state.appearance.find_profile(id).cloned());
+                let _presets_changed = self.state.appearance.restore_builtin_presets();
+                let cur_preset_modified = cur_id
+                    .as_deref()
+                    .is_some_and(crate::models::is_builtin_preset_id)
+                    && (had_dirty
+                        || old_profile.as_ref()
+                            != cur_id
+                                .as_deref()
+                                .and_then(|id| self.state.appearance.find_profile(id)));
+                if !cur_preset_modified {
+                    self.state.appearance.set_active_profile_id(is_dark, None);
+                    self.appearance_draft = None;
+                } else {
+                    self.appearance_draft = self.state.appearance.active_profile(is_dark).cloned();
+                }
+                self.appearance_bg_debounce = None;
+                self.clear_studio_naming();
+                self.refresh_visuals();
+                if let Some(slot) = self.appearance_selected_slot {
+                    self.sync_studio_picker_to_slot(slot);
+                }
+                storage::save_state_async(self.state.to_persisted());
+                self.show_toast(
+                    self.texts.appearance_restore_defaults_ok.to_string(),
+                    "success",
+                );
                 self.sync_appearance_background()
             }
             Message::AppearanceSetBgMode(mode) => {

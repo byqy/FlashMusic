@@ -14,6 +14,214 @@ use crate::ui::views::appearance_studio::AppearanceNamingMode;
 use crate::ui::{App, Message};
 use crate::win;
 
+/// 托管背景图片缩放上限（长边不超过 2560px，保持 2K/4K 屏清晰度同时控制体积）
+pub const MANAGED_BG_MAX_EDGE: u32 = 2560;
+/// 托管背景图片 JPEG 压缩质量
+pub const MANAGED_BG_JPEG_QUALITY: u8 = 88;
+
+/// 计算字节数组的 64 位 FNV-1a 十六进制小写哈希（16 字符）
+fn fnv1a_64_hex(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// 若字符串末尾匹配 `_<16位小写十六进制>`，剥离该内部哈希后缀
+fn strip_hash_suffix(stem: &str) -> &str {
+    if stem.len() > 17 {
+        let split = stem.len() - 17;
+        if stem.is_char_boundary(split) {
+            let suffix = &stem[split..];
+            if suffix.starts_with('_')
+                && suffix[1..]
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return &stem[..split];
+            }
+        }
+    }
+    stem
+}
+
+/// 清理背景图片文件名主体（剥离已有哈希后缀、过滤非法字符与保留长度）
+fn sanitize_bg_stem(raw: &str) -> String {
+    let stripped = strip_hash_suffix(raw);
+    let cleaned: String = stripped
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c: char| c.is_whitespace() || c == '.');
+    let capped: String = trimmed.chars().take(32).collect();
+    if capped.is_empty() {
+        "bg".to_string()
+    } else {
+        capped
+    }
+}
+
+/// 提取面向界面的背景图展示文件名（自动剥离内部 `_<16hex>` 去重后缀）
+pub fn display_background_file_name(path_str: &str) -> String {
+    let path = Path::new(path_str);
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return path_str.to_string();
+    };
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        let clean_stem = strip_hash_suffix(stem);
+        if clean_stem.len() != stem.len() {
+            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                return format!("{clean_stem}.{ext}");
+            }
+            return clean_stem.to_string();
+        }
+    }
+    name.to_string()
+}
+
+/// 判断给定路径是否位于托管背景目录 `bg_dir` 内
+pub fn is_managed_background_path(path: &Path, bg_dir: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if let (Ok(cp), Ok(cd)) = (std::fs::canonicalize(parent), std::fs::canonicalize(bg_dir)) {
+        return cp == cd;
+    }
+    let norm = |p: &Path| {
+        p.to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_lowercase()
+    };
+    norm(parent) == norm(bg_dir)
+}
+
+/// 将外部背景图片缩放（长边上限 2560px）并 JPEG 压缩后原子写入 `bg_dir`；
+/// 若已是 `bg_dir` 内存在的托管文件则直接复用，避免重复保存导致画质劣化。
+pub fn materialize_background_image_in(src: &Path, bg_dir: &Path) -> Result<PathBuf, String> {
+    if is_managed_background_path(src, bg_dir) && src.is_file() {
+        return Ok(src.to_path_buf());
+    }
+    if !src.is_file() {
+        return Err("图片文件不存在".to_string());
+    }
+    let reader = image::io::Reader::open(src)
+        .map_err(|e| e.to_string())?
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let mut img = reader.decode().map_err(|e| e.to_string())?;
+    if img.width() > MANAGED_BG_MAX_EDGE || img.height() > MANAGED_BG_MAX_EDGE {
+        img = img.resize(
+            MANAGED_BG_MAX_EDGE,
+            MANAGED_BG_MAX_EDGE,
+            image::imageops::FilterType::CatmullRom,
+        );
+    }
+    let rgb = img.to_rgb8();
+    let mut encoded = Vec::new();
+    let mut encoder =
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, MANAGED_BG_JPEG_QUALITY);
+    encoder
+        .encode(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            image::ColorType::Rgb8,
+        )
+        .map_err(|e| e.to_string())?;
+
+    std::fs::create_dir_all(bg_dir).map_err(|e| e.to_string())?;
+    let hash = fnv1a_64_hex(&encoded);
+    let stem = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(sanitize_bg_stem)
+        .unwrap_or_else(|| "bg".to_string());
+    let target = bg_dir.join(format!("{stem}_{hash}.jpg"));
+    if !target.exists() {
+        let tmp = bg_dir.join(format!("{stem}_{hash}.jpg.tmp"));
+        if let Err(err) =
+            std::fs::write(&tmp, &encoded).and_then(|_| std::fs::rename(&tmp, &target))
+        {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.to_string());
+        }
+    }
+    Ok(target)
+}
+
+/// 托管指定外观方案双变体中引用的自定义图片（非 Image 模式清空残留 image_path 以便 GC 回收）
+pub fn materialize_profile_backgrounds_in(
+    prof: &mut AppearanceProfile,
+    bg_dir: &Path,
+) -> Result<(), String> {
+    for variant in [&mut prof.dark, &mut prof.light] {
+        if variant.background.mode == BackgroundMode::Image {
+            if let Some(raw) = variant.background.image_path.clone() {
+                let managed = materialize_background_image_in(Path::new(&raw), bg_dir)?;
+                variant.background.image_path = Some(managed.to_string_lossy().to_string());
+            }
+        } else {
+            variant.background.image_path = None;
+        }
+    }
+    Ok(())
+}
+
+/// 清理 `bg_dir` 中不再被任何已保存方案引用的孤儿背景图及残留 `.tmp` 文件
+pub fn gc_unused_backgrounds_in(profiles: &[AppearanceProfile], bg_dir: &Path) {
+    if !bg_dir.is_dir() {
+        return;
+    }
+    let mut keep = std::collections::HashSet::new();
+    for prof in profiles {
+        for variant in [&prof.dark, &prof.light] {
+            if variant.background.mode == BackgroundMode::Image {
+                if let Some(ref raw) = variant.background.image_path {
+                    let p = Path::new(raw);
+                    if is_managed_background_path(p, bg_dir) {
+                        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                            keep.insert(name.to_lowercase());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(bg_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !keep.contains(&name.to_lowercase()) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// 托管外观方案内引用的图片到应用数据目录 `%APPDATA%\xyz.byqy.flashmusic\backgrounds`
+pub fn materialize_profile_backgrounds(prof: &mut AppearanceProfile) -> Result<(), String> {
+    let bg_dir = crate::storage::appearance_backgrounds_dir()?;
+    materialize_profile_backgrounds_in(prof, &bg_dir)
+}
+
+/// 清理应用数据目录中不再被引用的孤儿托管背景图片
+pub fn gc_unused_backgrounds(profiles: &[AppearanceProfile]) {
+    if let Ok(bg_dir) = crate::storage::appearance_backgrounds_dir() {
+        gc_unused_backgrounds_in(profiles, &bg_dir);
+    }
+}
+
 /// 已解码并缓存的整窗背景纹理
 #[derive(Debug, Clone)]
 pub struct LoadedBackground {
@@ -492,6 +700,13 @@ impl App {
                     .active_appearance_profile()
                     .cloned()
                     .unwrap_or_else(|| self.make_default_studio_draft());
+                if let Err(err) = materialize_profile_backgrounds(&mut prof) {
+                    self.show_toast(
+                        format!("{}: {err}", self.texts.appearance_bg_save_failed),
+                        "error",
+                    );
+                    return Task::none();
+                }
                 prof.id = create_profile_id();
                 prof.name = name;
                 let id = prof.id.clone();
@@ -501,6 +716,7 @@ impl App {
                 self.state
                     .appearance
                     .set_active_profile_id(is_dark, Some(id));
+                gc_unused_backgrounds(&self.state.appearance.profiles);
                 saved_toast = true;
             }
             AppearanceNamingMode::Renaming(id) => {
@@ -631,5 +847,88 @@ mod tests {
         );
         assert_eq!(parse_studio_hex_input("#zzzzzz", true), None);
         assert_eq!(parse_studio_hex_input("", true), None);
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("fm-bg-dir-{ms}-{name}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn materialize_background_resizes_compresses_dedups_and_avoids_reencode() {
+        let dir = temp_dir("materialize");
+        let large_src = dir.join("sunset.png");
+        let small_src = dir.join("small.png");
+        let managed_dir = dir.join("backgrounds");
+
+        image::RgbaImage::from_pixel(2800, 1400, image::Rgba([80, 120, 200, 255]))
+            .save_with_format(&large_src, image::ImageFormat::Png)
+            .unwrap();
+        image::RgbaImage::from_pixel(640, 360, image::Rgba([20, 180, 120, 255]))
+            .save_with_format(&small_src, image::ImageFormat::Png)
+            .unwrap();
+
+        let out_large = materialize_background_image_in(&large_src, &managed_dir).unwrap();
+        let img_large = image::open(&out_large).unwrap();
+        assert_eq!(img_large.width(), 2560);
+        assert_eq!(img_large.height(), 1280);
+        assert_eq!(out_large.extension().and_then(|e| e.to_str()), Some("jpg"));
+        assert_eq!(
+            display_background_file_name(&out_large.to_string_lossy()),
+            "sunset.jpg"
+        );
+
+        let out_small = materialize_background_image_in(&small_src, &managed_dir).unwrap();
+        let img_small = image::open(&out_small).unwrap();
+        assert_eq!(img_small.width(), 640);
+        assert_eq!(img_small.height(), 360);
+
+        // 相同原图重复托管应复用同一文件
+        let out_large_dup = materialize_background_image_in(&large_src, &managed_dir).unwrap();
+        assert_eq!(out_large_dup, out_large);
+
+        // 已托管文件再次传入应直接返回原路径且不重新编码
+        let mtime_before = std::fs::metadata(&out_large).unwrap().modified().unwrap();
+        let out_same = materialize_background_image_in(&out_large, &managed_dir).unwrap();
+        let mtime_after = std::fs::metadata(&out_same).unwrap().modified().unwrap();
+        assert_eq!(out_same, out_large);
+        assert_eq!(mtime_before, mtime_after);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_unused_backgrounds_removes_orphans_and_clears_non_image_mode() {
+        let dir = temp_dir("gc");
+        let managed_dir = dir.join("backgrounds");
+        std::fs::create_dir_all(&managed_dir).unwrap();
+
+        let keep_file = managed_dir.join("keep_0123456789abcdef.jpg");
+        let orphan_file = managed_dir.join("old_fedcba9876543210.jpg");
+        let tmp_file = managed_dir.join("stale_0000000000000000.jpg.tmp");
+        std::fs::write(&keep_file, b"keep").unwrap();
+        std::fs::write(&orphan_file, b"old").unwrap();
+        std::fs::write(&tmp_file, b"tmp").unwrap();
+
+        let mut prof = AppearanceProfile::new_default("p1".to_string(), "方案".to_string());
+        prof.dark.background.mode = BackgroundMode::Image;
+        prof.dark.background.image_path = Some(keep_file.to_string_lossy().to_string());
+        prof.light.background.mode = BackgroundMode::Solid;
+        prof.light.background.image_path = Some(orphan_file.to_string_lossy().to_string());
+
+        materialize_profile_backgrounds_in(&mut prof, &managed_dir).unwrap();
+        assert_eq!(prof.light.background.image_path, None);
+
+        gc_unused_backgrounds_in(&[prof], &managed_dir);
+        assert!(keep_file.exists());
+        assert!(!orphan_file.exists());
+        assert!(!tmp_file.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

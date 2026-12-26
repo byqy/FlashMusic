@@ -1,7 +1,5 @@
 //! 独立可拖出主窗的「自定义外观」调色浮窗视图
 
-use std::path::Path;
-
 use iced::widget::canvas::Canvas;
 use iced::widget::text::Wrapping;
 use iced::widget::{
@@ -656,9 +654,7 @@ pub fn view<'a, M: Clone + 'a>(
             let file_label = bg_cfg
                 .image_path
                 .as_deref()
-                .and_then(|s| Path::new(s).file_name())
-                .and_then(|n| n.to_str())
-                .map(str::to_string)
+                .map(crate::ui::appearance::display_background_file_name)
                 .unwrap_or_else(|| t.appearance_bg_no_image.to_string());
             bg_col = bg_col.push(
                 row![

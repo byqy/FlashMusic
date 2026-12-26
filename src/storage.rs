@@ -35,6 +35,17 @@ pub fn state_file_path() -> Result<PathBuf, String> {
         .join("state.json"))
 }
 
+/// 获取托管背景图片目录：%APPDATA%\xyz.byqy.flashmusic\backgrounds。
+/// 获取失败直接返回 Err，绝对禁止回退到当前工作目录 "."。
+pub fn appearance_backgrounds_dir() -> Result<PathBuf, String> {
+    let appdata = std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "无法定位 APPDATA 应用数据目录".to_string())?;
+    Ok(PathBuf::from(appdata)
+        .join(APP_IDENTIFIER)
+        .join("backgrounds"))
+}
+
 /// 从指定路径读取持久化状态。
 /// 解析失败或版本不匹配时，将损坏文件重命名为 state.json.corrupt-<毫秒> 保留现场，再返回默认值。
 pub fn load_state_from(path: &Path) -> PersistedState {

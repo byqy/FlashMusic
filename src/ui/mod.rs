@@ -730,6 +730,7 @@ impl App {
         let init_size = Size::new(init_w, init_h);
 
         let state = PlayerState::from_persisted(persisted);
+        appearance::gc_unused_backgrounds(&state.appearance.profiles);
         let audio = AudioEngine::new(state.eq.enabled, &state.eq.gains);
         let preview_audio = AudioEngine::new(state.eq.enabled, &state.eq.gains);
 
@@ -4150,12 +4151,20 @@ impl App {
                 if crate::models::is_builtin_preset_id(&id) {
                     return Task::none();
                 }
-                if let Some(draft) = self.appearance_draft.clone() {
+                if let Some(mut draft) = self.appearance_draft.clone() {
+                    if let Err(err) = appearance::materialize_profile_backgrounds(&mut draft) {
+                        self.show_toast(
+                            format!("{}: {err}", self.texts.appearance_bg_save_failed),
+                            "error",
+                        );
+                        return Task::none();
+                    }
                     if let Some(prof) = self.state.appearance.find_profile_mut(&id) {
                         prof.dark = draft.dark;
                         prof.light = draft.light;
                         self.appearance_draft = Some(prof.clone());
                     }
+                    appearance::gc_unused_backgrounds(&self.state.appearance.profiles);
                     self.appearance_bg_debounce = None;
                     self.refresh_visuals();
                     storage::save_state_async(self.state.to_persisted());
@@ -4203,6 +4212,7 @@ impl App {
                     }
                     self.state.appearance.profiles.retain(|p| p.id != id);
                     self.state.appearance.normalize();
+                    appearance::gc_unused_backgrounds(&self.state.appearance.profiles);
                     self.appearance_draft = None;
                     self.appearance_bg_debounce = None;
                     self.clear_studio_naming();
@@ -4501,6 +4511,24 @@ impl App {
                     return Task::none();
                 }
                 let mut prof = file.profile;
+                for variant in [&mut prof.dark, &mut prof.light] {
+                    if variant.background.mode == BackgroundMode::Image {
+                        let missing = variant
+                            .background
+                            .image_path
+                            .as_deref()
+                            .is_none_or(|s| !std::path::Path::new(s).is_file());
+                        if missing {
+                            variant.background.image_path = None;
+                        }
+                    } else {
+                        variant.background.image_path = None;
+                    }
+                }
+                if appearance::materialize_profile_backgrounds(&mut prof).is_err() {
+                    prof.dark.background.image_path = None;
+                    prof.light.background.image_path = None;
+                }
                 prof.id = crate::models::create_profile_id();
                 if self.state.appearance.is_name_taken(&prof.name, None) {
                     prof.name = self.state.appearance.unique_profile_name(&prof.name);

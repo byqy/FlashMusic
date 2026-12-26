@@ -401,12 +401,18 @@ pub enum Message {
     /// 浮窗调色控制
     AppearanceSelectColorSlot(ColorSlot),
     AppearanceResetColorSlot(ColorSlot),
+    AppearanceMatchControlsToPrimary,
     AppearanceToggleAdvanced,
     AppearanceColorSvChanged(f32, f32, bool),
     AppearanceColorHueChanged(f32, bool),
     AppearanceColorHexInput(String),
     AppearanceColorHexSubmit,
     AppearanceColorPresetAccent(String),
+    /// 外置调色板浮窗生命周期与窗口移动跟随
+    AppearancePickerWindowOpened(window::Id),
+    AppearancePickerWindowHwndReady(Option<isize>),
+    AppearanceCloseColorPicker,
+    WindowMoved(window::Id),
     /// 外观方案单文件 JSON 导出 / 导入
     AppearanceExportJson,
     AppearanceExportDone(Option<Result<(), String>>),
@@ -641,6 +647,9 @@ pub struct App {
     // 内置「自定义外观」浮窗与背景纹理状态
     pub appearance_window: Option<window::Id>,
     pub appearance_hwnd: Option<isize>,
+    pub appearance_picker_window: Option<window::Id>,
+    pub appearance_picker_hwnd: Option<isize>,
+    pub appearance_picker_rel_y: Option<i32>,
     pub appearance_preview_base: Option<AppearanceBase>,
     pub appearance_draft: Option<AppearanceProfile>,
     pub appearance_selected_slot: Option<ColorSlot>,
@@ -899,6 +908,9 @@ impl App {
             plugin_packs,
             appearance_window: None,
             appearance_hwnd: None,
+            appearance_picker_window: None,
+            appearance_picker_hwnd: None,
+            appearance_picker_rel_y: None,
             appearance_preview_base: None,
             appearance_draft: None,
             appearance_selected_slot: None,
@@ -1956,6 +1968,8 @@ impl App {
                 | Message::AppearancePanelOpacityChanged(_)
                 | Message::AppearanceColorSvChanged(..)
                 | Message::AppearanceColorHueChanged(..)
+                | Message::AppearanceCloseColorPicker
+                | Message::AppearanceMatchControlsToPrimary
                 | Message::AppearanceScrolled
                 | Message::LyricsWheelScrolled(_)
                 | Message::TogglePlay
@@ -1971,6 +1985,7 @@ impl App {
                 | Message::SystemFontsLoaded(_)
                 | Message::LyricIndexBuilt(_)
                 | Message::SettingsScrolled
+                | Message::WindowMoved(_)
                 | Message::WindowResized(_, _)
                 | Message::Noop
         );
@@ -2080,7 +2095,16 @@ impl App {
                 }
                 Task::none()
             }
+            Message::WindowMoved(id) => {
+                if Some(id) == self.appearance_window && self.appearance_picker_window.is_some() {
+                    return self.open_or_move_appearance_picker(false);
+                }
+                Task::none()
+            }
             Message::WindowResized(id, size) => {
+                if Some(id) == self.appearance_window && self.appearance_picker_window.is_some() {
+                    return self.open_or_move_appearance_picker(false);
+                }
                 if Some(id) != self.main_window {
                     return Task::none();
                 }
@@ -2197,6 +2221,9 @@ impl App {
                     self.mini_unfocus_deadline = None;
                     return window::close(id);
                 }
+                if Some(id) == self.appearance_picker_window {
+                    return self.close_appearance_picker_window();
+                }
                 if Some(id) == self.appearance_window {
                     return self.close_appearance_studio_window(id);
                 }
@@ -2217,11 +2244,13 @@ impl App {
                         );
                     }
                     let mut close_tasks = Vec::new();
+                    if self.appearance_picker_window.is_some() {
+                        close_tasks.push(self.close_appearance_picker_window());
+                    }
                     if let Some(ap_id) = self.appearance_window.take() {
                         self.appearance_hwnd = None;
                         self.appearance_preview_base = None;
                         self.appearance_draft = None;
-                        self.appearance_selected_slot = None;
                         self.appearance_bg_debounce = None;
                         self.clear_studio_naming();
                         close_tasks.push(window::close(ap_id));
@@ -4283,10 +4312,68 @@ impl App {
             }
             Message::AppearanceSelectColorSlot(slot) => {
                 if self.appearance_selected_slot == Some(slot) {
-                    self.appearance_selected_slot = None;
-                } else {
-                    self.appearance_selected_slot = Some(slot);
-                    self.sync_studio_picker_to_slot(slot);
+                    return self.close_appearance_picker_window();
+                }
+                self.appearance_selected_slot = Some(slot);
+                self.sync_studio_picker_to_slot(slot);
+                self.open_or_move_appearance_picker(true)
+            }
+            Message::AppearancePickerWindowOpened(id) => {
+                self.appearance_picker_window = Some(id);
+                window::run_with_handle(id, |handle| {
+                    use raw_window_handle::RawWindowHandle;
+                    if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                        let hwnd = win32.hwnd.get();
+                        tray::apply_tool_window_style(hwnd);
+                        win::apply_window_icon(hwnd);
+                        win::apply_win11_rounded_corners(hwnd);
+                        win::enable_mini_window_ime(hwnd);
+                        Some(hwnd)
+                    } else {
+                        None
+                    }
+                })
+                .map(Message::AppearancePickerWindowHwndReady)
+            }
+            Message::AppearancePickerWindowHwndReady(hwnd) => {
+                self.appearance_picker_hwnd = hwnd;
+                if let (Some(p_hwnd), Some(s_hwnd)) = (hwnd, self.appearance_hwnd) {
+                    win::set_window_owner(p_hwnd, s_hwnd);
+                }
+                self.open_or_move_appearance_picker(false)
+            }
+            Message::AppearanceCloseColorPicker => self.close_appearance_picker_window(),
+            Message::AppearanceMatchControlsToPrimary => {
+                let is_dark = self.studio_base().is_dark();
+                let target_hex = self
+                    .active_appearance_variant()
+                    .and_then(|v| v.colors.bg_primary.clone())
+                    .unwrap_or_else(|| crate::ui::theme::color_to_hex(self.palette.bg_primary));
+                let cur_controls_hex = self
+                    .active_appearance_variant()
+                    .and_then(|v| v.colors.bg_controls.as_deref())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| crate::ui::theme::color_to_hex(self.palette.bg_controls));
+                let saved_has_controls = self
+                    .state
+                    .appearance
+                    .active_profile(is_dark)
+                    .and_then(|p| p.variant(is_dark).colors.bg_controls.as_deref())
+                    .is_some();
+                if !cur_controls_hex.eq_ignore_ascii_case(&target_hex) {
+                    let next_val = if saved_has_controls {
+                        Some(target_hex)
+                    } else {
+                        None
+                    };
+                    self.ensure_studio_draft_mut()
+                        .variant_mut(is_dark)
+                        .colors
+                        .set(ColorSlot::BgControls, next_val);
+                    self.refresh_visuals();
+                }
+                if self.appearance_selected_slot == Some(ColorSlot::BgControls) {
+                    self.sync_studio_picker_to_slot(ColorSlot::BgControls);
                 }
                 Task::none()
             }
@@ -5010,7 +5097,14 @@ impl App {
                     }
                 }
                 if key == Key::Named(Named::Escape) {
-                    if self.lyrics_ctx_menu.is_some() {
+                    if self.appearance_picker_window.is_some() {
+                        return self.close_appearance_picker_window();
+                    } else if self.appearance_window.is_some()
+                        && self.appearance_naming_mode.is_some()
+                    {
+                        self.clear_studio_naming();
+                        return Task::none();
+                    } else if self.lyrics_ctx_menu.is_some() {
                         return self.update(Message::CloseLyricsContextMenu);
                     } else if self.track_slot_menu.is_some() {
                         return self.update(Message::CloseTrackPluginMenu);

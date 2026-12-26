@@ -33,6 +33,9 @@ impl App {
         let p = self.palette;
         let t = self.texts;
 
+        if Some(window_id) == self.appearance_picker_window {
+            return self.view_appearance_color_picker();
+        }
         if Some(window_id) == self.appearance_window {
             return self.view_appearance_studio();
         }
@@ -897,10 +900,6 @@ impl App {
                 background_source_name: bg_source_name,
                 wallpaper_missing,
                 selected_slot: self.appearance_selected_slot,
-                picker_hsv: self.appearance_picker_hsv,
-                picker_hex: &self.appearance_picker_hex,
-                picker_dragging_sv: self.appearance_picker_dragging_sv,
-                picker_dragging_hue: self.appearance_picker_dragging_hue,
                 advanced_open: self.appearance_advanced_open,
                 naming_mode: self.appearance_naming_mode.as_ref(),
                 name_input: &self.appearance_name_input,
@@ -934,13 +933,36 @@ impl App {
                 on_opacity_release: Message::AppearancePanelOpacityReleased,
                 on_select_slot: Message::AppearanceSelectColorSlot,
                 on_reset_slot: Message::AppearanceResetColorSlot,
+                on_match_controls_to_primary: Message::AppearanceMatchControlsToPrimary,
                 on_toggle_advanced: Message::AppearanceToggleAdvanced,
+                on_scroll: Message::AppearanceScrolled,
+            },
+        )
+    }
+
+    /// 独立外置调色板浮窗视图
+    pub(super) fn view_appearance_color_picker(&self) -> Element<'_, Message> {
+        let Some(slot) = self.appearance_selected_slot else {
+            return Space::new(0.0, 0.0).into();
+        };
+        appearance_studio::view_color_picker(
+            appearance_studio::AppearanceColorPickerProps {
+                palette: self.palette,
+                texts: self.texts,
+                slot,
+                picker_hsv: self.appearance_picker_hsv,
+                picker_hex: &self.appearance_picker_hex,
+                picker_dragging_sv: self.appearance_picker_dragging_sv,
+                picker_dragging_hue: self.appearance_picker_dragging_hue,
+            },
+            appearance_studio::AppearanceColorPickerCallbacks {
+                on_close: Message::AppearanceCloseColorPicker,
                 on_color_sv_change: Message::AppearanceColorSvChanged,
                 on_color_hue_change: Message::AppearanceColorHueChanged,
                 on_color_hex_input: Message::AppearanceColorHexInput,
                 on_color_hex_submit: Message::AppearanceColorHexSubmit,
                 on_preset_accent: Message::AppearanceColorPresetAccent,
-                on_scroll: Message::AppearanceScrolled,
+                on_match_controls_to_primary: Message::AppearanceMatchControlsToPrimary,
             },
         )
     }
@@ -991,6 +1013,13 @@ impl App {
             subs.push(
                 iced::time::every(Duration::from_millis(160)).map(Message::BackgroundEventsTick),
             );
+        }
+        // 仅在外置调色板打开时监听外观窗移动事件，保证实时紧贴左右两侧跟随
+        if self.appearance_picker_window.is_some() {
+            subs.push(event::listen_with(|ev, _status, id| match ev {
+                iced::Event::Window(window::Event::Moved(_)) => Some(Message::WindowMoved(id)),
+                _ => None,
+            }));
         }
         // 仅在拖拽歌曲或歌单排序时订阅全局鼠标移动与释放，避免平时每次鼠标点击/移动触发全树更新
         if self.dragging_track_id.is_some() || self.dragging_playlist_id.is_some() {

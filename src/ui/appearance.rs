@@ -154,6 +154,9 @@ pub fn parse_studio_hex_input(raw: &str, allow_shorthand: bool) -> Option<String
     crate::utils::accent::normalize_hex_rgba(&candidate)
 }
 
+const PICKER_WIN_W: f32 = 276.0;
+const PICKER_WIN_H: f32 = 276.0;
+
 impl App {
     /// 获取当前编辑的目标基底（浮窗打开时优先取预览轨）
     pub(super) fn studio_base(&self) -> AppearanceBase {
@@ -340,15 +343,92 @@ impl App {
         self.appearance_name_error = None;
     }
 
+    /// 计算外置调色板浮窗目标物理坐标（优先外观窗右侧，放不下自动切左侧并夹紧工作区）
+    pub(super) fn compute_studio_picker_target(
+        &mut self,
+        use_cursor_y: bool,
+    ) -> Option<(i32, i32, f32)> {
+        let studio_hwnd = self.appearance_hwnd?;
+        let (sl, st, sr, sb, scale) = win::get_window_rect_and_scale(studio_hwnd)?;
+        let (work, _) = win::tray::monitor_work_area_at((sl + sr) / 2, (st + sb) / 2);
+        let anchor_y = if use_cursor_y {
+            let cy = win::get_cursor_screen_pos().map(|(_, y)| y);
+            self.appearance_picker_rel_y = cy.map(|y| y - st);
+            cy
+        } else {
+            self.appearance_picker_rel_y.map(|rel| st + rel)
+        };
+        let picker_w = (PICKER_WIN_W * scale).round() as i32;
+        let picker_h = (PICKER_WIN_H * scale).round() as i32;
+        let gap = (8.0 * scale).round() as i32;
+        let (px, py) = win::compute_picker_window_pos(
+            (sl, st, sr, sb),
+            picker_w,
+            picker_h,
+            gap,
+            work,
+            anchor_y,
+        );
+        Some((px, py, scale))
+    }
+
+    /// 打开或重定位外置调色板浮窗
+    pub(super) fn open_or_move_appearance_picker(&mut self, use_cursor_y: bool) -> Task<Message> {
+        let target = self.compute_studio_picker_target(use_cursor_y);
+        if let Some(id) = self.appearance_picker_window {
+            if let (Some(hwnd), Some((px, py, _))) = (self.appearance_picker_hwnd, target) {
+                win::move_window_pos(hwnd, px, py);
+                return Task::none();
+            }
+            if let Some((px, py, scale)) = target {
+                return iced::window::move_to(
+                    id,
+                    iced::Point::new(px as f32 / scale, py as f32 / scale),
+                );
+            }
+            return Task::none();
+        }
+        let position = target
+            .map(|(px, py, scale)| {
+                iced::window::Position::Specific(iced::Point::new(
+                    px as f32 / scale,
+                    py as f32 / scale,
+                ))
+            })
+            .unwrap_or(iced::window::Position::Centered);
+        let (id, open_task) = iced::window::open(iced::window::Settings {
+            size: iced::Size::new(PICKER_WIN_W, PICKER_WIN_H),
+            position,
+            resizable: false,
+            decorations: false,
+            exit_on_close_request: false,
+            ..Default::default()
+        });
+        self.appearance_picker_window = Some(id);
+        self.appearance_picker_hwnd = None;
+        open_task.map(Message::AppearancePickerWindowOpened)
+    }
+
+    /// 关闭外置调色板浮窗并重置选中槽位与拖拽状态
+    pub(super) fn close_appearance_picker_window(&mut self) -> Task<Message> {
+        self.appearance_selected_slot = None;
+        self.appearance_picker_dragging_sv = false;
+        self.appearance_picker_dragging_hue = false;
+        self.appearance_picker_hwnd = None;
+        self.appearance_picker_rel_y = None;
+        self.appearance_picker_window
+            .take()
+            .map(iced::window::close)
+            .unwrap_or_else(Task::none)
+    }
+
     /// 关闭独立调色浮窗并清理未保存草稿；若关闭前临时预览的深浅态与主设置不一致，弹 Toast 提示恢复结果
     pub(super) fn close_appearance_studio_window(&mut self, id: iced::window::Id) -> Task<Message> {
+        let picker_close = self.close_appearance_picker_window();
         let preview_dark = self.appearance_preview_base.take().map(|b| b.is_dark());
         self.appearance_window = None;
         self.appearance_hwnd = None;
         self.appearance_draft = None;
-        self.appearance_selected_slot = None;
-        self.appearance_picker_dragging_sv = false;
-        self.appearance_picker_dragging_hue = false;
         self.appearance_bg_debounce = None;
         self.clear_studio_naming();
 
@@ -380,7 +460,7 @@ impl App {
             }
         }
         let bg_task = self.sync_appearance_background();
-        Task::batch([iced::window::close(id), bg_task])
+        Task::batch([picker_close, iced::window::close(id), bg_task])
     }
 
     /// 处理浮窗确认另存为/重命名方案

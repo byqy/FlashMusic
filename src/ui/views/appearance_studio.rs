@@ -50,10 +50,6 @@ pub struct AppearanceStudioProps<'a> {
     pub background_source_name: Option<&'a str>,
     pub wallpaper_missing: bool,
     pub selected_slot: Option<ColorSlot>,
-    pub picker_hsv: (f32, f32, f32),
-    pub picker_hex: &'a str,
-    pub picker_dragging_sv: bool,
-    pub picker_dragging_hue: bool,
     pub advanced_open: bool,
     pub naming_mode: Option<&'a AppearanceNamingMode>,
     pub name_input: &'a str,
@@ -88,13 +84,31 @@ pub struct AppearanceStudioCallbacks<M> {
     pub on_opacity_release: M,
     pub on_select_slot: fn(ColorSlot) -> M,
     pub on_reset_slot: fn(ColorSlot) -> M,
+    pub on_match_controls_to_primary: M,
     pub on_toggle_advanced: M,
+    pub on_scroll: M,
+}
+
+/// 独立外置调色板浮窗属性
+pub struct AppearanceColorPickerProps<'a> {
+    pub palette: UiPalette,
+    pub texts: &'a Texts,
+    pub slot: ColorSlot,
+    pub picker_hsv: (f32, f32, f32),
+    pub picker_hex: &'a str,
+    pub picker_dragging_sv: bool,
+    pub picker_dragging_hue: bool,
+}
+
+/// 独立外置调色板浮窗回调
+pub struct AppearanceColorPickerCallbacks<M> {
+    pub on_close: M,
     pub on_color_sv_change: fn(f32, f32, bool) -> M,
     pub on_color_hue_change: fn(f32, bool) -> M,
     pub on_color_hex_input: fn(String) -> M,
     pub on_color_hex_submit: M,
     pub on_preset_accent: fn(String) -> M,
-    pub on_scroll: M,
+    pub on_match_controls_to_primary: M,
 }
 
 fn slot_label(t: &Texts, slot: ColorSlot) -> &'static str {
@@ -800,7 +814,7 @@ pub fn view<'a, M: Clone + 'a>(
     }
 
     for &slot in &CORE_COLOR_SLOTS {
-        core_col = core_col.push(color_slot_block(p, &props, &cb, slot));
+        core_col = core_col.push(color_slot_row(p, &props, &cb, slot));
     }
     let core_card = container(core_col)
         .width(Length::Fill)
@@ -860,7 +874,7 @@ pub fn view<'a, M: Clone + 'a>(
                 .color(p.text_tertiary),
         );
         for &slot in &ADVANCED_PANEL_SLOTS {
-            adv_col = adv_col.push(color_slot_block(p, &props, &cb, slot));
+            adv_col = adv_col.push(color_slot_row(p, &props, &cb, slot));
         }
         adv_col = adv_col.push(Space::with_height(2.0)).push(
             text(t.appearance_group_text)
@@ -868,7 +882,7 @@ pub fn view<'a, M: Clone + 'a>(
                 .color(p.text_tertiary),
         );
         for &slot in &ADVANCED_TEXT_SLOTS {
-            adv_col = adv_col.push(color_slot_block(p, &props, &cb, slot));
+            adv_col = adv_col.push(color_slot_row(p, &props, &cb, slot));
         }
         adv_col = adv_col.push(Space::with_height(2.0)).push(
             text(t.appearance_group_accent)
@@ -876,7 +890,7 @@ pub fn view<'a, M: Clone + 'a>(
                 .color(p.text_tertiary),
         );
         for &slot in &ADVANCED_ACCENT_SLOTS {
-            adv_col = adv_col.push(color_slot_block(p, &props, &cb, slot));
+            adv_col = adv_col.push(color_slot_row(p, &props, &cb, slot));
         }
     }
     let adv_card = container(adv_col)
@@ -894,7 +908,7 @@ pub fn view<'a, M: Clone + 'a>(
         auto_hide_scroll(p, body_content, props.scrollbar_visible, 4.0)
             .id(scrollable::Id::new("appearance-studio-scroll"))
             .on_scroll(move |_| on_scroll_msg.clone()),
-        !props.picker_dragging_sv && !props.picker_dragging_hue,
+        true,
     );
 
     // 4. 底部操作栏
@@ -956,14 +970,14 @@ pub fn view<'a, M: Clone + 'a>(
     .into()
 }
 
-fn color_slot_block<'a, M: Clone + 'a>(
+fn color_slot_row<'a, M: Clone + 'a>(
     p: UiPalette,
     props: &AppearanceStudioProps<'a>,
     cb: &AppearanceStudioCallbacks<M>,
     slot: ColorSlot,
 ) -> Element<'a, M> {
     let t = props.texts;
-    let is_expanded = props.selected_slot == Some(slot);
+    let is_selected = props.selected_slot == Some(slot);
     let override_hex = props.active_variant.and_then(|v| v.colors.get(slot));
     let saved_hex = props.saved_variant.and_then(|v| v.colors.get(slot));
     let is_slot_dirty = override_hex != saved_hex;
@@ -990,16 +1004,43 @@ fn color_slot_block<'a, M: Clone + 'a>(
         swatch,
         text(slot_label(t, slot))
             .size(fs(11.0))
-            .color(if is_expanded {
+            .color(if is_selected {
                 p.accent
             } else {
                 p.text_primary
             })
             .width(Length::Fill),
-        text(display_hex).size(fs(10.0)).color(p.text_tertiary),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
+
+    if slot == ColorSlot::BgControls {
+        row_items = row_items.push(
+            button(
+                text(t.appearance_match_bg_primary)
+                    .size(fs(10.0))
+                    .color(p.text_secondary)
+                    .wrapping(Wrapping::None),
+            )
+            .padding([2, 6])
+            .style(move |_theme: &Theme, status: button::Status| {
+                let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: Some(Background::Color(if h { p.hover } else { p.bg_primary })),
+                    text_color: if h { p.accent } else { p.text_secondary },
+                    border: Border {
+                        color: if h { p.accent } else { p.border },
+                        width: 1.0,
+                        radius: 4.0.into(),
+                    },
+                    shadow: Shadow::default(),
+                }
+            })
+            .on_press(cb.on_match_controls_to_primary.clone()),
+        );
+    }
+
+    row_items = row_items.push(text(display_hex).size(fs(10.0)).color(p.text_tertiary));
 
     if is_slot_dirty {
         row_items = row_items.push(
@@ -1029,13 +1070,13 @@ fn color_slot_block<'a, M: Clone + 'a>(
         );
     }
 
-    let row_btn = button(row_items)
+    button(row_items)
         .width(Length::Fill)
         .padding([5, 6])
         .style(move |_theme: &Theme, status: button::Status| {
             let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
             button::Style {
-                background: Some(Background::Color(if is_expanded {
+                background: Some(Background::Color(if is_selected {
                     p.accent_soft
                 } else if h {
                     p.hover
@@ -1050,11 +1091,93 @@ fn color_slot_block<'a, M: Clone + 'a>(
                 shadow: Shadow::default(),
             }
         })
-        .on_press((cb.on_select_slot)(slot));
+        .on_press((cb.on_select_slot)(slot))
+        .into()
+}
 
-    if !is_expanded {
-        return row_btn.into();
-    }
+/// 渲染独立外置调色板浮窗视图
+pub fn view_color_picker<'a, M: Clone + 'a>(
+    props: AppearanceColorPickerProps<'a>,
+    cb: AppearanceColorPickerCallbacks<M>,
+) -> Element<'a, M> {
+    let p = studio_surface_palette(props.palette);
+    let t = props.texts;
+    let current_col = props.palette.resolved_slot_color(props.slot);
+    let swatch_col = Color {
+        a: 1.0,
+        ..current_col
+    };
+    let primary_dot = Color {
+        a: 1.0,
+        ..props.palette.bg_primary
+    };
+
+    let header_swatch =
+        container(Space::new(14.0, 14.0)).style(move |_theme: &Theme| container::Style {
+            background: Some(Background::Color(swatch_col)),
+            border: Border {
+                color: p.border_strong,
+                width: 1.0,
+                radius: 3.0.into(),
+            },
+            ..Default::default()
+        });
+
+    let close_btn = button(
+        container(icon_svg(IconKind::Cross, 12.0, p.text_secondary))
+            .width(26.0)
+            .height(26.0)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+    )
+    .padding(0)
+    .style(move |_theme: &Theme, status: button::Status| {
+        let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: if h {
+                Some(Background::Color(p.danger))
+            } else {
+                None
+            },
+            text_color: if h { Color::WHITE } else { p.text_secondary },
+            border: Border {
+                radius: 5.0.into(),
+                ..Default::default()
+            },
+            shadow: Shadow::default(),
+        }
+    })
+    .on_press(cb.on_close);
+
+    let header = container(
+        row![
+            header_swatch,
+            text(slot_label(t, props.slot))
+                .size(fs(12.0))
+                .font(font_semibold())
+                .color(p.text_primary)
+                .wrapping(Wrapping::None),
+            Space::with_width(Length::Fill),
+            close_btn,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .padding([0, 8])
+        .height(34.0),
+    )
+    .width(Length::Fill)
+    .style(move |_theme: &Theme| container::Style {
+        background: Some(Background::Color(p.bg_titlebar)),
+        ..Default::default()
+    });
+
+    let divider = container(Space::with_height(1.0))
+        .width(Length::Fill)
+        .height(1.0)
+        .style(move |_theme: &Theme| container::Style {
+            background: Some(Background::Color(p.border)),
+            ..Default::default()
+        });
 
     let (h, s, v) = props.picker_hsv;
     let sv_canvas = Canvas::new(SvSquareCanvas {
@@ -1065,7 +1188,7 @@ fn color_slot_block<'a, M: Clone + 'a>(
         on_change: cb.on_color_sv_change,
     })
     .width(Length::Fill)
-    .height(126.0);
+    .height(150.0);
 
     let hue_canvas = Canvas::new(HueSliderCanvas {
         hue: h,
@@ -1086,11 +1209,11 @@ fn color_slot_block<'a, M: Clone + 'a>(
     let hex_input = text_input("#8b5cf6", props.picker_hex)
         .id(studio_hex_input_id())
         .on_input(cb.on_color_hex_input)
-        .on_submit(cb.on_color_hex_submit.clone())
+        .on_submit(cb.on_color_hex_submit)
         .font(font_regular())
         .size(fs(11.0))
         .padding([4, 7])
-        .width(100.0)
+        .width(92.0)
         .style(move |_theme: &Theme, status: text_input::Status| {
             let focused = matches!(status, text_input::Status::Focused);
             let border_color = if hex_has_invalid_char {
@@ -1122,10 +1245,11 @@ fn color_slot_block<'a, M: Clone + 'a>(
     .spacing(6)
     .align_y(Alignment::Center);
 
-    if slot == ColorSlot::Accent {
+    if props.slot == ColorSlot::Accent {
+        let mut dots = row![].spacing(4).align_y(Alignment::Center);
         for &(_, hex) in &ACCENT_PRESETS {
             let c = hex_to_color(hex);
-            bottom_row = bottom_row.push(
+            dots = dots.push(
                 button(
                     container(Space::new(16.0, 16.0)).style(move |_theme: &Theme| {
                         container::Style {
@@ -1147,20 +1271,67 @@ fn color_slot_block<'a, M: Clone + 'a>(
                 .on_press((cb.on_preset_accent)(hex.to_string())),
             );
         }
-    }
-
-    let picker_box = container(column![sv_canvas, hue_canvas, bottom_row].spacing(8))
-        .width(Length::Fill)
-        .padding(8)
-        .style(move |_theme: &Theme| container::Style {
-            background: Some(Background::Color(p.bg_primary)),
+        bottom_row = bottom_row.push(dots);
+    } else if props.slot == ColorSlot::BgControls {
+        let dot = container(Space::new(10.0, 10.0)).style(move |_theme: &Theme| container::Style {
+            background: Some(Background::Color(primary_dot)),
             border: Border {
-                color: p.border,
+                color: p.border_strong,
                 width: 1.0,
-                radius: 6.0.into(),
+                radius: 3.0.into(),
             },
             ..Default::default()
         });
+        bottom_row = bottom_row.push(
+            button(
+                row![
+                    dot,
+                    text(t.appearance_match_bg_primary)
+                        .size(fs(10.0))
+                        .color(p.text_secondary)
+                        .wrapping(Wrapping::None),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding([3, 7])
+            .style(move |_theme: &Theme, status: button::Status| {
+                let h = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: Some(Background::Color(if h { p.hover } else { p.bg_secondary })),
+                    text_color: if h { p.accent } else { p.text_secondary },
+                    border: Border {
+                        color: if h { p.accent } else { p.border },
+                        width: 1.0,
+                        radius: 4.0.into(),
+                    },
+                    shadow: Shadow::default(),
+                }
+            })
+            .on_press(cb.on_match_controls_to_primary),
+        );
+    }
 
-    column![row_btn, picker_box].spacing(4).into()
+    let body = column![sv_canvas, hue_canvas, bottom_row]
+        .spacing(8)
+        .padding(10)
+        .width(Length::Fill);
+
+    container(
+        column![header, divider, body]
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(move |_theme: &Theme| container::Style {
+        background: Some(Background::Color(p.bg_primary)),
+        border: Border {
+            color: p.border_strong,
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+        ..Default::default()
+    })
+    .into()
 }

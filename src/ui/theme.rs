@@ -85,7 +85,7 @@ impl UiPalette {
                 bg_sidebar: hex_to_color("#232334"),
                 bg_lyrics: hex_to_color("#1e1e2e"),
                 bg_titlebar: hex_to_color("#181825"),
-                bg_controls: hex_to_color("#252536"),
+                bg_controls: hex_to_color("#1e1e2e"),
                 bg_elevated: hex_to_color("#313244"),
                 bg_input: hex_to_color("#2a2a3c"),
                 hover: Color::from_rgba(1.0, 1.0, 1.0, 0.06),
@@ -119,7 +119,7 @@ impl UiPalette {
                 bg_sidebar: hex_to_color("#ffffff"),
                 bg_lyrics: hex_to_color("#f5f5fa"),
                 bg_titlebar: hex_to_color("#eeedf3"),
-                bg_controls: hex_to_color("#f0eff6"),
+                bg_controls: hex_to_color("#f5f5fa"),
                 bg_elevated: hex_to_color("#ffffff"),
                 bg_input: hex_to_color("#e8e7f0"),
                 hover: Color::from_rgba(0.0, 0.0, 0.0, 0.05),
@@ -237,6 +237,7 @@ fn apply_profile_colors(palette: &mut UiPalette, colors: &AppearanceColorOverrid
     if let Some(bg) = parse(&colors.bg_primary) {
         palette.bg_primary = bg;
         palette.bg_lyrics = bg;
+        palette.bg_controls = bg;
         let rgb = color_to_rgb(bg);
         if palette.is_dark {
             palette.bg_titlebar = with_alpha(rgb_to_color(shade_rgb(rgb, -0.14)), bg.a);
@@ -251,10 +252,8 @@ fn apply_profile_colors(palette: &mut UiPalette, colors: &AppearanceColorOverrid
         palette.bg_sidebar = panel;
         let rgb = color_to_rgb(panel);
         if palette.is_dark {
-            palette.bg_controls = with_alpha(rgb_to_color(shade_rgb(rgb, 0.04)), panel.a);
             palette.bg_elevated = with_alpha(rgb_to_color(shade_rgb(rgb, 0.10)), panel.a);
         } else {
-            palette.bg_controls = with_alpha(rgb_to_color(shade_rgb(rgb, -0.04)), panel.a);
             palette.bg_elevated = panel;
         }
         palette.tooltip_bg = palette.bg_elevated;
@@ -552,11 +551,13 @@ mod tests {
         let dark = UiPalette::resolve("dark", false, "default");
         assert!(dark.is_dark);
         assert_eq!(dark.bg_primary, hex_to_color("#1e1e2e"));
+        assert_eq!(dark.bg_controls, dark.bg_primary);
         assert_eq!(dark.accent, hex_to_color("#8b5cf6"));
 
         let light = UiPalette::resolve("light", true, "default");
         assert!(!light.is_dark);
         assert_eq!(light.bg_primary, hex_to_color("#f5f5fa"));
+        assert_eq!(light.bg_controls, light.bg_primary);
         assert_eq!(light.accent, hex_to_color("#7c4dea"));
     }
 
@@ -581,11 +582,8 @@ mod tests {
         assert_eq!(p_dark.bg_lyrics, hex_to_color("#101828"));
         assert_eq!(p_dark.bg_secondary, hex_to_color("#182236"));
         assert_eq!(p_dark.bg_sidebar, hex_to_color("#182236"));
-        // 未显式指定 bg_controls 时保持由 bg_panel 派生
-        assert_eq!(
-            p_dark.bg_controls,
-            rgb_to_color(shade_rgb(color_to_rgb(hex_to_color("#182236")), 0.04))
-        );
+        // 未显式指定 bg_controls 时应默认与 bg_primary 同色
+        assert_eq!(p_dark.bg_controls, p_dark.bg_primary);
         assert_eq!(p_dark.bg_titlebar, hex_to_color("#05070d"));
         assert_eq!(p_dark.text_primary, hex_to_color("#f8fafc"));
         assert_eq!(p_dark.text_secondary, hex_to_color("#94a3b8"));
@@ -654,6 +652,11 @@ mod tests {
             for mode in ["dark", "light"] {
                 let p =
                     UiPalette::resolve_with_profile(mode, false, "default", Some(&preset), None);
+                assert_eq!(
+                    p.bg_controls, p.bg_primary,
+                    "预置 {} ({mode}) 控制栏底色应与主背景色相同",
+                    preset.name
+                );
                 let text_ratio = contrast_ratio(p.bg_primary, p.text_primary);
                 assert!(
                     text_ratio >= 7.0,

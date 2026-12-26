@@ -665,6 +665,87 @@ pub fn get_window_pos_and_scale(hwnd_raw: isize) -> Option<(i32, i32, f32)> {
     }
 }
 
+/// 获取窗口当前物理屏幕外框矩形 `(left, top, right, bottom)` 及 DPI 缩放比例
+pub fn get_window_rect_and_scale(hwnd_raw: isize) -> Option<(i32, i32, i32, i32, f32)> {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::UI::HiDpi::GetDpiForWindow;
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow};
+        if hwnd_raw == 0 {
+            return None;
+        }
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return None;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_ok() {
+            let dpi = GetDpiForWindow(hwnd);
+            let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
+            return Some((rect.left, rect.top, rect.right, rect.bottom, scale));
+        }
+        None
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd_raw;
+        None
+    }
+}
+
+/// 将指定窗口的 owner 设为另一个窗口（保证辅助调色板始终浮于外观窗上方且不挡主窗）
+pub fn set_window_owner(hwnd_raw: isize, owner_hwnd_raw: isize) {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{SetWindowLongPtrW, GWLP_HWNDPARENT};
+        if hwnd_raw == 0 || owner_hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner_hwnd_raw);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd_raw, owner_hwnd_raw);
+    }
+}
+
+/// 计算外置调色板窗口的物理屏幕左上角坐标（优先放在外观窗右侧，右侧放不下则自动切到左侧，并夹紧在工作区内）
+pub fn compute_picker_window_pos(
+    studio_rect: (i32, i32, i32, i32),
+    picker_w: i32,
+    picker_h: i32,
+    gap: i32,
+    work: tray::WorkArea,
+    anchor_y: Option<i32>,
+) -> (i32, i32) {
+    let (sl, st, sr, sb) = studio_rect;
+    let right_x = sr + gap;
+    let left_x = sl - gap - picker_w;
+
+    let min_x = work.left;
+    let max_x = (work.right - picker_w).max(min_x);
+    let x = if right_x + picker_w <= work.right {
+        right_x
+    } else if left_x >= work.left {
+        left_x
+    } else if work.right - sr >= sl - work.left {
+        right_x.clamp(min_x, max_x)
+    } else {
+        left_x.clamp(min_x, max_x)
+    };
+
+    let min_y = work.top;
+    let max_y = (work.bottom - picker_h).max(min_y);
+    let preferred_y = anchor_y
+        .map(|cy| cy - picker_h / 2)
+        .unwrap_or_else(|| st + ((sb - st) - picker_h) / 2);
+    let y = preferred_y.clamp(min_y, max_y);
+    (x, y)
+}
+
 /// 将窗口移动到指定物理屏幕坐标（保持尺寸与 Z 序不变）
 pub fn move_window_pos(hwnd_raw: isize, x: i32, y: i32) {
     #[cfg(target_os = "windows")]
@@ -1067,5 +1148,50 @@ mod tests {
         assert_eq!(compute_logical_size(1350, 900, 144), Some((900, 600)));
         assert_eq!(compute_logical_size(1800, 1200, 192), Some((900, 600)));
         assert_eq!(compute_logical_size(900, 600, 0), Some((900, 600)));
+    }
+
+    #[test]
+    fn test_compute_picker_window_pos_auto_flips_and_clamps() {
+        let work = tray::WorkArea {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        // 正常居中：右侧空间充足，优先放在外观窗右侧
+        let pos_right = compute_picker_window_pos((600, 200, 1000, 840), 276, 276, 8, work, None);
+        assert_eq!(pos_right, (1008, 382));
+
+        // 贴近屏幕右缘：右侧放不下，自动切换到左侧
+        let pos_left = compute_picker_window_pos((1500, 200, 1900, 840), 276, 276, 8, work, None);
+        assert_eq!(pos_left, (1216, 382));
+
+        // 极窄工作区：左右都放不下时夹紧到工作区内且选择空间更大一侧
+        let narrow = tray::WorkArea {
+            left: 0,
+            top: 0,
+            right: 600,
+            bottom: 500,
+        };
+        let pos_narrow = compute_picker_window_pos((100, 100, 480, 460), 276, 276, 8, narrow, None);
+        assert_eq!(pos_narrow.0, 324);
+        assert!(pos_narrow.0 >= narrow.left && pos_narrow.0 + 276 <= narrow.right);
+
+        // 副屏负坐标：支持左扩展屏坐标
+        let left_mon = tray::WorkArea {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1040,
+        };
+        let pos_mon = compute_picker_window_pos((-420, 200, -20, 840), 276, 276, 8, left_mon, None);
+        assert_eq!(pos_mon, (-704, 382));
+
+        // 垂直边界夹紧（锚点过顶 / 过底）
+        let pos_top = compute_picker_window_pos((600, 100, 1000, 740), 276, 276, 8, work, Some(10));
+        assert_eq!(pos_top.1, 0);
+        let pos_bot =
+            compute_picker_window_pos((600, 100, 1000, 740), 276, 276, 8, work, Some(1030));
+        assert_eq!(pos_bot.1, 764);
     }
 }

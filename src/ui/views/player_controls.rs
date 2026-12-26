@@ -936,23 +936,22 @@ pub fn view<'a, M: Clone + 'a>(
             ..Default::default()
         });
 
-    column![
-        top_border,
-        container(column![progress_row, main_row].spacing(6))
-            .width(Length::Fill)
-            .padding(Padding {
-                top: 4.0,
-                right: 20.0,
-                bottom: 14.0,
-                left: 20.0,
-            })
-            .style(move |_theme: &Theme| container::Style {
-                background: Some(Background::Color(p.bg_controls)),
-                ..Default::default()
-            }),
-    ]
-    .width(Length::Fill)
-    .into()
+    let inner = container(column![progress_row, main_row].spacing(6))
+        .width(Length::Fill)
+        .padding(Padding {
+            top: 4.0,
+            right: 20.0,
+            bottom: 14.0,
+            left: 20.0,
+        });
+
+    container(column![top_border, inner].width(Length::Fill))
+        .width(Length::Fill)
+        .style(move |_theme: &Theme| container::Style {
+            background: Some(Background::Color(p.bg_controls)),
+            ..Default::default()
+        })
+        .into()
 }
 
 /// 底部控制栏上方浮出的「待播放队列」弹出面板（支持查看顺序、点击立即播、单条移除与一键清空）

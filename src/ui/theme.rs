@@ -82,9 +82,9 @@ impl UiPalette {
                 is_dark: true,
                 bg_primary: hex_to_color("#1e1e2e"),
                 bg_secondary: hex_to_color("#232334"),
-                bg_sidebar: hex_to_color("#232334"),
+                bg_sidebar: hex_to_color("#1e1e2e"),
                 bg_lyrics: hex_to_color("#1e1e2e"),
-                bg_titlebar: hex_to_color("#181825"),
+                bg_titlebar: hex_to_color("#1e1e2e"),
                 bg_controls: hex_to_color("#1e1e2e"),
                 bg_elevated: hex_to_color("#313244"),
                 bg_input: hex_to_color("#2a2a3c"),
@@ -116,9 +116,9 @@ impl UiPalette {
                 is_dark: false,
                 bg_primary: hex_to_color("#f5f5fa"),
                 bg_secondary: hex_to_color("#ffffff"),
-                bg_sidebar: hex_to_color("#ffffff"),
+                bg_sidebar: hex_to_color("#f5f5fa"),
                 bg_lyrics: hex_to_color("#f5f5fa"),
-                bg_titlebar: hex_to_color("#eeedf3"),
+                bg_titlebar: hex_to_color("#f5f5fa"),
                 bg_controls: hex_to_color("#f5f5fa"),
                 bg_elevated: hex_to_color("#ffffff"),
                 bg_input: hex_to_color("#e8e7f0"),
@@ -237,20 +237,19 @@ fn apply_profile_colors(palette: &mut UiPalette, colors: &AppearanceColorOverrid
     // 第一层：核心 6 色（含自动派生）
     if let Some(bg) = parse(&colors.bg_primary) {
         palette.bg_primary = bg;
+        palette.bg_sidebar = bg;
         palette.bg_lyrics = bg;
+        palette.bg_titlebar = bg;
         palette.bg_controls = bg;
         let rgb = color_to_rgb(bg);
         if palette.is_dark {
-            palette.bg_titlebar = with_alpha(rgb_to_color(shade_rgb(rgb, -0.14)), bg.a);
             palette.bg_input = with_alpha(rgb_to_color(shade_rgb(rgb, 0.08)), bg.a);
         } else {
-            palette.bg_titlebar = with_alpha(rgb_to_color(shade_rgb(rgb, -0.04)), bg.a);
             palette.bg_input = with_alpha(rgb_to_color(shade_rgb(rgb, -0.06)), bg.a);
         }
     }
     if let Some(panel) = parse(&colors.bg_panel) {
         palette.bg_secondary = panel;
-        palette.bg_sidebar = panel;
         let rgb = color_to_rgb(panel);
         if palette.is_dark {
             palette.bg_elevated = with_alpha(rgb_to_color(shade_rgb(rgb, 0.10)), panel.a);
@@ -552,12 +551,16 @@ mod tests {
         let dark = UiPalette::resolve("dark", false, "default");
         assert!(dark.is_dark);
         assert_eq!(dark.bg_primary, hex_to_color("#1e1e2e"));
+        assert_eq!(dark.bg_sidebar, dark.bg_primary);
+        assert_eq!(dark.bg_titlebar, dark.bg_primary);
         assert_eq!(dark.bg_controls, dark.bg_primary);
         assert_eq!(dark.accent, hex_to_color("#8b5cf6"));
 
         let light = UiPalette::resolve("light", true, "default");
         assert!(!light.is_dark);
         assert_eq!(light.bg_primary, hex_to_color("#f5f5fa"));
+        assert_eq!(light.bg_sidebar, light.bg_primary);
+        assert_eq!(light.bg_titlebar, light.bg_primary);
         assert_eq!(light.bg_controls, light.bg_primary);
         assert_eq!(light.accent, hex_to_color("#7c4dea"));
     }
@@ -582,12 +585,19 @@ mod tests {
         assert_eq!(p_dark.bg_primary, hex_to_color("#101828"));
         assert_eq!(p_dark.bg_lyrics, hex_to_color("#101828"));
         assert_eq!(p_dark.bg_secondary, hex_to_color("#182236"));
-        assert_eq!(p_dark.bg_sidebar, hex_to_color("#182236"));
+        assert_eq!(p_dark.bg_sidebar, p_dark.bg_primary);
         // 未显式指定 bg_controls 时应默认与 bg_primary 同色
         assert_eq!(p_dark.bg_controls, p_dark.bg_primary);
         assert_eq!(p_dark.bg_titlebar, hex_to_color("#05070d"));
         assert_eq!(p_dark.text_primary, hex_to_color("#f8fafc"));
         assert_eq!(p_dark.text_secondary, hex_to_color("#94a3b8"));
+
+        // 高级精确覆写 bg_sidebar 应独立生效
+        prof.dark.colors.bg_sidebar = Some("#0f172a".to_string());
+        let p_dark_sidebar =
+            UiPalette::resolve_with_profile("dark", false, "#f43f5e", Some(&prof), None);
+        assert_eq!(p_dark_sidebar.bg_sidebar, hex_to_color("#0f172a"));
+        prof.dark.colors.bg_sidebar = None;
 
         // 显式指定 bg_controls 应生效，且不计入高级覆写数（仅 bg_titlebar 算高级）
         prof.dark.colors.bg_controls = Some("#1e293b".to_string());
@@ -599,6 +609,8 @@ mod tests {
         let p_light = UiPalette::resolve_with_profile("light", true, "#f43f5e", Some(&prof), None);
         assert!(!p_light.is_dark);
         assert_eq!(p_light.bg_primary, hex_to_color("#f0f9ff"));
+        assert_eq!(p_light.bg_sidebar, p_light.bg_primary);
+        assert_eq!(p_light.bg_titlebar, p_light.bg_primary);
         // 浅色模式下自定义强调色会按既定规则微微压暗以保证对比度
         assert_ne!(p_light.accent, hex_to_color("#22d3ee"));
     }
@@ -656,6 +668,16 @@ mod tests {
                 assert_eq!(
                     p.bg_controls, p.bg_primary,
                     "预置 {} ({mode}) 控制栏底色应与主背景色相同",
+                    preset.name
+                );
+                assert_eq!(
+                    p.bg_sidebar, p.bg_primary,
+                    "预置 {} ({mode}) 侧边栏底色应与主背景色相同",
+                    preset.name
+                );
+                assert_eq!(
+                    p.bg_titlebar, p.bg_primary,
+                    "预置 {} ({mode}) 标题栏底色应与主背景色相同",
                     preset.name
                 );
                 let text_ratio = contrast_ratio(p.bg_primary, p.text_primary);

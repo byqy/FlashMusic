@@ -609,6 +609,12 @@ pub struct App {
     pub song_scroll_y: f32,
     pub song_viewport_h: f32,
     pub song_last_scroll: Option<Instant>,
+    /// 智能跟随播放滚动开关（启动默认关闭，点击「定位」开启，主动滚动列表关闭；搜索或切视图期间仅暂停，返回后恢复）
+    pub song_follow_playback: bool,
+    /// 当前跟随时最近一次已自动滚动定位的曲目 ID
+    pub song_follow_last_scrolled_id: Option<String>,
+    /// 最近一次程序化 scroll_to 的目标偏移与回声忽略截止时间（防止误判为用户主动滚动）
+    pub pending_programmatic_scroll: Option<(f32, Instant)>,
     /// 缓存当前视图过滤结果与收藏 ID 集合，避免高频滚轮/悬停/动画帧重复克隆整库与重跑拼音搜索
     pub cached_filtered_tracks: Vec<crate::models::Track>,
     pub cached_track_index: HashMap<String, usize>,
@@ -882,6 +888,9 @@ impl App {
             song_scroll_y: 0.0,
             song_viewport_h: 500.0,
             song_last_scroll: None,
+            song_follow_playback: false,
+            song_follow_last_scrolled_id: None,
+            pending_programmatic_scroll: None,
             cached_filtered_tracks: Vec::new(),
             cached_track_index: HashMap::new(),
             cached_fav_set: HashSet::new(),
@@ -1722,6 +1731,63 @@ impl App {
         (row_idx as f32 * row_height - viewport_h * 0.5 + row_height * 0.5).max(0.0)
     }
 
+    /// 判断当前主列表是否正展示播放来源视图
+    fn is_viewing_playback_source(&self) -> bool {
+        crate::utils::playback::is_playback_source_view(
+            self.state.playing_from_playlist_id.as_deref(),
+            self.state.active_playlist_id.as_deref(),
+            self.state.current_track().is_some(),
+        )
+    }
+
+    /// 判断当前是否满足「自动跟随滚动」的实际生效条件（搜索或浏览其他视图时仅暂停，不解除开关）
+    fn can_follow_song_list(&self) -> bool {
+        self.song_follow_playback
+            && self.main_window.is_some()
+            && !self.show_settings
+            && self.state.search_visible()
+            && self.state.search_query.trim().is_empty()
+            && self.is_viewing_playback_source()
+    }
+
+    /// 程序化滚动歌曲列表（同步记录偏移并短期忽略回声回调，避免误关闭自动跟随）
+    fn scroll_song_list_programmatically(&mut self, target_y: f32) -> Task<Message> {
+        self.song_scroll_y = target_y;
+        self.pending_programmatic_scroll =
+            Some((target_y, Instant::now() + Duration::from_millis(280)));
+        scrollable::scroll_to(
+            song_list_scroll_id(),
+            scrollable::AbsoluteOffset {
+                x: 0.0,
+                y: target_y,
+            },
+        )
+    }
+
+    /// 在每次状态更新后同步智能跟随滚动：切歌自动居中；暂停态清空最近滚动 ID 以便切回后重新居中
+    fn sync_song_follow_after_update(&mut self) -> Task<Message> {
+        if self.state.tracks.is_empty() {
+            self.song_follow_playback = false;
+            self.song_follow_last_scrolled_id = None;
+            return Task::none();
+        }
+        if !self.song_follow_playback {
+            return Task::none();
+        }
+        if !self.can_follow_song_list() {
+            self.song_follow_last_scrolled_id = None;
+            return Task::none();
+        }
+        let Some(cur_id) = self.state.current_track().map(|t| t.id.clone()) else {
+            return Task::none();
+        };
+        if self.song_follow_last_scrolled_id.as_deref() != Some(cur_id.as_str()) {
+            self.song_follow_last_scrolled_id = Some(cur_id.clone());
+            return self.scroll_to_track_id_task(&cur_id);
+        }
+        Task::none()
+    }
+
     /// 在已重建的列表缓存中按曲目 ID 定位并滚动居中（同步更新 song_scroll_y 避免虚拟列表空白）
     fn scroll_to_track_id_task(&mut self, track_id: &str) -> Task<Message> {
         let Some(idx) = self
@@ -1736,30 +1802,20 @@ impl App {
         let max_scroll = (content_h - self.song_viewport_h).max(0.0);
         let target_y =
             Self::scroll_offset_for_row(idx, self.song_viewport_h, rh).clamp(0.0, max_scroll);
-        self.song_scroll_y = target_y;
-        scrollable::scroll_to(
-            song_list_scroll_id(),
-            scrollable::AbsoluteOffset {
-                x: 0.0,
-                y: target_y,
-            },
-        )
+        self.scroll_song_list_programmatically(target_y)
     }
 
     /// 恢复重建后的歌曲列表滚动条至上次记录位置（按最新列表高度与视口高度夹紧）
     fn restore_song_scroll_task(&mut self) -> Task<Message> {
+        if self.can_follow_song_list() {
+            return Task::none();
+        }
         let rh = self.song_row_height();
         let content_h = self.cached_filtered_tracks.len() as f32 * rh + 12.0;
         let max_scroll = (content_h - self.song_viewport_h).max(0.0);
         self.song_scroll_y = self.song_scroll_y.clamp(0.0, max_scroll);
         if self.song_scroll_y > 0.5 {
-            scrollable::scroll_to(
-                song_list_scroll_id(),
-                scrollable::AbsoluteOffset {
-                    x: 0.0,
-                    y: self.song_scroll_y,
-                },
-            )
+            self.scroll_song_list_programmatically(self.song_scroll_y)
         } else {
             Task::none()
         }
@@ -2054,7 +2110,8 @@ impl App {
         if needs_cache_refresh || self.state.tracks.len() != tracks_len_before {
             self.rebuild_list_cache();
         }
-        task
+        let follow_task = self.sync_song_follow_after_update();
+        Task::batch([task, follow_task])
     }
 
     fn handle_message(&mut self, message: Message) -> Task<Message> {
@@ -2397,31 +2454,29 @@ impl App {
                 }
                 self.search_expanded = true;
                 self.search_focused = true;
-                self.song_scroll_y = 0.0;
                 self.sync_search_target(true);
-                scrollable::scroll_to(
-                    song_list_scroll_id(),
-                    scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
-                )
+                if self.can_follow_song_list() {
+                    Task::none()
+                } else {
+                    self.scroll_song_list_programmatically(0.0)
+                }
             }
             Message::ClearSearch => {
                 self.state.search_query.clear();
                 self.close_online_search();
                 self.search_expanded = true;
                 self.search_focused = true;
-                self.song_scroll_y = 0.0;
                 self.sync_search_target(true);
-                Task::batch([
-                    text_input::focus(search_input_id()),
-                    scrollable::scroll_to(
-                        song_list_scroll_id(),
-                        scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
-                    ),
-                ])
+                let scroll_task = if self.can_follow_song_list() {
+                    Task::none()
+                } else {
+                    self.scroll_song_list_programmatically(0.0)
+                };
+                Task::batch([text_input::focus(search_input_id()), scroll_task])
             }
             Message::LocateCurrent => {
                 if self.state.current_track().is_some() {
-                    // 无条件切回播放来源视图（来源已删或为 None 则回全部歌曲），清空搜索词
+                    // 无条件切回播放来源视图（来源已删或为 None 则回全部歌曲），清空搜索词并开启自动跟随
                     let target_view = match self.state.playing_from_playlist_id.as_deref() {
                         Some(id)
                             if id == crate::utils::playlist::FAVORITES_VIEW_ID
@@ -2437,6 +2492,9 @@ impl App {
                     self.show_settings = false;
                     // 释放键盘焦点（严禁用 focus_next，否则未聚焦时会反把搜索框聚焦），保持搜索框点击前的展开宽度不变
                     self.search_focused = false;
+                    self.song_follow_playback = true;
+                    self.song_follow_last_scrolled_id =
+                        self.state.current_track().map(|t| t.id.clone());
                     self.rebuild_list_cache();
                     return Task::batch([
                         unfocus_all_inputs(),
@@ -2573,12 +2631,10 @@ impl App {
                     self.last_sidebar_click = Some((view_id, now));
                 }
                 if view_changed {
-                    self.song_scroll_y = 0.0;
                     self.hovered_track = None;
-                    return scrollable::scroll_to(
-                        song_list_scroll_id(),
-                        scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
-                    );
+                    if !self.can_follow_song_list() {
+                        return self.scroll_song_list_programmatically(0.0);
+                    }
                 }
                 Task::none()
             }
@@ -2762,9 +2818,33 @@ impl App {
                 Task::none()
             }
             Message::SongListScrolled(y, vp_h) => {
+                let vp_h = vp_h.max(200.0);
+                let now = Instant::now();
+                let content_h =
+                    self.cached_filtered_tracks.len() as f32 * self.song_row_height() + 12.0;
+                let echo = is_programmatic_scroll_echo(
+                    self.pending_programmatic_scroll,
+                    now,
+                    y,
+                    content_h,
+                    vp_h,
+                );
+                if echo {
+                    self.pending_programmatic_scroll = None;
+                } else if should_disable_follow_on_scroll(
+                    self.can_follow_song_list(),
+                    false,
+                    self.song_scroll_y,
+                    self.song_viewport_h,
+                    y,
+                    vp_h,
+                ) {
+                    self.song_follow_playback = false;
+                    self.song_follow_last_scrolled_id = None;
+                }
                 self.song_scroll_y = y;
-                self.song_viewport_h = vp_h.max(200.0);
-                self.song_last_scroll = Some(Instant::now());
+                self.song_viewport_h = vp_h;
+                self.song_last_scroll = Some(now);
                 if self.state.main_is_lyrics && self.state.side_content == SideContent::Songs {
                     self.clear_compact_float();
                 }
@@ -2784,6 +2864,9 @@ impl App {
                     self.last_song_click = None;
                     if let Some(idx) = self.state.tracks.iter().position(|t| t.id == track_id) {
                         self.play_track_at(idx, true, false);
+                        // 双击当前眼前的歌曲起播不强行重滚视口，但保留自动跟随锁定态
+                        self.song_follow_last_scrolled_id =
+                            self.state.current_track().map(|t| t.id.clone());
                     }
                 } else {
                     // 单击/触摸轻点同时展开该行操作区（触摸屏无 Hover 态，单击即显操作条与拖拽把手）
@@ -6266,6 +6349,38 @@ fn unfocus_all_inputs<T: Send + 'static>() -> Task<T> {
     iced::advanced::widget::operate(UnfocusAll)
 }
 
+fn is_programmatic_scroll_echo(
+    pending: Option<(f32, Instant)>,
+    now: Instant,
+    y: f32,
+    content_h: f32,
+    vp_h: f32,
+) -> bool {
+    let Some((target_y, deadline)) = pending else {
+        return false;
+    };
+    if now > deadline {
+        return false;
+    }
+    let max_scroll = (content_h - vp_h).max(0.0);
+    let clamped_target = target_y.clamp(0.0, max_scroll);
+    (y - target_y).abs() <= 2.0 || (y - clamped_target).abs() <= 2.0
+}
+
+fn should_disable_follow_on_scroll(
+    can_follow: bool,
+    programmatic_echo: bool,
+    prev_y: f32,
+    prev_vp_h: f32,
+    new_y: f32,
+    new_vp_h: f32,
+) -> bool {
+    can_follow
+        && !programmatic_echo
+        && (new_vp_h - prev_vp_h).abs() <= 1.0
+        && (new_y - prev_y).abs() > 0.5
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6363,5 +6478,60 @@ mod tests {
         assert!(compute_should_enable_ime(false, false, false, false, true));
         // 快捷键录制态：强制禁用 IME，防止录入单字母时被输入法截获
         assert!(!compute_should_enable_ime(true, true, true, true, true));
+    }
+
+    #[test]
+    fn smart_follow_scroll_echo_and_manual_disable_rules() {
+        let now = Instant::now();
+        let future = now + Duration::from_millis(200);
+        let expired = now - Duration::from_millis(1);
+
+        // 程序化 scroll_to 的精确回声与视口钳制回声均应被识别
+        assert!(is_programmatic_scroll_echo(
+            Some((320.0, future)),
+            now,
+            320.5,
+            1000.0,
+            500.0
+        ));
+        assert!(is_programmatic_scroll_echo(
+            Some((600.0, future)),
+            now,
+            500.0,
+            1000.0,
+            500.0
+        ));
+        // 过期或偏差明显的用户滚动不视为回声
+        assert!(!is_programmatic_scroll_echo(
+            Some((320.0, expired)),
+            now,
+            320.0,
+            1000.0,
+            500.0
+        ));
+        assert!(!is_programmatic_scroll_echo(
+            Some((320.0, future)),
+            now,
+            180.0,
+            1000.0,
+            500.0
+        ));
+
+        // 仅在跟随时、非回声、非视口缩放、且偏移实质变化时解除跟随
+        assert!(!should_disable_follow_on_scroll(
+            true, true, 100.0, 500.0, 320.0, 500.0
+        ));
+        assert!(!should_disable_follow_on_scroll(
+            true, false, 100.0, 500.0, 320.0, 540.0
+        ));
+        assert!(!should_disable_follow_on_scroll(
+            true, false, 100.0, 500.0, 100.2, 500.0
+        ));
+        assert!(!should_disable_follow_on_scroll(
+            false, false, 100.0, 500.0, 320.0, 500.0
+        ));
+        assert!(should_disable_follow_on_scroll(
+            true, false, 100.0, 500.0, 320.0, 500.0
+        ));
     }
 }

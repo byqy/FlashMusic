@@ -80,8 +80,8 @@
 6. **播放指示与自动定位门禁**：
    - 判定函数 `is_playback_source_view(playing_from, view_id, has_current_track)`。
    - 侧栏：来源视图前置图标替换为 `PlayingBars`。
-   - 歌曲列表：**仅当 `is_playback_source_view` 为真且 `track.id == current_id` 时**才高亮行并显示 `PlayingBars`；预览其他歌单/收藏时即使包含当前曲也**不显示**高亮或音柱，且切歌时列表**不自动滚动、不清空搜索**！
-   - 只有点击标题栏显式「定位当前播放歌曲」按钮，才无条件切回 `playing_from_playlist_id`（来源歌单已删或为 `None` 则回「全部歌曲」，**严禁反查哪个歌单包含该曲**），清空搜索词并将当前曲平滑滚动到列表正中央。
+   - 歌曲列表：**仅当 `is_playback_source_view` 为真且 `track.id == current_id` 时**才高亮行并显示 `PlayingBars`；预览其他歌单/收藏时即使包含当前曲也**不显示**高亮或音柱。默认不跟随切歌滚动；仅当用户点击标题栏「定位当前播放歌曲」后开启「自动跟随（Follow Lock）」并在按钮上以主题色高亮提示，随后在**播放来源视图且搜索为空**时切歌自动居中滚动。用户在来源视图主动滚动列表立即解除跟随；搜索或浏览其他视图期间仅暂停跟随（绝不强行切回或清空搜索），切回来源视图且清空搜索后自动恢复并重新居中当前曲。
+   - 点击标题栏显式「定位当前播放歌曲」按钮，无条件切回 `playing_from_playlist_id`（来源歌单已删或为 `None` 则回「全部歌曲」，**严禁反查哪个歌单包含该曲**），清空搜索词、将当前曲居中滚动并开启自动跟随。
    - **唯一例外（插件显式导入定位）**：仅当插件通过 `library.import_file` 显式传入 `reveal=true && auto_play=true` 时，宿主才允许在导入完成后切到「全部歌曲」、清空搜索词与搜索焦点/相关动画状态、关闭设置页并滚动定位到刚导入的曲目；`reveal=true` 但 `auto_play=false` 视为仅导入，`reveal=false` 或普通切歌/自动下一首/外部打开仍保持旧行为，**不得**自动换视图、清搜索或滚动。
 7. **收藏虚拟视图规则**：
    - `favorite_track_ids: Vec<String>` 独立存储在 `PersistedState` 顶层，不混入 `playlists`。

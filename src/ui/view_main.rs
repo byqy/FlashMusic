@@ -128,6 +128,7 @@ impl App {
                 search_hovered: self.search_box_hovered,
                 transparent_search: show_bg_img,
                 has_current_track: self.state.current_track().is_some(),
+                locate_following: self.song_follow_playback && self.state.current_track().is_some(),
                 show_settings: self.show_settings,
                 is_maximized: self.is_maximized,
                 close_hovered: self.close_btn_hovered,

@@ -72,6 +72,8 @@ pub struct TitleBarProps<'a> {
     /// 图片 / 壁纸背景模式下启用近透明细边框玻璃风格
     pub transparent_search: bool,
     pub has_current_track: bool,
+    /// 当前是否处于「自动跟随播放滚动」锁定态
+    pub locate_following: bool,
     pub show_settings: bool,
     pub is_maximized: bool,
     pub close_hovered: bool,
@@ -237,10 +239,11 @@ pub fn view<'a, M: Clone + 'a>(
             ));
         }
 
-        let locate_color = if props.has_current_track {
-            p.text_secondary
+        let locate_color = locate_button_color(p, props.has_current_track, props.locate_following);
+        let locate_tip = if props.locate_following && props.has_current_track {
+            t.locate_current_following
         } else {
-            with_alpha(p.text_tertiary, 0.35)
+            t.locate_current
         };
         let mut locate_btn = button(
             container(icon_svg(IconKind::Locate, 16.0, locate_color))
@@ -274,7 +277,7 @@ pub fn view<'a, M: Clone + 'a>(
         let locate_area = mouse_area(app_tooltip(
             p,
             locate_btn,
-            t.locate_current,
+            locate_tip,
             tooltip::Position::Bottom,
         ))
         .on_enter((cb.on_locate_hover)(true))
@@ -524,6 +527,17 @@ fn win_ctrl_button<'a, M: Clone + 'a>(
     app_tooltip(p, btn, tip, tooltip::Position::Bottom)
 }
 
+/// 计算标题栏「定位当前播放歌曲」图标颜色（跟随时高亮为主题色）
+fn locate_button_color(p: UiPalette, has_current_track: bool, locate_following: bool) -> Color {
+    if !has_current_track {
+        with_alpha(p.text_tertiary, 0.35)
+    } else if locate_following {
+        p.accent
+    } else {
+        p.text_secondary
+    }
+}
+
 /// 计算搜索框在不同背景模式与交互态下的 (底色, 边框色, 边框宽度)
 fn search_box_style_tokens(
     p: UiPalette,
@@ -613,5 +627,20 @@ mod tests {
         assert!(focus_bg.a > hover_bg.a);
         assert_eq!(focus_border, p.accent);
         assert_eq!(focus_w, 1.0);
+    }
+
+    #[test]
+    fn locate_button_color_highlights_when_following() {
+        let p = UiPalette::resolve("dark", true, "default");
+        assert_eq!(
+            locate_button_color(p, false, false),
+            with_alpha(p.text_tertiary, 0.35)
+        );
+        assert_eq!(
+            locate_button_color(p, false, true),
+            with_alpha(p.text_tertiary, 0.35)
+        );
+        assert_eq!(locate_button_color(p, true, false), p.text_secondary);
+        assert_eq!(locate_button_color(p, true, true), p.accent);
     }
 }

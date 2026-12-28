@@ -1,0 +1,154 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify tag matches Cargo.toml version
+        id: meta
+        run: |
+          $CargoToml = Get-Content "Cargo.toml" -Raw
+          if ($CargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "无法从 Cargo.toml 解析 version 字段"
+          }
+          $AppVersion = $Matches[1]
+          $Tag = $env:GITHUB_REF_NAME
+          $ExpectedTag = "v$AppVersion"
+          if ($Tag -ne $ExpectedTag) {
+            throw "标签 ($Tag) 与 Cargo.toml 版本 ($ExpectedTag) 不一致，请先同步版本号再打标签"
+          }
+          "app_version=$AppVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "目标发布版本：$ExpectedTag"
+
+      - name: Format, lint, and test
+        run: |
+          cargo fmt --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build release binary
+        run: |
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $ExePath = "target\release\flash-music.exe"
+          if (-not (Test-Path $ExePath)) {
+            throw "未找到编译产物：$ExePath"
+          }
+          $ExeSize = (Get-Item $ExePath).Length
+          Write-Host "已编译 $ExePath ($ExeSize bytes)"
+
+      - name: Ensure NSIS and build installer
+        run: |
+          $AppVersion = "${{ steps.meta.outputs.app_version }}"
+          function Find-MakeNsis {
+            $Candidates = @(
+              (Get-Command makensis.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+              "C:\Program Files (x86)\NSIS\makensis.exe",
+              "C:\Program Files\NSIS\makensis.exe"
+            )
+            return ($Candidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1)
+          }
+
+          $MakeNsis = Find-MakeNsis
+          if (-not $MakeNsis) {
+            Write-Host "未检测到 NSIS，尝试通过 Chocolatey 安装..."
+            choco install nsis --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw "安装 NSIS 失败" }
+            $MakeNsis = Find-MakeNsis
+          }
+          if (-not $MakeNsis) {
+            throw "未找到 makensis.exe"
+          }
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          & $MakeNsis /INPUTCHARSET UTF8 "/DAPP_VERSION=$AppVersion" "installer\flash-music.nsi"
+          if ($LASTEXITCODE -ne 0) { throw "makensis 打包失败" }
+
+          $SetupPath = "dist\FlashMusic_${AppVersion}_x64-setup.exe"
+          if (-not (Test-Path $SetupPath)) {
+            throw "未找到安装包：$SetupPath"
+          }
+          $SetupSize = (Get-Item $SetupPath).Length
+          $Hash = (Get-FileHash -Path $SetupPath -Algorithm SHA256).Hash
+          Write-Host "已生成 $SetupPath ($SetupSize bytes, SHA256: $Hash)"
+
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        run: |
+          $AppVersion = "${{ steps.meta.outputs.app_version }}"
+          $Changelog = Get-Content "CHANGELOG.md" -Raw -Encoding utf8
+          $Escaped = [regex]::Escape($AppVersion)
+          $Pattern = "(?ms)^##\s+\[$Escaped\][^\r\n]*\r?\n(.*?)(?=^---\s*$|^##\s+\[|\z)"
+          $NotesPath = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          if ($Changelog -match $Pattern) {
+            $Body = $Matches[1].Trim()
+            if ($Body.Length -gt 0) {
+              $Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+              [System.IO.File]::WriteAllText($NotesPath, "$Body`n", $Utf8NoBom)
+              "has_notes=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+              Write-Host "已提取 CHANGELOG.md 中 [$AppVersion] 的更新日志"
+              exit 0
+            }
+          }
+          "has_notes=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "未在 CHANGELOG.md 中找到 [$AppVersion] 更新日志，将回退使用 --generate-notes"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $AppVersion = "${{ steps.meta.outputs.app_version }}"
+          $Tag = $env:GITHUB_REF_NAME
+          $SetupPath = "dist\FlashMusic_${AppVersion}_x64-setup.exe"
+          $NotesPath = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          $HasNotes = "${{ steps.notes.outputs.has_notes }}"
+
+          gh release view $Tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release $Tag 已存在，覆盖上传安装包..."
+            gh release upload $Tag $SetupPath --clobber
+            if ($LASTEXITCODE -ne 0) { throw "上传安装包失败" }
+            exit 0
+          }
+
+          $GhArgs = @("release", "create", $Tag, $SetupPath, "--title", "FlashMusic $Tag")
+          if ($Tag -match '-') {
+            $GhArgs += "--prerelease"
+          } else {
+            $GhArgs += "--latest"
+          }
+          if ($HasNotes -eq "true" -and (Test-Path $NotesPath)) {
+            $GhArgs += @("--notes-file", $NotesPath)
+          } else {
+            $GhArgs += "--generate-notes"
+          }
+
+          & gh @GhArgs
+          if ($LASTEXITCODE -ne 0) { throw "创建 GitHub Release 失败" }

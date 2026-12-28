@@ -32,27 +32,25 @@ A compact, polished native local music player for Windows. Built with pure Rust 
 - Playlists & favorites management (drag-to-reorder playlists and tracks; playlists can import standalone local audio files isolated from All Songs)
 - Multi-track "Play Next" queue (LIFO order with a popover queue manager in the bottom control bar)
 - Song search (supports Pinyin and initials matching, with seamless integration for online search plugins)
-- Locate currently playing track
+- Locate currently playing track with smart follow-playback auto-scroll
 - In-app lyrics & transparent desktop lyrics
 - 10-band equalizer (built-in & custom presets)
 - In-app & system-wide global hotkeys, Windows media keys / SMTC integration, and customizable shortcuts in Settings
 - System tray (hover to show mini player, left-click to open main window) & taskbar thumbnail controls
 - Touchscreen gestures and edge/corner window resizing
-- Light / dark / custom accent themes, system font picker, UI font scaling, Chinese / English / Russian UI, default player registration, and in-app auto-updates
-- Low-coupling plugin system (official preset plugin catalog with one-click install/update, `.fmplugin` import, declarative theme overrides, and cross-language subprocess extensions)
+- Built-in Appearance Studio (8 built-in presets, detached live-preview window, per-mode dark/light colors with shared background, solid / auto-compressed local image / synced blurred desktop wallpaper, JSON import/export), system font picker, UI font scaling, Chinese / English / Russian UI, default player registration, and in-app auto-updates
+- Low-coupling plugin system (official preset plugin catalog with one-click install/update, `.fmplugin` import, and cross-language subprocess extensions)
 
 ## Plugin System
 
 FlashMusic provides an open, **host-agnostic plugin system** with zero hardcoded business logic — when no plugins are enabled, the app stays a 100% pure local music player:
 
-- **Two plugin types**:
-  - **Declarative plugins (zero code, zero subprocess)**: override UI colors and window background images directly via `appearance` in `plugin.json`.
-  - **Cross-language executable plugins**: written in any language (Rust, Go, Python, Node.js, etc.), launched on demand as short-lived subprocesses communicating over `stdin` JSON → `stdout` NDJSON with explicit permissions and timeout protection. When an online search plugin is enabled, the main search bar seamlessly integrates online search, in-app preview, and cache-to-library playback.
+- **Cross-language executable plugins**: written in any language (Rust, Go, Python, Node.js, etc.; `plugin.json` must specify a non-empty `command`), launched on demand as short-lived subprocesses communicating over `stdin` JSON → `stdout` NDJSON with explicit permissions and timeout protection. When an online search plugin is enabled, the main search bar seamlessly integrates online search, in-app preview, and cache-to-library playback.
 - **Install & manage**: Install or check updates with one click from the official preset catalog in **Settings → Plugins** (includes `fmp-lrc`), **double-click any `.fmplugin` package** to install or upgrade directly, or manually import `.fmplugin`, toggle enable/disable, edit settings, and uninstall. Plugins live in `%APPDATA%\xyz.byqy.flashmusic\plugins\`.
 - **Developer docs & examples**:
   - External contract & AI coding guide: [Plugin Developer Guide](docs/PLUGIN_DEV_GUIDE.md)
   - Architecture & protocol spec: [Plugin Architecture](docs/PLUGIN_ARCHITECTURE.md)
-  - Examples: [Declarative Theme Example](docs/examples/plugin-aurora-theme) / [Python Interactive Plugin Example](docs/examples/plugin-sample-python)
+  - Example: [Python Interactive Plugin Example](docs/examples/plugin-sample-python)
 
 ## Installation
 
@@ -77,7 +75,7 @@ cargo build --release               # Build release binary
 
 ## Data Storage
 
-Application state is stored at `%APPDATA%\xyz.byqy.flashmusic\state.json`, including library tracks, playlists, favorites, watched folders, playback progress, volume, play mode, equalizer, language, shortcuts, UI font scaling, window size/maximized state, and plugin settings. Online preview/cache files are stored under `%LOCALAPPDATA%\xyz.byqy.flashmusic\`. Writes use temporary files with atomic replacement and automatic backups.
+Application state is stored at `%APPDATA%\xyz.byqy.flashmusic\state.json`, including library tracks, playlists, favorites, watched folders, playback progress, volume, play mode, equalizer, language, shortcuts, custom appearance profiles, UI font scaling, window size/maximized state, and plugin settings. Compressed background images copied on save are stored under `%APPDATA%\xyz.byqy.flashmusic\`, and online preview/cache files are stored under `%LOCALAPPDATA%\xyz.byqy.flashmusic\`. Writes use temporary files with atomic replacement and automatic backups.
 
 ## Documentation
 
